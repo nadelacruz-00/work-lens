@@ -120,10 +120,21 @@ jobs:
           persist-credentials: false
 
       - name: Install gjs
-        run: sudo apt-get install -y gjs
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gjs gir1.2-gdkpixbuf-2.0 dbus-daemon libglib2.0-bin
 
       - name: gjs unit tests
         run: gjs -m extensions/gnome-shell/tests/run.js
+
+      - name: JPEG encode test
+        run: gjs -m extensions/gnome-shell/tests/jpeg.itest.js
+
+      - name: D-Bus service test (private bus)
+        run: WORKLENS_PRIVATE_BUS=1 GIO_USE_VFS=local dbus-run-session -- gjs -m extensions/gnome-shell/tests/dbus-service.itest.js
+
+      - name: GSettings schema
+        run: glib-compile-schemas --strict --dry-run extensions/gnome-shell/schemas/
 
       - uses: actions/setup-node@v7
         with:
