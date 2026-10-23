@@ -41,7 +41,9 @@
 //!   [`FrameStore::discard_spilled`] all of them;
 //!   [`FrameStore::spill_all_on_exit`] spills everything held in memory;
 //!   [`FrameStore::discard_event_frames`] (R20) drops a hidden app's unsent
-//!   frames and purges its spilled bytes (in-flight uploads untouched).
+//!   frames, purges its spilled bytes and, for the store's life, purges
+//!   instead of spilling or retrying any of its frames later (an in-flight
+//!   upload is not stopped; if it succeeds it is stored as usual).
 //! * **Crash loss:** [`PENDING_SINCE_KEY`] holds the capture time of the
 //!   oldest frame held only in memory (written with the first unsent frame,
 //!   cleared once memory holds none). It stays set while an upload is in
@@ -100,7 +102,7 @@
 //!   its calls only when it finishes; an upload aborted at the Stop ceiling
 //!   (or by dropping the store) records none of the attempts it made.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Weak};
 
 use tokio::sync::Mutex;
@@ -320,6 +322,9 @@ pub struct FrameStore {
     uploads: JoinSet<()>,
     closed: bool,
     notices: Vec<FrameNotice>,
+    /// Events whose frames were discarded (R20), for the store's life: any
+    /// later spill or retry purges their frames instead.
+    discarded_events: BTreeSet<i64>,
 }
 
 impl FrameStore {
@@ -343,6 +348,7 @@ impl FrameStore {
             uploads: JoinSet::new(),
             closed: false,
             notices: Vec::new(),
+            discarded_events: BTreeSet::new(),
         }
     }
 
@@ -859,11 +865,17 @@ impl FrameStore {
         }
         let now = self.clock.now_ms();
         // Encrypt first; a frame that cannot be sealed (no key, CSPRNG or
-        // cipher failure) is dropped, never written in plaintext.
+        // cipher failure) is dropped, never written in plaintext. A frame of
+        // a discarded event (R20) is purged, never spilled.
         let mut sealed: Vec<(i64, Vec<u8>)> = Vec::with_capacity(frames.len());
         let mut no_key: Vec<i64> = Vec::new();
         let mut not_sealed: Vec<i64> = Vec::new();
+        let mut discarded: Vec<i64> = Vec::new();
         for f in &frames {
+            if self.discarded_events.contains(&f.event_id) {
+                discarded.push(f.id);
+                continue;
+            }
             match self
                 .key
                 .as_ref()
@@ -897,9 +909,17 @@ impl FrameStore {
             }
             Ok(n)
         };
+        let dropped_discarded = purge(&discarded)?;
         let dropped_no_key = purge(&no_key)?;
         let dropped_not_sealed = purge(&not_sealed)?;
         tx.commit()?;
+        if dropped_discarded > 0 {
+            tracing::info!(
+                batch_id,
+                frames = dropped_discarded,
+                "frames of hidden events purged, not spilled"
+            );
+        }
         if dropped_no_key > 0 {
             tracing::warn!(
                 batch_id,

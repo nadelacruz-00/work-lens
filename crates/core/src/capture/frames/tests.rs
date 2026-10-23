@@ -1538,3 +1538,55 @@ async fn discarding_every_frame_of_the_open_batch_closes_it() {
     h.accept_for(1, 1).await;
     assert_eq!(h.batches().await, vec!["failed", "open"]);
 }
+
+/// R20 follow-up: a discarded event's frames still in an upload when it
+/// fails are purged, not spilled, and no retry sends them.
+#[tokio::test]
+async fn frames_of_a_discarded_event_in_a_failing_upload_are_purged_not_spilled() {
+    let hold = Arc::new(Semaphore::new(0));
+    let sender = FakeSender::held(hold.clone());
+    sender.push(Err(BatchFailure::Failed(LlmError::Timeout)));
+    sender.push(ok("Retried"));
+    let h = harness(sender.clone()).await;
+    h.accept_for(2, 4).await; // frames 0-3: the app hidden later
+    h.accept_for(1, 2).await; // frames 4-5: batch 1 in flight
+    assert_eq!(
+        h.discard_events(&[2]).await,
+        0,
+        "the in-flight upload is left alone"
+    );
+    hold.add_permits(1); // ... and fails
+    run_ready().await;
+    assert_eq!(h.batches().await, vec!["failed"]);
+    assert_eq!(
+        h.event_frames(2).await,
+        vec![("purged".to_string(), false); 4]
+    );
+    assert_eq!(
+        h.event_frames(1).await,
+        vec![("spilled".to_string(), true); 2]
+    );
+    {
+        let mut guard = h.lock().await;
+        let State { store, frames } = &mut *guard;
+        assert_eq!(frames.retry_spilled(store, RetryScope::Failed).unwrap(), 1);
+    }
+    hold.add_permits(1);
+    run_ready().await;
+    let received = sender.received();
+    assert_eq!(received.len(), 2);
+    assert_eq!(
+        received[1].2,
+        vec![jpeg(4), jpeg(5)],
+        "only event 1's frames are resent"
+    );
+    assert_eq!(h.batches().await, vec!["done"]);
+    assert_eq!(
+        h.event_frames(2).await,
+        vec![("purged".to_string(), false); 4]
+    );
+    assert_eq!(
+        h.event_frames(1).await,
+        vec![("uploaded".to_string(), false); 2]
+    );
+}

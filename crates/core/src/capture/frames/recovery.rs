@@ -87,6 +87,14 @@ impl FrameStore {
             let mut plain = Vec::with_capacity(rows.len());
             let mut unreadable = 0;
             for (id, event_id, captured_at_ms, blob) in rows {
+                if self.discarded_events.contains(&event_id) {
+                    // R20: a hidden app's frame is purged, never resent.
+                    store.conn().execute(
+                        "UPDATE frames SET state = 'purged', bytes_encrypted = NULL WHERE id = ?1",
+                        [id],
+                    )?;
+                    continue;
+                }
                 let aad = FrameAad {
                     frame_id: id,
                     event_id,
@@ -175,11 +183,14 @@ impl FrameStore {
     /// must not reach the LLM. Drops their unsent frames from the open
     /// batch and purges their spilled bytes (rows `purged`, bytes NULL), so
     /// neither a send nor a retry can include them; an open batch left
-    /// empty is closed as `failed`. Uploads already in flight are not
-    /// touched: their request was built and may already be with the model.
-    /// If such an upload later fails, its frames of these events are
-    /// spilled like any other; call this again to purge them. Returns the
-    /// frames discarded. Idempotent.
+    /// empty is closed as `failed`. The event ids are remembered for the
+    /// life of this store: any later spill (upload failure, Stop straggler,
+    /// exit, memory cap) or retry purges their frames instead (no bytes,
+    /// never resent). Uploads already in flight are not stopped: their
+    /// request was built and may already be with the model, so one that
+    /// succeeds is stored as usual. The set is not persisted: in-flight
+    /// frames do not survive a restart and spilled ones are purged here.
+    /// Returns the frames discarded now. Idempotent.
     pub fn discard_event_frames(
         &mut self,
         store: &Store,
@@ -188,6 +199,7 @@ impl FrameStore {
         if event_ids.is_empty() {
             return Ok(0);
         }
+        self.discarded_events.extend(event_ids.iter().copied());
         let unsent: Vec<i64> = self
             .open
             .iter()
