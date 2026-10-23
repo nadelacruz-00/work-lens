@@ -485,7 +485,7 @@ async fn frame_returning_after_its_event_closed_is_dropped_under_the_lock() {
     let token = st.policy.open.as_ref().unwrap().token;
     assert_eq!(
         st.policy.begin_capture(token, Tick::Settle, &st.gate),
-        Begin::Capture
+        Begin::Capture { pause_epoch: 0 }
     );
     st.policy.on_event_closed(1);
     let image = CapturedImage {
@@ -496,6 +496,7 @@ async fn frame_returning_after_its_event_closed_is_dropped_under_the_lock() {
     let keep_running = st.policy.finish_capture(
         token,
         Tick::Settle,
+        0,
         Ok((image.clone(), hash)),
         &mut st.gate,
         &mut st.sink,
@@ -509,6 +510,7 @@ async fn frame_returning_after_its_event_closed_is_dropped_under_the_lock() {
     let keep_running = st.policy.finish_capture(
         token,
         Tick::Settle,
+        0,
         Ok((image, hash)),
         &mut st.gate,
         &mut st.sink,
@@ -815,7 +817,7 @@ async fn tick_reaching_the_lock_after_its_event_closed_stops_before_capturing() 
     let current = st.policy.open.as_ref().unwrap().token;
     assert_eq!(
         st.policy.begin_capture(current, Tick::Settle, &st.gate),
-        Begin::Capture
+        Begin::Capture { pause_epoch: 0 }
     );
 }
 
@@ -831,4 +833,30 @@ fn on_focus_outside_a_runtime_schedules_nothing_and_does_not_panic() {
     st.policy.on_focus(&h.shared, 1, d);
     assert_eq!(st.policy.open_event(), None);
     assert_eq!(h.timer.armed(), 0);
+}
+
+/// A pause that began and ended while the capture was in flight still
+/// drops that frame: it may show what the pause was meant to protect.
+#[tokio::test]
+async fn pause_and_resume_during_an_in_flight_capture_drop_the_frame() {
+    let hold = Arc::new(Semaphore::new(0));
+    let h = harness_with(vec![plain(), stripes()], Some(hold.clone()));
+    h.focus(1).await;
+    h.advance(1_500).await;
+    assert_eq!(h.capturer.calls(), 1, "capture in flight");
+    {
+        let mut st = h.shared.lock().await;
+        st.policy.pause(PauseReason::KeyRejected);
+        st.policy.resume(PauseReason::KeyRejected);
+        assert!(!st.policy.is_paused());
+    }
+    hold.add_permits(1);
+    run_ready().await;
+    assert!(
+        h.frames().await.is_empty(),
+        "frame from across a pause dropped"
+    );
+    hold.add_permits(1);
+    h.advance(60_000).await;
+    assert_eq!(h.frames().await.len(), 1, "the next tick captures again");
 }

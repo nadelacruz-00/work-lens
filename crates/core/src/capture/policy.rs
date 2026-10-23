@@ -21,7 +21,8 @@
 //! * **Pause (D10):** [`CapturePolicy::pause`] / [`CapturePolicy::resume`]
 //!   with the four [`PauseReason`]s. Capture runs only when no reason is set;
 //!   resuming one reason never clears another. While paused no capture call
-//!   is made and a frame that arrives after a pause began is discarded.
+//!   is made, and a frame whose capture overlapped any pause (even one
+//!   already resumed: a pause epoch is compared) is discarded.
 //!   Reasons live in memory only (ruling R4) and are logged at info.
 //!
 //! # Timing model
@@ -229,6 +230,9 @@ pub struct CapturePolicy {
     next_token: u64,
     session_frames: u32,
     paused: BTreeSet<PauseReason>,
+    /// Bumped by every pause; a frame whose capture began in another epoch
+    /// is dropped even if capture has resumed since.
+    pause_epoch: u64,
 }
 
 impl CapturePolicy {
@@ -245,6 +249,7 @@ impl CapturePolicy {
             next_token: 0,
             session_frames: 0,
             paused: BTreeSet::new(),
+            pause_epoch: 0,
         }
     }
 
@@ -311,6 +316,7 @@ impl CapturePolicy {
     /// Pauses capture for `reason` (logged at info).
     pub fn pause(&mut self, reason: PauseReason) {
         if self.paused.insert(reason) {
+            self.pause_epoch += 1;
             tracing::info!(reason = reason.as_str(), "capture paused");
         }
     }
@@ -383,7 +389,9 @@ impl CapturePolicy {
             // capture picks up at the next tick after resume.
             return Begin::Skip;
         }
-        Begin::Capture
+        Begin::Capture {
+            pause_epoch: self.pause_epoch,
+        }
     }
 
     /// Under the lock again, with the capture result (and its dHash):
@@ -393,11 +401,12 @@ impl CapturePolicy {
         &mut self,
         token: u64,
         kind: Tick,
+        pause_epoch: u64,
         shot: Result<(CapturedImage, u64), CaptureError>,
         gate: &mut Gate,
         sink: &mut dyn FrameSink,
     ) -> bool {
-        let paused = self.is_paused();
+        let paused = self.is_paused() || self.pause_epoch != pause_epoch;
         let Some(open) = self.open.as_mut().filter(|o| o.token == token) else {
             tracing::debug!("frame dropped: its event closed during the capture");
             return false;
@@ -408,7 +417,7 @@ impl CapturePolicy {
             return false;
         }
         if paused {
-            tracing::debug!(event_id, "frame dropped: capture was paused meanwhile");
+            tracing::debug!(event_id, "frame dropped: capture paused since it began");
             return true;
         }
         let (image, dhash) = match shot {
@@ -482,8 +491,9 @@ enum Tick {
 /// What a tick does after its first check under the lock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Begin {
-    /// Release the lock and capture.
-    Capture,
+    /// Release the lock and capture; the frame is kept only if the pause
+    /// epoch is still `pause_epoch` afterwards.
+    Capture { pause_epoch: u64 },
     /// Paused: no capture this tick; the timer keeps running.
     Skip,
     /// The event closed, the gate withdrew capture or a cap holds: end the
@@ -520,15 +530,15 @@ async fn tick<H: CaptureHost>(
     let Some(state) = shared.upgrade() else {
         return false;
     };
-    {
+    let pause_epoch = {
         let mut guard = state.lock().await;
         let parts = guard.capture_parts();
         match parts.policy.begin_capture(token, kind, parts.gate) {
-            Begin::Capture => {}
+            Begin::Capture { pause_epoch } => pause_epoch,
             Begin::Skip => return true,
             Begin::Stop => return false,
         }
-    }
+    };
     let shot = capturer.capture().await.and_then(|image| {
         let hash = dhash_jpeg(&image.jpeg)?;
         Ok((image, hash))
@@ -537,7 +547,7 @@ async fn tick<H: CaptureHost>(
     let parts = guard.capture_parts();
     parts
         .policy
-        .finish_capture(token, kind, shot, parts.gate, parts.sink)
+        .finish_capture(token, kind, pause_epoch, shot, parts.gate, parts.sink)
 }
 
 #[cfg(test)]
