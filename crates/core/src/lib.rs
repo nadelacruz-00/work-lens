@@ -6,6 +6,7 @@ use std::pin::Pin;
 pub mod capture;
 pub mod format;
 pub mod leak;
+pub mod llm;
 pub mod rules;
 pub mod secret;
 pub mod store;

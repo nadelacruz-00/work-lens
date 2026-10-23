@@ -12,10 +12,12 @@ image = { version = "0.25.10", default-features = false, features = ["jpeg", "pn
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 rusqlite_migration = "2.6"
 serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+insta = { version = "1.49.0", features = ["json", "yaml"] }
 tempfile.workspace = true
 
 [lints.rust]
