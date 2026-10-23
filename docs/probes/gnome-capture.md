@@ -101,7 +101,7 @@ When the 30 minutes are up, the probe prints one line:
 frames=<n> capture_ms_p50=<n> capture_ms_p95=<n> errors=<n> gone=<n>
 ```
 
-followed by one `error.<Kind>=<n>` line per kind of failure. `Hidden` means the extension refused to capture (a hidden app, the lock screen, a window with no class); `NoFocus` means nothing was focused (desktop or overview). Those are expected around lock and during app switches to hidden apps. Anything else (`Timeout`, `AccessDenied`, `Backend`, `NotPaired`) is worth a note.
+followed by one `error.<Kind>=<n>` line per kind of failure. `Hidden` means the extension refused to capture by policy (a hidden app, the lock screen, a window with no class); `NoFocus` means nothing was focused (desktop or overview). Those are expected around lock and during app switches to hidden apps. `Backend` includes captures that broke inside GNOME Shell (an API or JPEG encoder error); for those the journal has a `WorkLens: capture failed: ...` line (`journalctl -b /usr/bin/gnome-shell | grep WorkLens`). Anything else (`Timeout`, `AccessDenied`, `Backend`, `NotPaired`) is worth a note.
 
 ### 7. Note gnome-shell's memory at the end
 

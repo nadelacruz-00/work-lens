@@ -3,7 +3,7 @@ import {
     captureDecision, validateCaptureArgs, TRAY_STATES, MENU_ACTIONS, OWN_APP_ID, isHidden,
     BUS_NAME, OBJECT_PATH, INTERFACE_NAME, INTERFACE_VERSION, dbusErrorName, capturePlan, statusDecision,
     pickCandidate, PICK_TIMEOUT_SECONDS, scaledSize, cursorOffset, trayModel, DEFAULT_STATUS,
-    pickDecision, addHiddenApp, failureError, hiddenReason,
+    pickDecision, addHiddenApp, failureError, hiddenReason, CAPTURE_FAILED,
 } from '../lib/policy.js';
 
 const win = {};
@@ -101,7 +101,7 @@ describe('D-Bus names', () => {
         assert.equal(INTERFACE_VERSION, 1);
     });
     it('maps error names onto the interface error namespace', () => {
-        for (const n of ['NoFocus', 'NoCapture', 'AccessDenied', 'BadArgs', 'Timeout'])
+        for (const n of ['NoFocus', 'NoCapture', 'AccessDenied', 'BadArgs', 'Timeout', 'Failed'])
             assert.equal(dbusErrorName(n), `org.gnome.Shell.Extensions.WorkLens.Error.${n}`);
     });
 });
@@ -247,10 +247,17 @@ describe('addHiddenApp', () => {
     });
 });
 
+describe('CAPTURE_FAILED', () => {
+    it('is a Failed result, distinct from the NoCapture policy refusal', () => {
+        assert.deepEqual(CAPTURE_FAILED, {ok: false, error: 'Failed', message: 'capture failed'});
+    });
+});
+
 describe('failureError', () => {
     it('handler exceptions fail closed per method', () => {
-        assert.equal(failureError('CaptureFocused', 'handler'), 'NoCapture');
-        assert.equal(failureError('PickWindow', 'handler'), 'NoCapture');
+        // A capture or pick that broke is Failed, never a policy refusal.
+        assert.equal(failureError('CaptureFocused', 'handler'), 'Failed');
+        assert.equal(failureError('PickWindow', 'handler'), 'Failed');
         assert.equal(failureError('Pair', 'handler'), 'AccessDenied');
         assert.equal(failureError('SetStatus', 'handler'), 'BadArgs');
         assert.equal(failureError('GetInfo', 'handler'), 'BadArgs');

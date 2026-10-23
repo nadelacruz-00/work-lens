@@ -7,7 +7,9 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 import {PairingState, pairFilePath, normalizePairFile} from './lib/pairing.js';
-import {capturePlan, statusDecision, pickDecision, addHiddenApp, DEFAULT_STATUS} from './lib/policy.js';
+import {
+    capturePlan, statusDecision, pickDecision, addHiddenApp, DEFAULT_STATUS, CAPTURE_FAILED,
+} from './lib/policy.js';
 import {
     focusPayload, shouldEmitFocus, idleTransition, idleThresholdMs, infoJson, lockState, lockTransition,
     pairAnnouncements, TITLE_DEBOUNCE_MS,
@@ -159,7 +161,7 @@ export default class WorkLensExtension extends Extension {
             return {ok: true, value: jpeg};
         } catch (e) {
             console.warn(`WorkLens: capture failed: ${e.message}`);
-            return {ok: false, error: 'NoCapture', message: 'capture failed'};
+            return CAPTURE_FAILED;
         }
     }
 

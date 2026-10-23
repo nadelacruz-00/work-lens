@@ -184,8 +184,8 @@ async function main(address) {
         SetStatus: await remoteError(busCall(client, 'SetStatus', new GLib.Variant('(sss)', ['good', 'idle', '']), '()')),
     };
     check('thrown handlers answer with the per-method error', JSON.stringify(thrown) === JSON.stringify({
-        Pair: `${ERR}AccessDenied`, GetInfo: `${ERR}BadArgs`, CaptureFocused: `${ERR}NoCapture`,
-        PickWindow: `${ERR}NoCapture`, SetStatus: `${ERR}BadArgs`,
+        Pair: `${ERR}AccessDenied`, GetInfo: `${ERR}BadArgs`, CaptureFocused: `${ERR}Failed`,
+        PickWindow: `${ERR}Failed`, SetStatus: `${ERR}BadArgs`,
     }), JSON.stringify(thrown));
     mode = 'badreply';
     const packErr = await remoteError(busCall(client, 'PickWindow', new GLib.Variant('(s)', ['good']), '(s)'));

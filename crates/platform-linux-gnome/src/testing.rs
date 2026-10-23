@@ -143,6 +143,7 @@ pub enum FakeError {
     AccessDenied(String),
     BadArgs(String),
     Timeout(String),
+    Failed(String),
 }
 
 /// A scripted failure for the next call of a method.
@@ -153,6 +154,8 @@ pub enum FakeFailure {
     NoCapture,
     BadArgs,
     Timeout,
+    /// The capture or pick broke (a GNOME API or encoder error).
+    Failed,
 }
 
 impl FakeFailure {
@@ -163,6 +166,7 @@ impl FakeFailure {
             Self::NoCapture => FakeError::NoCapture("focused window may not be captured".into()),
             Self::BadArgs => FakeError::BadArgs("bad arguments".into()),
             Self::Timeout => FakeError::Timeout("pick timed out".into()),
+            Self::Failed => FakeError::Failed("capture failed".into()),
         }
     }
 }

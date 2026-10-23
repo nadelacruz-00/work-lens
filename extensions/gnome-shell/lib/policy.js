@@ -168,9 +168,15 @@ export function addHiddenApp(hiddenApps, wmClass) {
     return {list, changed: true};
 }
 
+/**
+ * CaptureFocused when grabbing or encoding the frame failed (a GNOME API or
+ * encoder error), as opposed to NoCapture, which is a policy refusal.
+ */
+export const CAPTURE_FAILED = Object.freeze({ok: false, error: 'Failed', message: 'capture failed'});
+
 const HANDLER_FAILURE = {
-    CaptureFocused: 'NoCapture',
-    PickWindow: 'NoCapture',
+    CaptureFocused: 'Failed',
+    PickWindow: 'Failed',
     Pair: 'AccessDenied',
     SetStatus: 'BadArgs',
     GetInfo: 'BadArgs',
@@ -179,6 +185,15 @@ const HANDLER_FAILURE = {
 /**
  * Error name for a D-Bus call that failed unexpectedly. `phase` is 'handler'
  * (the handler threw) or 'reply' (its result could not be packed).
+ *
+ * Error names (org.gnome.Shell.Extensions.WorkLens.Error.*):
+ * - NoFocus: nothing is focused.
+ * - NoCapture: policy refusal (hidden or own app, no class, locked).
+ * - AccessDenied: the caller is not the paired one (checked first).
+ * - BadArgs: invalid arguments, or a reply that could not be packed.
+ * - Timeout: PickWindow ended without a pick.
+ * - Failed: capture, encode or GNOME API failure in CaptureFocused or
+ *   PickWindow (the handler threw); the app treats it as a backend error.
  */
 export function failureError(method, phase) {
     if (phase === 'reply')

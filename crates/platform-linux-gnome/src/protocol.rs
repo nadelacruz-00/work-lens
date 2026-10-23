@@ -175,8 +175,16 @@ pub fn tray_status(state: &TrayState) -> (&'static str, &str) {
     }
 }
 
-/// Maps a D-Bus error reply onto a capture error. `NoCapture` means the
-/// focused window may not be captured, which the platform calls `Hidden`.
+/// Maps a D-Bus error reply onto a capture error. The extension's errors:
+///
+/// | Error name     | Meaning                                    | Mapped to      |
+/// |----------------|--------------------------------------------|----------------|
+/// | `NoFocus`      | nothing is focused                         | `NoFocus`      |
+/// | `NoCapture`    | refused: hidden or own app, no class, lock | `Hidden`       |
+/// | `AccessDenied` | caller not paired (checked first)          | `AccessDenied` |
+/// | `BadArgs`      | invalid arguments or an unpackable reply   | `BadArgs`      |
+/// | `Timeout`      | `PickWindow` ended without a pick          | `Timeout`      |
+/// | `Failed`       | capture, encode or GNOME API failure       | `Backend`      |
 pub fn map_error_name(name: &str, message: Option<&str>) -> CaptureError {
     if let Some(short) = name.strip_prefix(ERROR_PREFIX) {
         match short {
@@ -185,6 +193,12 @@ pub fn map_error_name(name: &str, message: Option<&str>) -> CaptureError {
             "AccessDenied" => return CaptureError::AccessDenied,
             "BadArgs" => return CaptureError::BadArgs(message.unwrap_or_default().to_owned()),
             "Timeout" => return CaptureError::Timeout,
+            "Failed" => {
+                return CaptureError::Backend(format!(
+                    "extension: {}",
+                    message.unwrap_or("failed")
+                ));
+            }
             _ => {}
         }
     }
@@ -384,6 +398,8 @@ mod tests {
         assert_eq!(e("AccessDenied"), CaptureError::AccessDenied);
         assert_eq!(e("BadArgs"), CaptureError::BadArgs("m".into()));
         assert_eq!(e("Timeout"), CaptureError::Timeout);
+        // A broken capture is a backend error, never a hidden window.
+        assert_eq!(e("Failed"), CaptureError::Backend("extension: m".into()));
         assert!(matches!(e("Other"), CaptureError::Backend(_)));
         assert_eq!(
             map_error_name("org.freedesktop.DBus.Error.ServiceUnknown", None),

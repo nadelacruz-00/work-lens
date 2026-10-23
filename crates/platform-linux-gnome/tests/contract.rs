@@ -598,6 +598,16 @@ async fn extension_errors_map_to_capture_errors() {
         p.capture_focused(req).await,
         Err(CaptureError::BadArgs(_))
     ));
+    fake.fail_next("CaptureFocused", FakeFailure::Failed);
+    assert!(matches!(
+        p.capture_focused(req).await,
+        Err(CaptureError::Backend(_))
+    ));
+    fake.fail_next("PickWindow", FakeFailure::Failed);
+    assert!(matches!(
+        p.pick_window().await,
+        Err(CaptureError::Backend(_))
+    ));
     fake.fail_next("PickWindow", FakeFailure::Timeout);
     assert_eq!(p.pick_window().await, Err(CaptureError::Timeout));
     fake.set_pick_result("org.example.Secret");
