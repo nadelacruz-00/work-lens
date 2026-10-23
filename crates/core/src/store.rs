@@ -1,0 +1,359 @@
+//! SQLite store with versioned migrations.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+use rusqlite::{Connection, OpenFlags};
+use rusqlite_migration::{M, Migrations};
+
+/// Latest schema version this build understands.
+pub const SCHEMA_VERSION: i64 = 1;
+
+const BUSY_TIMEOUT_MS: u64 = 5000;
+
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error(
+        "database schema {found} is newer than this WorkLens ({supported}); update WorkLens or restore worklens.db.bak-{{n}}"
+    )]
+    SchemaTooNew { found: i64, supported: i64 },
+    #[error("migration failed: {0}")]
+    Migration(String),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("database is busy")]
+    Busy,
+    #[error("crypto error")]
+    Crypto,
+    #[error("sqlite error: {0}")]
+    Sqlite(rusqlite::Error),
+}
+
+impl From<rusqlite::Error> for StoreError {
+    fn from(e: rusqlite::Error) -> Self {
+        if let rusqlite::Error::SqliteFailure(f, _) = &e
+            && f.code == rusqlite::ErrorCode::DatabaseBusy
+        {
+            return Self::Busy;
+        }
+        Self::Sqlite(e)
+    }
+}
+
+/// The ordered migration list; later waves append numbered files.
+pub(crate) fn migrations_vec() -> Vec<M<'static>> {
+    vec![M::up(include_str!("../migrations/0001_init.sql"))]
+}
+
+/// Handle to the WorkLens SQLite database.
+pub struct Store {
+    #[allow(dead_code)] // read via `conn()`, which later tasks call
+    conn: Connection,
+}
+
+impl Store {
+    /// Open (creating and migrating as needed) the database at `path`.
+    pub fn open(path: &Path) -> Result<Store, StoreError> {
+        Self::open_with(path, migrations_vec())
+    }
+
+    /// Open a fresh in-memory database, migrated to the latest schema.
+    pub fn open_in_memory() -> Result<Store, StoreError> {
+        let mut conn = Connection::open_in_memory()?;
+        configure(&conn)?;
+        Migrations::new(migrations_vec())
+            .to_latest(&mut conn)
+            .map_err(|e| StoreError::Migration(e.to_string()))?;
+        Ok(Store { conn })
+    }
+
+    /// Open with an explicit migration list (tests supply failing migrations).
+    pub(crate) fn open_with(path: &Path, list: Vec<M<'static>>) -> Result<Store, StoreError> {
+        let supported = list.len() as i64;
+        let existed = path.exists();
+        let mut backup: Option<PathBuf> = None;
+
+        if existed {
+            let found = read_user_version(path)?;
+            if found > supported {
+                return Err(StoreError::SchemaTooNew { found, supported });
+            }
+            if found < supported {
+                checkpoint(path)?;
+                let bak = backup_path(path, found);
+                std::fs::copy(path, &bak)?;
+                backup = Some(bak);
+            }
+        }
+
+        let mut conn = Connection::open(path)?;
+        configure(&conn)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        match Migrations::new(list).to_latest(&mut conn) {
+            Ok(()) => Ok(Store { conn }),
+            Err(e) => {
+                drop(conn);
+                if let Some(bak) = backup {
+                    restore(path, &bak)?;
+                }
+                Err(StoreError::Migration(e.to_string()))
+            }
+        }
+    }
+
+    // Consumed by the store modules added in later S2 tasks.
+    #[allow(dead_code)]
+    pub(crate) fn conn(&self) -> &Connection {
+        &self.conn
+    }
+}
+
+fn configure(conn: &Connection) -> Result<(), StoreError> {
+    conn.busy_timeout(std::time::Duration::from_millis(BUSY_TIMEOUT_MS))?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    Ok(())
+}
+
+fn read_user_version(path: &Path) -> Result<i64, StoreError> {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    Ok(conn.query_row("PRAGMA user_version", [], |r| r.get(0))?)
+}
+
+/// Fold any WAL content into the main file so a plain file copy is complete.
+fn checkpoint(path: &Path) -> Result<(), StoreError> {
+    let conn = Connection::open(path)?;
+    conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+        .or_else(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => Ok(()),
+            other => Err(other),
+        })?;
+    Ok(())
+}
+
+fn backup_path(path: &Path, from_version: i64) -> PathBuf {
+    let mut s: OsString = path.as_os_str().to_owned();
+    s.push(format!(".bak-{from_version}"));
+    PathBuf::from(s)
+}
+
+fn restore(path: &Path, backup: &Path) -> Result<(), StoreError> {
+    for suffix in ["-wal", "-shm"] {
+        let mut s: OsString = path.as_os_str().to_owned();
+        s.push(suffix);
+        match std::fs::remove_file(PathBuf::from(s)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    std::fs::copy(backup, path)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+    use rusqlite_migration::M;
+    use std::path::{Path, PathBuf};
+
+    const TABLES: [&str; 10] = [
+        "sessions",
+        "projects",
+        "events",
+        "batches",
+        "frames",
+        "tasks",
+        "rules",
+        "eod_drafts",
+        "llm_calls",
+        "settings",
+    ];
+
+    fn version(conn: &Connection) -> i64 {
+        conn.query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    fn assert_all_tables(conn: &Connection) {
+        for t in TABLES {
+            let n: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                    [t],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 1, "table {t} missing");
+        }
+    }
+
+    fn db_path(dir: &tempfile::TempDir) -> PathBuf {
+        dir.path().join("worklens.db")
+    }
+
+    fn bak(path: &Path, n: i64) -> PathBuf {
+        let mut s = path.as_os_str().to_owned();
+        s.push(format!(".bak-{n}"));
+        PathBuf::from(s)
+    }
+
+    #[test]
+    fn schema_version_matches_migration_list() {
+        assert_eq!(SCHEMA_VERSION, 1);
+        assert_eq!(migrations_vec().len() as i64, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn fresh_in_memory_migrates() {
+        let store = Store::open_in_memory().unwrap();
+        assert_eq!(version(store.conn()), 1);
+        assert_all_tables(store.conn());
+        let fk: i64 = store
+            .conn()
+            .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fk, 1);
+    }
+
+    #[test]
+    fn fresh_file_migrates_without_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_path(&dir);
+        let store = Store::open(&path).unwrap();
+        assert_eq!(version(store.conn()), 1);
+        assert_all_tables(store.conn());
+        assert!(!bak(&path, 0).exists());
+    }
+
+    #[test]
+    fn file_db_has_wal_and_busy_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&db_path(&dir)).unwrap();
+        let mode: String = store
+            .conn()
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+        let t: i64 = store
+            .conn()
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(t, 5000);
+        let fk: i64 = store
+            .conn()
+            .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fk, 1);
+    }
+
+    #[test]
+    fn existing_version_zero_file_is_backed_up_then_migrated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_path(&dir);
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch("CREATE TABLE legacy (x INTEGER); INSERT INTO legacy VALUES (7);")
+                .unwrap();
+        }
+        let before = std::fs::read(&path).unwrap();
+        let store = Store::open(&path).unwrap();
+        assert_eq!(version(store.conn()), 1);
+        assert_all_tables(store.conn());
+        assert_eq!(std::fs::read(bak(&path, 0)).unwrap(), before);
+    }
+
+    #[test]
+    fn existing_backup_is_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_path(&dir);
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("CREATE TABLE legacy (x INTEGER);")
+            .unwrap();
+        std::fs::write(bak(&path, 0), b"stale").unwrap();
+        let before = std::fs::read(&path).unwrap();
+        Store::open(&path).unwrap();
+        assert_eq!(std::fs::read(bak(&path, 0)).unwrap(), before);
+    }
+
+    #[test]
+    fn newer_schema_is_refused_and_file_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_path(&dir);
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch("CREATE TABLE t (x); PRAGMA user_version = 99;")
+                .unwrap();
+        }
+        let before = std::fs::read(&path).unwrap();
+        let err = Store::open(&path).err().unwrap();
+        assert!(matches!(
+            err,
+            StoreError::SchemaTooNew {
+                found: 99,
+                supported: 1
+            }
+        ));
+        assert_eq!(
+            err.to_string(),
+            "database schema 99 is newer than this WorkLens (1); update WorkLens or restore worklens.db.bak-{n}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(!bak(&path, 99).exists());
+    }
+
+    #[test]
+    fn failing_migration_restores_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_path(&dir);
+        drop(Store::open(&path).unwrap());
+        let mut list = migrations_vec();
+        list.push(M::up("CREATE TABLE ok_first (x); THIS IS NOT SQL;"));
+        let err = Store::open_with(&path, list).err().unwrap();
+        assert!(matches!(err, StoreError::Migration(_)), "{err:?}");
+        let backup = bak(&path, 1);
+        assert!(backup.exists());
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            std::fs::read(&backup).unwrap()
+        );
+        // restored file is a valid v1 database again, and a stale WAL is gone
+        let store = Store::open(&path).unwrap();
+        assert_eq!(version(store.conn()), 1);
+    }
+
+    #[test]
+    fn hidden_event_with_title_violates_check() {
+        let store = Store::open_in_memory().unwrap();
+        let r = store.conn().execute(
+            "INSERT INTO events (source, title, started_at, hidden) VALUES ('shell','secret',1,1)",
+            [],
+        );
+        assert!(r.is_err());
+        let ok = store.conn().execute(
+            "INSERT INTO events (source, started_at, hidden, hidden_reason) VALUES ('shell',1,1,'self')",
+            [],
+        );
+        assert!(ok.is_ok());
+    }
+
+    #[test]
+    fn unknown_hidden_reason_violates_check() {
+        let store = Store::open_in_memory().unwrap();
+        let r = store.conn().execute(
+            "INSERT INTO events (source, started_at, hidden, hidden_reason) VALUES ('shell',1,1,'personal_profile')",
+            [],
+        );
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn busy_maps_to_busy_variant() {
+        let e = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            None,
+        );
+        assert!(matches!(StoreError::from(e), StoreError::Busy));
+    }
+}
