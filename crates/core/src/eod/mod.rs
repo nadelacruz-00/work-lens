@@ -3,3 +3,4 @@
 pub mod drafts;
 pub mod model;
 pub mod pass2;
+pub mod render;

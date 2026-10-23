@@ -1,0 +1,20 @@
+---
+source: crates/core/tests/render_goldens.rs
+expression: out
+---
+<h3>Completed</h3>
+<ul>
+<li>Finished the Pulley Honey lemon loom review</li>
+<li>Completed the Pudding Lizard kernel pass</li>
+</ul>
+
+<h3>In Progress</h3>
+<ul>
+<li>Pebble Helmet fabric clean-up</li>
+</ul>
+
+<h3>Up Next</h3>
+<ul>
+<li>Plan the Yarn Mallet follow-up</li>
+<li>Review the Swallow Cork muffin notes</li>
+</ul>

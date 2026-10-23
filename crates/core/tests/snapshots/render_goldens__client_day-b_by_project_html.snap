@@ -1,0 +1,26 @@
+---
+source: crates/core/tests/render_goldens.rs
+expression: out
+---
+<h3>Zucchini Cabbage</h3>
+<ul>
+<li>Completed the Prairie Zucchini statue walkthrough</li>
+<li>Start the Rabbit Zucchini cable jigsaw</li>
+</ul>
+
+<h3>Oasis Copper</h3>
+<ul>
+<li>Reworked the Skillet Pebble rocket notes &amp; examples</li>
+<li>Planet Heron clover review</li>
+</ul>
+
+<h3>River Wicker</h3>
+<ul>
+<li>Reviewed River Fossil horizon findings</li>
+<li>Follow up on the Nickel Lantern wrench</li>
+</ul>
+
+<h3>Other</h3>
+<ul>
+<li>Lemon Lamp cucumber clean-up</li>
+</ul>

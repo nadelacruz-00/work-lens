@@ -1,0 +1,32 @@
+{
+  "done": [
+    {
+      "text": "Reviewed the Cricket Pigeon plan and updated the Velvet Plum notes",
+      "projectId": 1
+    },
+    {
+      "text": "Finished the Cobble Beacon channel setup",
+      "projectId": 3
+    },
+    {
+      "text": "Tidied the Kitten Canyon trowel checklist",
+      "projectId": 1
+    }
+  ],
+  "inProgress": [
+    {
+      "text": "Drafting the Caramel Acorn beacon summary",
+      "projectId": 2
+    }
+  ],
+  "upNext": [
+    {
+      "text": "Plan the Plank Kernel marble follow-up",
+      "projectId": 2
+    },
+    {
+      "text": "Catch up on general admin",
+      "projectId": null
+    }
+  ]
+}
