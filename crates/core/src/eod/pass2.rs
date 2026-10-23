@@ -2,8 +2,10 @@
 
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 
 use chrono::{FixedOffset, NaiveDate};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use super::model::{EodDraft, EodItem, Project};
@@ -36,6 +38,18 @@ pub struct ProjectSummary {
     pub top_titles: Vec<String>,
 }
 
+/// A pass-1 task as pass 2 sees it: no timestamps, only its duration.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Pass2Task {
+    pub title: String,
+    pub category: String,
+    pub apps: Vec<String>,
+    pub details: Vec<String>,
+    pub confidence: Option<f64>,
+    pub minutes: i64,
+}
+
 /// A manually entered piece of work.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -52,7 +66,7 @@ pub struct Pass2Input {
     pub day: NaiveDate,
     pub projects: Vec<Project>,
     pub project_summaries: Vec<ProjectSummary>,
-    pub tasks: Vec<TimelineEntry>,
+    pub tasks: Vec<Pass2Task>,
     pub manual_tasks: Vec<ManualTask>,
     pub hidden_minutes: i64,
     pub afk_minutes: i64,
@@ -171,8 +185,33 @@ fn source_of(s: &str) -> Source {
 
 #[derive(Default)]
 struct Bucket {
-    ms: i64,
+    /// Shell and manual intervals; their union is the project's work time.
+    spans: Vec<(Millis, Millis)>,
     titles: BTreeMap<String, u32>,
+}
+
+fn union_ms(spans: &mut [(Millis, Millis)]) -> i64 {
+    spans.sort_unstable();
+    let mut total = 0;
+    let mut cur: Option<(Millis, Millis)> = None;
+    for &(s, e) in spans.iter() {
+        match cur {
+            Some((cs, ce)) if s <= ce => cur = Some((cs, ce.max(e))),
+            Some((cs, ce)) => {
+                total += ce - cs;
+                cur = Some((s, e));
+            }
+            None => cur = Some((s, e)),
+        }
+    }
+    if let Some((cs, ce)) = cur {
+        total += ce - cs;
+    }
+    total
+}
+
+fn overlap(a: (Millis, Millis), b: (Millis, Millis)) -> i64 {
+    (a.1.min(b.1) - a.0.max(b.0)).max(0)
 }
 
 /// Shared by the database and fixture paths so both yield the same structure.
@@ -187,53 +226,89 @@ fn assemble(
 ) -> Pass2Input {
     let known = |id: i64| projects.iter().any(|p| p.id == id);
     let (mut hidden_ms, mut afk_ms) = (0i64, 0i64);
-    let mut buckets: BTreeMap<Option<i64>, Bucket> = BTreeMap::new();
-    let mut manual: Vec<(Millis, ManualTask, i64)> = Vec::new();
-
+    // Visible events with their span clipped to the day.
+    let mut visible: Vec<(&EventRow, Source, (Millis, Millis))> = Vec::new();
     for e in &events {
         let end = e.end_ms.unwrap_or(e.start_ms);
-        let dur = (end.min(range.end_ms) - e.start_ms.max(range.start_ms)).max(0);
+        let span = (e.start_ms.max(range.start_ms), end.min(range.end_ms));
+        let dur = (span.1 - span.0).max(0);
         if e.hidden {
             hidden_ms += dur;
-            continue;
-        }
-        if e.afk {
+        } else if e.afk {
             afk_ms += dur;
+        } else {
+            visible.push((e, source_of(&e.source), span));
+        }
+    }
+    let by_rules = |e: &EventRow, src: Source| {
+        resolve_project(
+            rules,
+            &EventFacts {
+                source: src,
+                app_id: e.app_id.as_deref(),
+                title: e.title.as_deref(),
+                url: e.url.as_deref(),
+            },
+        )
+        .filter(|id| known(*id))
+    };
+    // Browser events: stored project, else rules.
+    let browser_projects: Vec<(usize, Option<i64>)> = visible
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, src, _))| *src == Source::Browser)
+        .map(|(i, (e, src, _))| {
+            let pid = match e.project_id {
+                Some(id) => Some(id).filter(|id| known(*id)),
+                None => by_rules(e, *src),
+            };
+            (i, pid)
+        })
+        .collect();
+    let project_of = |i: usize, e: &EventRow, src: Source, span: (Millis, Millis)| {
+        if let Some(id) = e.project_id {
+            return Some(id).filter(|id| known(*id));
+        }
+        if src == Source::Browser {
+            return browser_projects
+                .iter()
+                .find(|(j, _)| *j == i)
+                .and_then(|b| b.1);
+        }
+        // A window with no stored project takes the project of the browser
+        // event it overlaps most, before rules are tried.
+        browser_projects
+            .iter()
+            .filter_map(|(j, pid)| Some((overlap(span, visible[*j].2), (*pid)?)))
+            .filter(|(ov, _)| *ov > 0)
+            .max_by_key(|(ov, pid)| (*ov, Reverse(*pid)))
+            .map(|(_, pid)| pid)
+            .or_else(|| by_rules(e, src))
+    };
+
+    let mut buckets: BTreeMap<Option<i64>, Bucket> = BTreeMap::new();
+    let mut manual: Vec<(Millis, ManualTask, i64)> = Vec::new();
+    for (i, (e, src, span)) in visible.iter().enumerate() {
+        let pid = project_of(i, e, *src, *span);
+        let bucket = buckets.entry(pid).or_default();
+        if *src != Source::Browser && span.1 > span.0 {
+            bucket.spans.push(*span);
+        }
+        let title = e.title.as_deref().map(str::trim).unwrap_or_default();
+        if title.is_empty() {
             continue;
         }
-        let src = source_of(&e.source);
-        let pid = e.project_id.filter(|id| known(*id)).or_else(|| {
-            if e.project_id.is_some() {
-                return None;
-            }
-            resolve_project(
-                rules,
-                &EventFacts {
-                    source: src,
-                    app_id: e.app_id.as_deref(),
-                    title: e.title.as_deref(),
-                    url: e.url.as_deref(),
+        if *src == Source::Manual {
+            manual.push((
+                e.start_ms,
+                ManualTask {
+                    text: sanitize_title_pattern("", title, MAX_MANUAL_CHARS),
+                    project_id: pid,
+                    minutes: 0,
                 },
-            )
-            .filter(|id| known(*id))
-        });
-        let bucket = buckets.entry(pid).or_default();
-        bucket.ms += dur;
-        let title = e.title.as_deref().map(str::trim).unwrap_or_default();
-        if src == Source::Manual {
-            if !title.is_empty() {
-                let text = sanitize_title_pattern("", title, MAX_MANUAL_CHARS);
-                manual.push((
-                    e.start_ms,
-                    ManualTask {
-                        text,
-                        project_id: pid,
-                        minutes: 0,
-                    },
-                    dur,
-                ));
-            }
-        } else if !title.is_empty() {
+                (span.1 - span.0).max(0),
+            ));
+        } else {
             let t =
                 sanitize_title_pattern(e.app_id.as_deref().unwrap_or(""), title, MAX_TITLE_CHARS);
             if !t.is_empty() {
@@ -259,8 +334,9 @@ fn assemble(
     let mut ordered: Vec<(Option<i64>, Bucket)> = buckets.into_iter().collect();
     // BTreeMap puts None first; Unassigned goes last.
     ordered.sort_by_key(|(id, _)| id.is_none());
-    for (id, b) in ordered {
-        if b.ms == 0 && b.titles.is_empty() {
+    for (id, mut b) in ordered {
+        let ms = union_ms(&mut b.spans);
+        if ms == 0 && b.titles.is_empty() {
             continue;
         }
         let mut titles: Vec<(String, u32)> = b.titles.into_iter().collect();
@@ -270,11 +346,25 @@ fn assemble(
         project_summaries.push(ProjectSummary {
             project_id: id,
             name: name_of(id),
-            minutes: minutes(b.ms),
+            minutes: minutes(ms),
             top_titles: titles.into_iter().map(|t| t.0).collect(),
         });
     }
 
+    let tasks = tasks
+        .into_iter()
+        .map(|t| Pass2Task {
+            minutes: minutes(overlap(
+                (t.start_ms, t.end_ms),
+                (range.start_ms, range.end_ms),
+            )),
+            title: t.title,
+            category: t.category,
+            apps: t.apps,
+            details: t.details,
+            confidence: t.confidence,
+        })
+        .collect();
     let mut input = Pass2Input {
         day: range.day,
         projects,
@@ -442,6 +532,39 @@ struct RawItem {
     project_id: Option<i64>,
 }
 
+/// Removes clock times (and a directly preceding "at"/"@") from `text`,
+/// collapses whitespace and trims stray punctuation left at the ends.
+fn scrub_clock_times(text: &str) -> String {
+    static CLOCK: OnceLock<Option<Regex>> = OnceLock::new();
+    let re = CLOCK.get_or_init(|| {
+        Regex::new(r"(?i)(?:\bat\s+|@\s*)?\b\d{1,2}[:.]\d{2}(?::\d{2})?(?:\s?[ap]\.?m\b\.?)?").ok()
+    });
+    let Some(re) = re else {
+        return text.trim().to_string();
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    let mut scrubbed = false;
+    for m in re.find_iter(text) {
+        // "1.234" is not a time: the match must not run into more digits.
+        if text[m.end()..].starts_with(|c: char| c.is_ascii_digit()) {
+            continue;
+        }
+        out.push_str(&text[last..m.start()]);
+        out.push(' ');
+        last = m.end();
+        scrubbed = true;
+    }
+    out.push_str(&text[last..]);
+    let collapsed = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    if !scrubbed {
+        return collapsed;
+    }
+    collapsed
+        .trim_matches(|c: char| c.is_whitespace() || ",;:-\u{2013}\u{2014}()[]".contains(c))
+        .to_string()
+}
+
 /// Parses model content into a draft; unknown project ids become `None`.
 pub fn parse_draft(content: &str, input: &Pass2Input) -> Result<EodDraft, LlmError> {
     if content.trim().is_empty() {
@@ -454,9 +577,9 @@ pub fn parse_draft(content: &str, input: &Pass2Input) -> Result<EodDraft, LlmErr
     let items = |list: Vec<RawItem>| -> Vec<EodItem> {
         list.into_iter()
             .filter_map(|i| {
-                let text = i.text.trim();
+                let text = scrub_clock_times(&i.text);
                 (!text.is_empty()).then(|| EodItem {
-                    text: text.to_string(),
+                    text,
                     project_id: i
                         .project_id
                         .filter(|id| input.projects.iter().any(|p| p.id == *id)),
@@ -581,6 +704,17 @@ mod tests {
             Some(1),
             T0,
             Some(T0 + 30 * MIN),
+            false,
+            false,
+        );
+        ev(
+            &s,
+            "browser",
+            Some("firefox"),
+            Some("Spec"),
+            Some(1),
+            T0 + 5 * MIN,
+            Some(T0 + 25 * MIN),
             false,
             false,
         );
@@ -908,8 +1042,197 @@ mod tests {
             let i = Pass2Input::from_fixture(&fixture(name)).unwrap();
             assert!(i.work_minutes() > 0, "{name}");
             assert!(i.serialized_len() <= MAX_INPUT_CHARS, "{name}");
-            println!("SIZE {name} {}", i.serialized_len());
         }
+    }
+
+    #[test]
+    fn overlapping_browser_event_adds_titles_but_no_minutes() {
+        let s = store_with_projects();
+        ev(
+            &s,
+            "shell",
+            Some("code"),
+            Some("a.rs"),
+            Some(1),
+            T0,
+            Some(T0 + 60 * MIN),
+            false,
+            false,
+        );
+        ev(
+            &s,
+            "browser",
+            Some("firefox"),
+            Some("Docs - Mozilla Firefox"),
+            Some(1),
+            T0 + 10 * MIN,
+            Some(T0 + 40 * MIN),
+            false,
+            false,
+        );
+        let i = build(&s);
+        assert_eq!(i.work_minutes(), 60);
+        assert_eq!(i.project_summaries[0].minutes, 60);
+        let mut titles = i.project_summaries[0].top_titles.clone();
+        titles.sort();
+        assert_eq!(titles, vec!["Docs", "a.rs"]);
+    }
+
+    #[test]
+    fn overlapping_shell_and_manual_are_unioned() {
+        let s = store_with_projects();
+        ev(
+            &s,
+            "shell",
+            Some("code"),
+            Some("a"),
+            Some(1),
+            T0,
+            Some(T0 + 30 * MIN),
+            false,
+            false,
+        );
+        ev(
+            &s,
+            "manual",
+            None,
+            Some("Call"),
+            Some(1),
+            T0 + 20 * MIN,
+            Some(T0 + 50 * MIN),
+            false,
+            false,
+        );
+        let i = build(&s);
+        assert_eq!(i.project_summaries[0].minutes, 50);
+        assert_eq!(i.manual_tasks[0].minutes, 30);
+    }
+
+    #[test]
+    fn browser_event_supplies_project_before_rules_with_largest_overlap() {
+        let s = store_with_projects();
+        insert_rule(&s, "payroll", RuleKind::Title, RuleMode::Substring, 1).unwrap();
+        ev(
+            &s,
+            "shell",
+            Some("firefox"),
+            Some("payroll window"),
+            None,
+            T0,
+            Some(T0 + 60 * MIN),
+            false,
+            false,
+        );
+        ev(
+            &s,
+            "browser",
+            Some("firefox"),
+            Some("one"),
+            Some(1),
+            T0,
+            Some(T0 + 10 * MIN),
+            false,
+            false,
+        );
+        ev(
+            &s,
+            "browser",
+            Some("firefox"),
+            Some("two"),
+            Some(2),
+            T0 + 20 * MIN,
+            Some(T0 + 50 * MIN),
+            false,
+            false,
+        );
+        let i = build(&s);
+        let m: Vec<_> = i
+            .project_summaries
+            .iter()
+            .map(|p| (p.project_id, p.minutes))
+            .collect();
+        assert_eq!(m, vec![(Some(1), 0), (Some(2), 60)]);
+    }
+
+    #[test]
+    fn stored_project_beats_browser_overlap() {
+        let s = store_with_projects();
+        ev(
+            &s,
+            "shell",
+            Some("firefox"),
+            Some("w"),
+            Some(1),
+            T0,
+            Some(T0 + 30 * MIN),
+            false,
+            false,
+        );
+        ev(
+            &s,
+            "browser",
+            Some("firefox"),
+            Some("t"),
+            Some(2),
+            T0,
+            Some(T0 + 30 * MIN),
+            false,
+            false,
+        );
+        let i = build(&s);
+        let m: Vec<_> = i
+            .project_summaries
+            .iter()
+            .map(|p| (p.project_id, p.minutes))
+            .collect();
+        assert_eq!(m, vec![(Some(1), 30), (Some(2), 0)]);
+    }
+
+    #[test]
+    fn tasks_carry_minutes_not_timestamps() {
+        let s = store_with_projects();
+        s.conn()
+            .execute(
+                "INSERT INTO tasks(started_at,ended_at,title) VALUES (?1,?2,'t')",
+                rusqlite::params![T0, T0 + 25 * MIN],
+            )
+            .unwrap();
+        let v = serde_json::to_value(build(&s)).unwrap();
+        assert_eq!(v["tasks"][0]["minutes"], 25);
+        assert!(v["tasks"][0].get("startMs").is_none() && v["tasks"][0].get("endMs").is_none());
+    }
+
+    fn scrubbed(text: &str) -> Vec<EodItem> {
+        let i = Pass2Input::from_fixture(&fixture("day-a")).unwrap();
+        let content = serde_json::json!({
+            "done": [{"text": text, "projectId": null}],
+            "inProgress": [{"text": "keep me", "projectId": null}],
+            "upNext": []
+        })
+        .to_string();
+        parse_draft(&content, &i).unwrap().done
+    }
+
+    #[test]
+    fn clock_times_are_scrubbed_from_item_text() {
+        let text = |t: &str| scrubbed(t).first().map(|i| i.text.clone());
+        assert_eq!(
+            text("Call with team at 09:15 about scope").as_deref(),
+            Some("Call with team about scope")
+        );
+        assert_eq!(text("10.30am review").as_deref(), Some("review"));
+        assert_eq!(
+            text("Standup @ 9:05 p.m. notes").as_deref(),
+            Some("Standup notes")
+        );
+        assert_eq!(text("Sync 14:00:30 done").as_deref(), Some("Sync done"));
+        assert_eq!(text("Ship 2pm build").as_deref(), Some("Ship 2pm build"));
+        assert_eq!(
+            text("Bumped to v1.234 release").as_deref(),
+            Some("Bumped to v1.234 release")
+        );
+        assert_eq!(text("09:15"), None);
+        assert_eq!(text("at 09:15 - 10:00"), None);
     }
 
     const GOOD: &str = r#"{"done":[{"text":"Shipped it","projectId":1}],"inProgress":[],"upNext":[{"text":"Next","projectId":null}]}"#;

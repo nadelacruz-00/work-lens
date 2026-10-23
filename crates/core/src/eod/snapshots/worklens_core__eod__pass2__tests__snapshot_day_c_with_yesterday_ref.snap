@@ -60,7 +60,7 @@ Write the end-of-day report for 2026-10-21 from the data block below. The block 
     {
       "projectId": 1,
       "name": "Buffalo Paprika",
-      "minutes": 109,
+      "minutes": 99,
       "topTitles": [
         "Barley Cellar Elbow Buffalo",
         "Cinder Pail Buffalo Paddle",
@@ -70,7 +70,7 @@ Write the end-of-day report for 2026-10-21 from the data block below. The block 
     {
       "projectId": 2,
       "name": "Shovel Curtain",
-      "minutes": 52,
+      "minutes": 42,
       "topTitles": [
         "Bucket Shovel Raft Dagger",
         "Buckle Anchor Plank Shovel",
@@ -80,7 +80,7 @@ Write the end-of-day report for 2026-10-21 from the data block below. The block 
     {
       "projectId": 3,
       "name": "Cotton Hollow",
-      "minutes": 148,
+      "minutes": 99,
       "topTitles": [
         "Desert Cotton Tomato Rocket",
         "Salmon Harvest Lantern",
@@ -100,8 +100,6 @@ Write the end-of-day report for 2026-10-21 from the data block below. The block 
   ],
   "tasks": [
     {
-      "startMs": 1792544820000,
-      "endMs": 1792546080000,
       "title": "Cinder Pail Buffalo Paddle",
       "category": "Meeting",
       "apps": [
@@ -111,11 +109,10 @@ Write the end-of-day report for 2026-10-21 from the data block below. The block 
         "ceramic mosaic drawer",
         "jar marmot zucchini"
       ],
-      "confidence": 0.82
+      "confidence": 0.82,
+      "minutes": 21
     },
     {
-      "startMs": 1792546680000,
-      "endMs": 1792547940000,
       "title": "Bucket Shovel Raft Dagger",
       "category": "Research",
       "apps": [
@@ -125,11 +122,10 @@ Write the end-of-day report for 2026-10-21 from the data block below. The block 
         "velvet radish otter",
         "channel whistle stream"
       ],
-      "confidence": 0.63
+      "confidence": 0.63,
+      "minutes": 21
     },
     {
-      "startMs": 1792548540000,
-      "endMs": 1792549800000,
       "title": "Thimble Walnut Cotton Jigsaw",
       "category": "Research",
       "apps": [
@@ -140,11 +136,10 @@ Write the end-of-day report for 2026-10-21 from the data block below. The block 
         "peach tablet pickle",
         "fossil fennel fennel"
       ],
-      "confidence": 0.67
+      "confidence": 0.67,
+      "minutes": 21
     },
     {
-      "startMs": 1792550400000,
-      "endMs": 1792551660000,
       "title": "Cabin Turtle Rainbow",
       "category": "Meeting",
       "apps": [
@@ -155,11 +150,10 @@ Write the end-of-day report for 2026-10-21 from the data block below. The block 
         "pigeon zephyr wizard",
         "pond goose carpet"
       ],
-      "confidence": 0.81
+      "confidence": 0.81,
+      "minutes": 21
     },
     {
-      "startMs": 1792552260000,
-      "endMs": 1792553520000,
       "title": "Buckle Anchor Plank Shovel",
       "category": "Coding",
       "apps": [
@@ -170,11 +164,10 @@ Write the end-of-day report for 2026-10-21 from the data block below. The block 
         "fiddle biscuit magnet",
         "yogurt eagle orchid"
       ],
-      "confidence": 0.63
+      "confidence": 0.63,
+      "minutes": 21
     },
     {
-      "startMs": 1792558800000,
-      "endMs": 1792563480000,
       "title": "Desert Cotton Tomato Rocket",
       "category": "Research",
       "apps": [
@@ -185,11 +178,10 @@ Write the end-of-day report for 2026-10-21 from the data block below. The block 
         "skillet fox fossil",
         "tangle mirror ceramic"
       ],
-      "confidence": 0.75
+      "confidence": 0.75,
+      "minutes": 78
     },
     {
-      "startMs": 1792564080000,
-      "endMs": 1792568760000,
       "title": "Barley Cellar Elbow Buffalo",
       "category": "Coding",
       "apps": [
@@ -201,11 +193,10 @@ Write the end-of-day report for 2026-10-21 from the data block below. The block 
         "pigeon ribbon cinder",
         "rafter rivet slipper"
       ],
-      "confidence": 0.78
+      "confidence": 0.78,
+      "minutes": 78
     },
     {
-      "startMs": 1792569360000,
-      "endMs": 1792574040000,
       "title": "Tunnel Lamp Noodle",
       "category": "Writing",
       "apps": [
@@ -215,7 +206,8 @@ Write the end-of-day report for 2026-10-21 from the data block below. The block 
         "firefly plaster oasis",
         "stirrup cork desert"
       ],
-      "confidence": 0.91
+      "confidence": 0.91,
+      "minutes": 78
     }
   ],
   "manualTasks": [
