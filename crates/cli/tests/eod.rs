@@ -32,7 +32,8 @@ fn golden(name: &str) -> String {
     let path = root().join(format!(
         "crates/core/tests/snapshots/render_goldens__{name}.snap"
     ));
-    let text = std::fs::read_to_string(path).unwrap();
+    // A CRLF checkout (Windows `core.autocrlf=true`) must compare equal.
+    let text = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
     let body = text.splitn(3, "---\n").nth(2).unwrap();
     body.trim_end().to_string()
 }

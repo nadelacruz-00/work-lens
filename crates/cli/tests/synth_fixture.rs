@@ -102,13 +102,14 @@ fn regenerating_reproduces_the_committed_fixture_days() {
             "{name}: {}",
             String::from_utf8_lossy(&o.stderr)
         );
-        let want = std::fs::read(committed().join(name)).unwrap();
-        assert_eq!(
-            std::fs::read(&out).unwrap(),
-            want,
-            "{name} differs from fixtures/days/"
-        );
-        assert_eq!(want.last(), Some(&b'\n'));
+        // Compare as LF text so a CRLF checkout of the committed file matches.
+        let want = std::fs::read_to_string(committed().join(name))
+            .unwrap()
+            .replace("\r\n", "\n");
+        let got = std::fs::read_to_string(&out).unwrap();
+        assert!(!got.contains('\r'), "{name}: generator must write LF");
+        assert_eq!(got, want, "{name} differs from fixtures/days/");
+        assert!(want.ends_with('\n'));
     }
 }
 

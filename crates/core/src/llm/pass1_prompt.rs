@@ -33,7 +33,7 @@ pub fn build_pass1(
     ctx: &BatchContext,
     never_include: &[String],
 ) -> (String, String, Vec<LlmImage>) {
-    let mut system = SYSTEM_PROMPT.trim_end().to_string();
+    let mut system = super::prompt_text(SYSTEM_PROMPT);
     if !never_include.is_empty() {
         system.push_str("\n\nNever include:");
         for item in never_include {

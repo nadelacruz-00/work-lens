@@ -508,7 +508,7 @@ pub fn build_request(input: &Pass2Input, model: &str, fallback_models: &[String]
     LlmRequest {
         model: model.to_string(),
         fallback_models: fallback_models.to_vec(),
-        system_prompt: SYSTEM_PROMPT.trim_end().to_string(),
+        system_prompt: crate::llm::prompt_text(SYSTEM_PROMPT),
         user_text,
         images: Vec::new(),
         json_mode: true,

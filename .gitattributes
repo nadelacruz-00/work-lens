@@ -1,0 +1,22 @@
+# Keep LF everywhere, including Windows checkouts with core.autocrlf=true:
+# goldens, fixtures and embedded prompts are compared byte for byte.
+* text=auto eol=lf
+
+*.rs    text eol=lf
+*.snap  text eol=lf
+*.json  text eol=lf
+*.md    text eol=lf
+*.sql   text eol=lf
+*.txt   text eol=lf
+*.toml  text eol=lf
+*.yml   text eol=lf
+*.ts    text eol=lf
+*.tsx   text eol=lf
+*.css   text eol=lf
+*.html  text eol=lf
+
+*.png   binary
+*.jpg   binary
+*.ico   binary
+*.icns  binary
+*.db    binary
