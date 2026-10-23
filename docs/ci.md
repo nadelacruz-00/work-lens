@@ -1,0 +1,35 @@
+# CI
+
+Workflow: `.github/workflows/ci.yml`. Dependency updates: `.github/dependabot.yml` (weekly, minor and patch grouped per ecosystem).
+
+## Jobs
+
+- `test` (ubuntu-24.04, ubuntu-24.04-arm, windows-latest, macos-latest): builds the frontend, then formats, lints and tests the whole workspace on every platform, so the Tauri crate and the platform crates compile everywhere.
+  - `npm ci`, `npm run build`, `npm test` in `apps/desktop`: the Tauri crate needs `apps/desktop/dist` at compile time, so the frontend must be built before any cargo command.
+  - `cargo fmt --all -- --check` (ubuntu-24.04 only): formatting is platform independent.
+  - `cargo clippy --workspace --all-targets -- -D warnings`: no warnings anywhere, including the Tauri crate (it is not a default member, hence `--workspace`).
+  - `cargo test --workspace`: unit and integration tests, including the fixtures denylist leak guard in `crates/core/tests/`.
+- `audit` (ubuntu-24.04): `cargo audit` for known Rust advisories and `npm audit --audit-level=high` for high or critical npm advisories.
+
+## Reproduce locally
+
+```sh
+cd apps/desktop && npm ci && npm run build && npm test && cd ../..
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo audit && (cd apps/desktop && npm audit --audit-level=high)
+```
+
+On Linux the Tauri crate needs the system packages listed in the workflow (`libwebkit2gtk-4.1-dev` and friends). Without them, drop `--workspace` to skip the Tauri crate.
+
+## P12: arm runner fallback
+
+The `ubuntu-24.04-arm` runner's availability is verified by the first CI run. If it is unavailable, build and test aarch64 with `cross` on x86_64. This is the documented second path:
+
+```sh
+cargo install cross --locked
+cross test --workspace --exclude worklens-desktop --target aarch64-unknown-linux-gnu
+```
+
+The Tauri crate is excluded because `cross` images do not ship the WebKitGTK arm64 development packages.
