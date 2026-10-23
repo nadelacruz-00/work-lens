@@ -477,6 +477,16 @@ async fn signals_are_unicast_to_the_paired_client_only() {
     );
 }
 
+/// What pairing re-announces, without the settled link (which races it).
+async fn announced(p: &GnomePlatform) -> Vec<PlatformEvent> {
+    let mut events = p.events();
+    let got = drain(&mut events).await;
+    assert!(got.contains(&PlatformEvent::Link(Link::Paired)), "{got:?}");
+    got.into_iter()
+        .filter(|e| !matches!(e, PlatformEvent::Link(_)))
+        .collect()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn state_announced_right_after_pair_is_received() {
     let env = env_or_skip!();
@@ -485,22 +495,32 @@ async fn state_announced_right_after_pair_is_received() {
     opts.focus_json = Some(FOCUS_A.into());
     let _fake = FakeExtension::start(env.bus.address(), opts).await.unwrap();
     let p = env.connect().await;
-    let mut events = p.events();
 
-    // The settled link and the announced state race; the announced state
-    // keeps its order.
-    let got = drain(&mut events).await;
-    let announced: Vec<_> = got
-        .iter()
-        .filter(|e| !matches!(e, PlatformEvent::Link(_)))
-        .cloned()
-        .collect();
-    assert!(got.contains(&PlatformEvent::Link(Link::Paired)), "{got:?}");
+    // Lock and idle state are both stated; no focus while locked.
     assert_eq!(
-        announced,
+        announced(&p).await,
         [
             PlatformEvent::Session(SessionSignal::Locked),
-            focus(FOCUS_A)
+            PlatformEvent::Session(SessionSignal::Active),
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unlocked_and_idle_are_announced_too_then_the_focus() {
+    let env = env_or_skip!();
+    let mut opts = env.opts();
+    opts.idle = true;
+    opts.focus_json = Some(FOCUS_A.into());
+    let _fake = FakeExtension::start(env.bus.address(), opts).await.unwrap();
+    let p = env.connect().await;
+
+    assert_eq!(
+        announced(&p).await,
+        [
+            PlatformEvent::Session(SessionSignal::Unlocked),
+            PlatformEvent::Session(SessionSignal::Idle),
+            focus(FOCUS_A),
         ]
     );
 }

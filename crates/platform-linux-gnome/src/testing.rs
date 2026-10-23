@@ -1,7 +1,8 @@
 //! Test support (feature `test-util`): a private `dbus-daemon` and a fake
 //! WorkLens extension that mirrors `extensions/gnome-shell` (pairing against
-//! the pair file, one bound caller, unicast signals, re-announce on `Pair`,
-//! error names). Never connects to the user's session bus.
+//! the pair file, one bound caller, unicast signals, re-announce of lock,
+//! idle and focus state on `Pair`, error names). Never connects to the
+//! user's session bus.
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
@@ -178,9 +179,12 @@ pub struct FakeOptions {
     pub pair_file: PathBuf,
     /// Bytes `CaptureFocused` returns.
     pub jpeg: Vec<u8>,
-    /// Re-announce `Locked` on `Pair`.
+    /// The session is locked: `Pair` re-announces `Locked` (else `Unlocked`)
+    /// and no focus.
     pub locked: bool,
-    /// Re-announce this `FocusChanged` payload on `Pair`.
+    /// The session is idle: `Pair` re-announces `Idle` (else `Active`).
+    pub idle: bool,
+    /// The current focus, re-announced on `Pair` while unlocked.
     pub focus_json: Option<String>,
     /// Hold every `Pair` reply this long.
     pub pair_delay: Option<Duration>,
@@ -214,6 +218,7 @@ impl FakeOptions {
             pair_file: pair_file.into(),
             jpeg: b"\xff\xd8\xff\xe0fake-jpeg\xff\xd9".to_vec(),
             locked: false,
+            idle: false,
             focus_json: None,
             pair_delay: None,
             capture_delay: None,
@@ -313,7 +318,7 @@ impl FakeIface {
         if let Some(delay) = delay {
             tokio::time::sleep(delay).await;
         }
-        let (announce, focus) = {
+        let (locked, idle, focus) = {
             let mut st = lock(&self.state);
             let expected = std::fs::read_to_string(&st.opts.pair_file)
                 .ok()
@@ -323,15 +328,22 @@ impl FakeIface {
                 _ => return Ok(false),
             }
             st.bound = Some((sender.clone(), token));
-            (st.opts.locked, st.opts.focus_json.clone())
+            (st.opts.locked, st.opts.idle, st.opts.focus_json.clone())
         };
-        // Re-announce state to the new caller once the reply is out.
+        // Re-announce state to the new caller once the reply is out, like
+        // lib/signals.js pairAnnouncements: lock state, idle state, then the
+        // focus unless locked.
         let conn = conn.clone();
         tokio::spawn(async move {
-            if announce {
-                let _ = emit_to(&conn, &sender, signal::LOCKED, None).await;
-            }
-            if let Some(json) = focus {
+            let lock = if locked {
+                signal::LOCKED
+            } else {
+                signal::UNLOCKED
+            };
+            let idle = if idle { signal::IDLE } else { signal::ACTIVE };
+            let _ = emit_to(&conn, &sender, lock, None).await;
+            let _ = emit_to(&conn, &sender, idle, None).await;
+            if let (false, Some(json)) = (locked, focus) {
                 let _ = emit_to(&conn, &sender, signal::FOCUS_CHANGED, Some(&json)).await;
             }
         });

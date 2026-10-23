@@ -130,16 +130,25 @@ describe('title debounce', () => {
 });
 
 describe('pairAnnouncements', () => {
-    it('unlocked and active: only the current focus', () => {
-        assert.deepEqual(pairAnnouncements({locked: false, idle: false}), {signals: [], focus: true});
+    it('unlocked and active: Unlocked, Active, then the current focus', () => {
+        assert.deepEqual(pairAnnouncements({locked: false, idle: false}),
+            {signals: ['Unlocked', 'Active'], focus: true});
     });
-    it('locked: Locked, and no focus', () => {
-        assert.deepEqual(pairAnnouncements({locked: true, idle: false}), {signals: ['Locked'], focus: false});
+    it('locked: Locked, Active, and no focus', () => {
+        assert.deepEqual(pairAnnouncements({locked: true, idle: false}),
+            {signals: ['Locked', 'Active'], focus: false});
     });
-    it('idle: Idle, then focus', () => {
-        assert.deepEqual(pairAnnouncements({locked: false, idle: true}), {signals: ['Idle'], focus: true});
+    it('idle: Unlocked, Idle, then focus', () => {
+        assert.deepEqual(pairAnnouncements({locked: false, idle: true}),
+            {signals: ['Unlocked', 'Idle'], focus: true});
     });
     it('locked and idle: Locked then Idle, no focus', () => {
         assert.deepEqual(pairAnnouncements({locked: true, idle: true}), {signals: ['Locked', 'Idle'], focus: false});
+    });
+    it('always states both lock and idle, so a re-paired client is corrected', () => {
+        for (const locked of [false, true]) {
+            for (const idle of [false, true])
+                assert.equal(pairAnnouncements({locked, idle}).signals.length, 2);
+        }
     });
 });

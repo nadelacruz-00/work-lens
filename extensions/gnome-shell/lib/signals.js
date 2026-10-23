@@ -81,14 +81,15 @@ export function lockTransition(prevLocked, locked) {
 }
 
 /**
- * What to re-announce to a caller that has just paired, in order: Locked/Idle
- * as applicable, then the current focus unless locked.
+ * What to re-announce to a caller that has just paired, in order: the lock
+ * state (Locked or Unlocked), the idle state (Idle or Active), then the
+ * current focus unless locked. Both states are always sent, so a caller that
+ * missed a transition while unbound is corrected; callers treat repeats as
+ * idempotent.
  */
 export function pairAnnouncements({locked, idle}) {
-    const signals = [];
-    if (locked)
-        signals.push('Locked');
-    if (idle)
-        signals.push('Idle');
-    return {signals, focus: !locked};
+    return {
+        signals: [locked ? 'Locked' : 'Unlocked', idle ? 'Idle' : 'Active'],
+        focus: !locked,
+    };
 }
