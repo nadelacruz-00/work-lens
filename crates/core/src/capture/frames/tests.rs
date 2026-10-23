@@ -102,6 +102,11 @@ impl Harness {
 
     /// `n` frames through the capture policy's sink, one minute apart.
     async fn accept(&self, n: usize) {
+        self.accept_for(1, n).await;
+    }
+
+    /// `n` frames of `event_id`, one minute apart.
+    async fn accept_for(&self, event_id: i64, n: usize) {
         for _ in 0..n {
             {
                 let mut guard = self.lock().await;
@@ -111,7 +116,7 @@ impl Harness {
                 FrameSink::accept(
                     &mut sink,
                     Frame {
-                        event_id: 1,
+                        event_id,
                         jpeg: jpeg(i),
                         captured_at_ms: now,
                         dhash: i,
@@ -1429,4 +1434,106 @@ async fn stop_reaps_a_panicked_upload_as_failed_not_as_a_straggler() {
         Harness::batch_errors(&h.lock().await.frames.take_notices()),
         vec![1]
     );
+}
+
+impl Harness {
+    async fn discard_events(&self, events: &[i64]) -> usize {
+        let mut guard = self.lock().await;
+        let State { store, frames } = &mut *guard;
+        frames.discard_event_frames(store, events).unwrap()
+    }
+
+    /// `(state, has bytes)` of the frames of `event_id`, by id.
+    async fn event_frames(&self, event_id: i64) -> Vec<(String, bool)> {
+        let guard = self.lock().await;
+        let mut stmt = guard
+            .store
+            .conn()
+            .prepare(
+                "SELECT state, bytes_encrypted IS NOT NULL FROM frames WHERE event_id = ?1 ORDER BY id",
+            )
+            .unwrap();
+        stmt.query_map([event_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+}
+
+/// R20: hiding an app after the fact drops its unsent frames and purges
+/// its spilled bytes; an upload already in flight is left alone.
+#[tokio::test]
+async fn discarding_an_events_frames_drops_unsent_and_spilled_ones_but_not_in_flight() {
+    let hold = Arc::new(Semaphore::new(1)); // batch 1 answers at once
+    let sender = FakeSender::held(hold.clone());
+    sender.push(Err(BatchFailure::Failed(LlmError::Timeout)));
+    sender.push(ok("Second"));
+    sender.push(ok("Third"));
+    let h = harness(sender.clone()).await;
+    h.accept_for(2, 6).await; // batch 1 fails: frames 1-6 spilled
+    h.accept_for(2, 6).await; // batch 2 in flight: frames 7-12
+    h.accept_for(1, 1).await; // open batch 3: 13 (event 1),
+    h.accept_for(2, 2).await; //   14, 15 (event 2),
+    h.accept_for(1, 1).await; //   16 (event 1)
+    assert_eq!(h.batches().await, vec!["failed", "sending", "open"]);
+
+    assert_eq!(h.discard_events(&[2]).await, 8, "6 spilled + 2 unsent");
+    let mut want = vec![("purged".to_string(), false); 6];
+    want.extend(vec![("captured".to_string(), false); 6]);
+    want.extend(vec![("purged".to_string(), false); 2]);
+    assert_eq!(h.event_frames(2).await, want);
+    assert_eq!(
+        h.event_frames(1).await,
+        vec![("captured".to_string(), false); 2]
+    );
+    assert_eq!(h.lock().await.frames.memory_frames(), 6 + 2);
+    assert_eq!(h.discard_events(&[2]).await, 0, "idempotent");
+
+    hold.add_permits(2);
+    run_ready().await; // batch 2 completes untouched
+    {
+        let mut guard = h.lock().await;
+        let State { store, frames } = &mut *guard;
+        frames.flush(store).unwrap();
+    }
+    run_ready().await;
+    let received = sender.received();
+    assert_eq!(received.len(), 3);
+    assert_eq!(
+        received[2].2,
+        vec![jpeg(12), jpeg(15)],
+        "only event 1's frames"
+    );
+    assert_eq!(h.batches().await, vec!["failed", "done", "done"]);
+    let mut want = vec![("purged".to_string(), false); 6];
+    want.extend(vec![("uploaded".to_string(), false); 6]);
+    want.extend(vec![("purged".to_string(), false); 2]);
+    assert_eq!(h.event_frames(2).await, want);
+    let mut guard = h.lock().await;
+    let State { store, frames } = &mut *guard;
+    assert_eq!(
+        frames
+            .retry_spilled(store, RetryScope::FailedAndPermanent)
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn discarding_every_frame_of_the_open_batch_closes_it() {
+    let sender = FakeSender::new();
+    sender.push(ok("Later"));
+    let h = harness(sender.clone()).await;
+    h.accept_for(2, 2).await;
+    assert_eq!(h.discard_events(&[2]).await, 2);
+    assert_eq!(h.batches().await, vec!["failed"]);
+    assert_eq!(h.lock().await.frames.memory_frames(), 0);
+    assert_eq!(h.pending_since().await, None);
+    run_ready().await;
+    assert_eq!(h.timer.armed(), 0, "its window timer is gone");
+    h.timer.advance_ms(BATCH_WINDOW_MS as Millis);
+    run_ready().await;
+    assert!(sender.received().is_empty(), "nothing sent for it");
+    h.accept_for(1, 1).await;
+    assert_eq!(h.batches().await, vec!["failed", "open"]);
 }

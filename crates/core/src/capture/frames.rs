@@ -614,6 +614,63 @@ impl FrameStore {
         Ok(n)
     }
 
+    /// R20: the user hid these events' app after the fact, so their frames
+    /// must not reach the LLM. Drops their unsent frames from the open
+    /// batch and purges their spilled bytes (rows `purged`, bytes NULL), so
+    /// neither a send nor a retry can include them; an open batch left
+    /// empty is closed as `failed`. Uploads already in flight are not
+    /// touched: their request was built and may already be with the model.
+    /// If such an upload later fails, its frames of these events are
+    /// spilled like any other; call this again to purge them. Returns the
+    /// frames discarded. Idempotent.
+    pub fn discard_event_frames(
+        &mut self,
+        store: &Store,
+        event_ids: &[i64],
+    ) -> Result<usize, StoreError> {
+        if event_ids.is_empty() {
+            return Ok(0);
+        }
+        let unsent: Vec<i64> = self
+            .open
+            .iter()
+            .flat_map(|o| o.frames.iter())
+            .filter(|f| event_ids.contains(&f.event_id))
+            .map(|f| f.id)
+            .collect();
+        let tx = store.conn().unchecked_transaction()?;
+        let mut discarded = 0;
+        for id in &unsent {
+            discarded += tx.execute(
+                "UPDATE frames SET state = 'purged', bytes_encrypted = NULL
+                 WHERE id = ?1 AND state = 'captured'",
+                [id],
+            )?;
+        }
+        for event_id in event_ids {
+            discarded += tx.execute(
+                "UPDATE frames SET state = 'purged', bytes_encrypted = NULL
+                 WHERE event_id = ?1 AND state = 'spilled'",
+                [event_id],
+            )?;
+        }
+        tx.commit()?;
+        if let Some(open) = self.open.as_mut() {
+            open.frames.retain(|f| !event_ids.contains(&f.event_id));
+        }
+        if self.open.as_ref().is_some_and(|o| o.frames.is_empty())
+            && let Some(open) = self.open.take()
+        {
+            if let Some(timer) = open.timer {
+                timer.abort();
+            }
+            self.fail_batch(store, open.id, "frames discarded: app hidden")?;
+        }
+        self.sync_pending_since(store)?;
+        tracing::info!(frames = discarded, "frames of hidden events discarded");
+        Ok(discarded)
+    }
+
     /// App exit: closes the queue and spills every frame held in memory
     /// (open batch and in-flight uploads), marking their batches failed. An
     /// upload that still succeeds afterwards marks its frames uploaded and
