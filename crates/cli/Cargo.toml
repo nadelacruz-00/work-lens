@@ -29,6 +29,7 @@ workspace = true
 
 [dev-dependencies]
 rusqlite = { version = "0.40.2", features = ["bundled"] }
+worklens-core = { workspace = true, features = ["test-util"] }
 tempfile.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]

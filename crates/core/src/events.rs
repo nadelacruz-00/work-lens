@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use chrono::{DateTime, FixedOffset, NaiveDate};
 use rusqlite::{OptionalExtension, params};
 
 use crate::store::{Store, StoreError};
@@ -72,6 +73,34 @@ pub enum FocusOutcome {
     Extended { event_id: i64 },
     /// No window focused: the open row (if any) was closed, nothing opened.
     NoFocus { closed: Option<i64> },
+    /// An AFK gap is open (locked, idle or asleep): the focus is not work
+    /// time and nothing was written. The next focus after a resume signal
+    /// opens normally.
+    Ignored,
+}
+
+/// Session-level signals from the shell/OS, in core's own terms. Idle
+/// detection (the 5-minute threshold) lives in the extension; core only
+/// receives the resulting signals and has no threshold of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionSignal {
+    Locked,
+    Unlocked,
+    Idle,
+    Active,
+    Sleep,
+    Wake,
+}
+
+/// What an `on_session` call did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionOutcome {
+    /// The open work row (if any) was closed and an AFK gap opened.
+    GapOpened { event_id: i64, closed: Option<i64> },
+    /// The open AFK gap was closed; nothing was reopened.
+    GapClosed { event_id: i64 },
+    /// Repeated away signal, or a resume with no gap open.
+    Unchanged,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -147,6 +176,11 @@ impl EventLog {
             .filter(|c| !c.is_empty());
         let is_self = class == Some(OWN_APP_ID);
 
+        // While an AFK gap is open, focus changes are not work time.
+        if self.open_gap(store)?.is_some() {
+            return Ok(FocusOutcome::Ignored);
+        }
+
         // R1: nothing focused (desktop/overview) closes the open row only.
         if class.is_none() && f.window_id.is_none() && !f.hidden {
             let closed = self.close_open_shell(store, f.ts_ms)?;
@@ -217,6 +251,73 @@ impl EventLog {
         tx.commit()?;
         self.open_window = Some((event_id, f.window_id));
         Ok(FocusOutcome::Opened { event_id, closed })
+    }
+
+    /// Apply a lock/idle/sleep signal at `ts_ms`. Locked, Idle and Sleep close
+    /// the open work row and open an `afk = 1` gap (a repeat while a gap is
+    /// open changes nothing); Unlocked, Active and Wake close the gap and
+    /// reopen nothing, so the next focus starts work time again. Any resume
+    /// signal ends the gap, whichever away signal started it.
+    pub fn on_session(
+        &mut self,
+        store: &Store,
+        signal: SessionSignal,
+        ts_ms: Millis,
+    ) -> Result<SessionOutcome, EventError> {
+        let away = matches!(
+            signal,
+            SessionSignal::Locked | SessionSignal::Idle | SessionSignal::Sleep
+        );
+        let gap = self.open_gap(store)?;
+        if away {
+            if gap.is_some() {
+                return Ok(SessionOutcome::Unchanged);
+            }
+            let open = self.open_shell_row(store)?;
+            let tx = store.conn().unchecked_transaction()?;
+            let (closed, at) = match &open {
+                Some(o) => {
+                    let at = self.clamp_to(o, ts_ms);
+                    tx.execute(
+                        "UPDATE events SET ended_at = ?1 WHERE id = ?2",
+                        params![at, o.id],
+                    )?;
+                    (Some(o.id), at)
+                }
+                None => (None, ts_ms),
+            };
+            tx.execute(
+                "INSERT INTO events (source, started_at, afk) VALUES ('shell', ?1, 1)",
+                params![at],
+            )?;
+            let event_id = tx.last_insert_rowid();
+            tx.commit()?;
+            self.open_window = None;
+            Ok(SessionOutcome::GapOpened { event_id, closed })
+        } else {
+            let Some((id, started)) = gap else {
+                return Ok(SessionOutcome::Unchanged);
+            };
+            store.conn().execute(
+                "UPDATE events SET ended_at = ?1 WHERE id = ?2",
+                params![ts_ms.max(started), id],
+            )?;
+            Ok(SessionOutcome::GapClosed { event_id: id })
+        }
+    }
+
+    /// The open AFK gap, as `(id, started_at)`.
+    fn open_gap(&self, store: &Store) -> Result<Option<(i64, Millis)>, EventError> {
+        Ok(store
+            .conn()
+            .query_row(
+                "SELECT id, started_at FROM events
+                 WHERE source = 'shell' AND afk = 1 AND ended_at IS NULL
+                 ORDER BY started_at DESC, id DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
     }
 
     /// Insert a manual task placed on `day`, starting at `at` (or at the day's
@@ -291,7 +392,7 @@ impl EventLog {
             .conn()
             .query_row(
                 "SELECT id, started_at, app_id, title, hidden, hidden_reason
-                 FROM events WHERE source = 'shell' AND ended_at IS NULL
+                 FROM events WHERE source = 'shell' AND afk = 0 AND ended_at IS NULL
                  ORDER BY started_at DESC, id DESC LIMIT 1",
                 [],
                 |r| {
@@ -316,6 +417,94 @@ impl EventLog {
             o
         }))
     }
+}
+
+/// One printable line of a day's timeline.
+fn timeline_line(
+    r: (
+        Millis,
+        Option<Millis>,
+        i64,
+        i64,
+        String,
+        Option<String>,
+        Option<String>,
+    ),
+    day: &DayRange,
+    now: Millis,
+    offset: FixedOffset,
+) -> String {
+    let (start, end, hidden, afk, source, app, title) = r;
+    let end = end.unwrap_or(now);
+    let hhmm = |ms: Millis| {
+        DateTime::from_timestamp_millis(ms.clamp(day.start_ms, day.end_ms))
+            .unwrap_or(DateTime::UNIX_EPOCH)
+            .with_timezone(&offset)
+            .format("%H:%M")
+            .to_string()
+    };
+    let label = if afk != 0 {
+        "Away".to_owned()
+    } else if hidden != 0 {
+        "Hidden".to_owned()
+    } else if source == "manual" {
+        "Manual".to_owned()
+    } else {
+        app.unwrap_or_else(|| "unknown".to_owned())
+    };
+    let title = if hidden != 0 || afk != 0 {
+        String::new()
+    } else {
+        title.unwrap_or_default()
+    };
+    format!("{}\u{2013}{}  {label}  {title}\n", hhmm(start), hhmm(end))
+}
+
+/// Render `day` (local to `tz_offset_minutes` east of UTC; today when `None`)
+/// as `HH:MM–HH:MM  <app|Hidden|Away|Manual>  <title>` lines, one per event
+/// overlapping the day, oldest first. Hidden and away rows never show a title.
+pub fn render_day(
+    store: &Store,
+    date: Option<NaiveDate>,
+    tz_offset_minutes: i32,
+    clock: &dyn Clock,
+) -> Result<String, EventError> {
+    let offset = tz_offset_minutes
+        .checked_mul(60)
+        .and_then(FixedOffset::east_opt)
+        .ok_or(EventError::Validation("time zone offset out of range"))?;
+    let now = clock.now_ms();
+    let date = date.unwrap_or_else(|| {
+        DateTime::from_timestamp_millis(now)
+            .unwrap_or(DateTime::UNIX_EPOCH)
+            .with_timezone(&offset)
+            .date_naive()
+    });
+    let day = DayRange::in_zone(date, &offset);
+    let mut stmt = store.conn().prepare(
+        "SELECT started_at, ended_at, hidden, afk, source, app_id, title FROM events
+         WHERE started_at < ?2 AND coalesce(ended_at, ?3) > ?1
+         ORDER BY started_at, id",
+    )?;
+    let rows = stmt.query_map(
+        params![day.start_ms, day.end_ms, now.max(day.start_ms)],
+        |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+            ))
+        },
+    )?;
+    let mut out = String::new();
+    for row in rows {
+        out.push_str(&timeline_line(row?, &day, now, offset));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -825,6 +1014,237 @@ mod tests {
         assert_eq!(
             count(&store, "SELECT count(*) FROM events WHERE hidden = 1"),
             2
+        );
+    }
+}
+
+#[cfg(test)]
+mod afk_tests {
+    use super::*;
+    use crate::time::FakeClock;
+
+    fn setup() -> (Store, EventLog, FakeClock) {
+        let clock = FakeClock::new(0);
+        let store = Store::open_in_memory().unwrap();
+        (store, EventLog::new(Arc::new(clock.clone())), clock)
+    }
+
+    fn focus(class: &str, id: u64, ts: Millis) -> ShellFocus {
+        ShellFocus {
+            wm_class: Some(class.into()),
+            title: Some("t".into()),
+            window_id: Some(id),
+            hidden: false,
+            hidden_reason: None,
+            ts_ms: ts,
+        }
+    }
+
+    fn n(store: &Store, sql: &str) -> i64 {
+        store.conn().query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn locked_closes_work_row_and_opens_an_afk_gap() {
+        let (store, mut log, _) = setup();
+        log.on_shell_focus(&store, &focus("code", 1, 1000)).unwrap();
+        let out = log.on_session(&store, SessionSignal::Locked, 5000).unwrap();
+        assert!(matches!(
+            out,
+            SessionOutcome::GapOpened {
+                closed: Some(_),
+                ..
+            }
+        ));
+        assert_eq!(n(&store, "SELECT ended_at FROM events WHERE afk = 0"), 5000);
+        let row: (String, i64, i64, Option<i64>) = store
+            .conn()
+            .query_row(
+                "SELECT source, hidden, started_at, ended_at FROM events WHERE afk = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (row.0.as_str(), row.1, row.2, row.3),
+            ("shell", 0, 5000, None)
+        );
+        assert_eq!(
+            n(
+                &store,
+                "SELECT count(*) FROM events WHERE afk = 1 AND app_id IS NULL AND title IS NULL AND url IS NULL"
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn unlocked_closes_the_gap_and_reopens_nothing() {
+        let (store, mut log, _) = setup();
+        log.on_shell_focus(&store, &focus("code", 1, 1000)).unwrap();
+        log.on_session(&store, SessionSignal::Locked, 5000).unwrap();
+        let out = log
+            .on_session(&store, SessionSignal::Unlocked, 9000)
+            .unwrap();
+        assert!(matches!(out, SessionOutcome::GapClosed { .. }));
+        assert_eq!(n(&store, "SELECT ended_at FROM events WHERE afk = 1"), 9000);
+        assert_eq!(n(&store, "SELECT count(*) FROM events"), 2);
+        assert_eq!(
+            n(&store, "SELECT count(*) FROM events WHERE ended_at IS NULL"),
+            0
+        );
+        // The next focus reopens work time.
+        log.on_shell_focus(&store, &focus("code", 1, 9500)).unwrap();
+        assert_eq!(
+            n(
+                &store,
+                "SELECT started_at FROM events WHERE ended_at IS NULL"
+            ),
+            9500
+        );
+    }
+
+    #[test]
+    fn repeated_lock_signals_are_idempotent() {
+        let (store, mut log, _) = setup();
+        log.on_shell_focus(&store, &focus("code", 1, 1000)).unwrap();
+        log.on_session(&store, SessionSignal::Locked, 5000).unwrap();
+        for s in [
+            SessionSignal::Locked,
+            SessionSignal::Sleep,
+            SessionSignal::Idle,
+        ] {
+            assert_eq!(
+                log.on_session(&store, s, 6000).unwrap(),
+                SessionOutcome::Unchanged
+            );
+        }
+        assert_eq!(n(&store, "SELECT count(*) FROM events WHERE afk = 1"), 1);
+        assert_eq!(
+            n(&store, "SELECT started_at FROM events WHERE afk = 1"),
+            5000
+        );
+    }
+
+    #[test]
+    fn sleep_without_locked_behaves_like_locked_and_wake_ends_it() {
+        let (store, mut log, _) = setup();
+        log.on_shell_focus(&store, &focus("code", 1, 1000)).unwrap();
+        log.on_session(&store, SessionSignal::Sleep, 4000).unwrap();
+        assert_eq!(n(&store, "SELECT ended_at FROM events WHERE afk = 0"), 4000);
+        assert_eq!(
+            n(
+                &store,
+                "SELECT count(*) FROM events WHERE afk = 1 AND ended_at IS NULL"
+            ),
+            1
+        );
+        log.on_session(&store, SessionSignal::Wake, 90_000).unwrap();
+        assert_eq!(
+            n(&store, "SELECT ended_at FROM events WHERE afk = 1"),
+            90_000
+        );
+    }
+
+    #[test]
+    fn idle_then_active_makes_a_gap() {
+        let (store, mut log, _) = setup();
+        log.on_shell_focus(&store, &focus("code", 1, 1000)).unwrap();
+        log.on_session(&store, SessionSignal::Idle, 301_000)
+            .unwrap();
+        log.on_session(&store, SessionSignal::Active, 400_000)
+            .unwrap();
+        assert_eq!(
+            n(
+                &store,
+                "SELECT ended_at - started_at FROM events WHERE afk = 1"
+            ),
+            99_000
+        );
+    }
+
+    #[test]
+    fn resume_signal_without_a_gap_is_a_no_op() {
+        let (store, mut log, _) = setup();
+        for s in [
+            SessionSignal::Unlocked,
+            SessionSignal::Active,
+            SessionSignal::Wake,
+        ] {
+            assert_eq!(
+                log.on_session(&store, s, 10).unwrap(),
+                SessionOutcome::Unchanged
+            );
+        }
+        assert_eq!(n(&store, "SELECT count(*) FROM events"), 0);
+    }
+
+    #[test]
+    fn lock_with_nothing_open_still_opens_a_gap() {
+        let (store, mut log, _) = setup();
+        let out = log.on_session(&store, SessionSignal::Locked, 100).unwrap();
+        assert!(matches!(
+            out,
+            SessionOutcome::GapOpened { closed: None, .. }
+        ));
+    }
+
+    #[test]
+    fn focus_during_a_gap_is_ignored_and_after_resume_opens() {
+        let (store, mut log, _) = setup();
+        log.on_session(&store, SessionSignal::Locked, 100).unwrap();
+        let out = log.on_shell_focus(&store, &focus("gdm", 7, 200)).unwrap();
+        assert_eq!(out, FocusOutcome::Ignored);
+        assert_eq!(n(&store, "SELECT count(*) FROM events WHERE afk = 0"), 0);
+        log.on_session(&store, SessionSignal::Unlocked, 300)
+            .unwrap();
+        let out = log.on_shell_focus(&store, &focus("code", 1, 400)).unwrap();
+        assert!(matches!(out, FocusOutcome::Opened { closed: None, .. }));
+    }
+
+    #[test]
+    fn no_work_interval_overlaps_the_locked_span() {
+        let (store, mut log, _) = setup();
+        log.on_shell_focus(&store, &focus("code", 1, 1000)).unwrap();
+        log.on_session(&store, SessionSignal::Locked, 5000).unwrap();
+        log.on_shell_focus(&store, &focus("lockscreen", 2, 6000))
+            .unwrap();
+        log.on_session(&store, SessionSignal::Unlocked, 9000)
+            .unwrap();
+        log.on_shell_focus(&store, &focus("code", 1, 9000)).unwrap();
+        assert_eq!(
+            n(
+                &store,
+                "SELECT count(*) FROM events
+                 WHERE afk = 0 AND started_at < 9000 AND coalesce(ended_at, 9223372036854775807) > 5000"
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn stale_lock_signal_is_clamped_to_the_open_rows_start() {
+        let (store, mut log, clock) = setup();
+        log.on_shell_focus(&store, &focus("code", 1, 8000)).unwrap();
+        clock.set_ms(9500);
+        log.on_session(&store, SessionSignal::Locked, 7000).unwrap();
+        assert_eq!(n(&store, "SELECT ended_at FROM events WHERE afk = 0"), 9500);
+        assert_eq!(
+            n(&store, "SELECT started_at FROM events WHERE afk = 1"),
+            9500
+        );
+    }
+
+    #[test]
+    fn gap_rows_satisfy_the_privacy_invariant() {
+        let (store, mut log, _) = setup();
+        log.on_session(&store, SessionSignal::Locked, 1).unwrap();
+        assert_eq!(
+            n(
+                &store,
+                "SELECT count(*) FROM events WHERE hidden = 1 AND (title IS NOT NULL OR url IS NOT NULL)"
+            ),
+            0
         );
     }
 }
