@@ -1,5 +1,5 @@
 // Pure payload/transition helpers. No gnome-shell imports.
-import {isHidden, INTERFACE_VERSION} from './policy.js';
+import {hiddenReason, INTERFACE_VERSION} from './policy.js';
 
 const IDLE_MIN_MINUTES = 1;
 const IDLE_MAX_MINUTES = 30;
@@ -9,22 +9,30 @@ const IDLE_DEFAULT_MINUTES = 5;
 export const TITLE_DEBOUNCE_MS = 1000;
 
 /**
- * @returns {string} FocusChanged JSON. With `hasFocus: false` (no focused
- *   window) every identity field is null and `hidden` is false. A focused
- *   window is hidden when its app is hidden or it has no class (fail closed;
- *   `hasFocus` omitted counts as focused); hidden nulls the identity fields.
- *   A non-positive pid (Meta's "unknown") is null.
+ * @returns {string} FocusChanged JSON:
+ *   `{wmClass, title, pid, windowId, hidden, hiddenReason?, ts}`. With
+ *   `hasFocus: false` (no focused window) every identity field is null and
+ *   `hidden` is false. A focused window is hidden when it is the own app, its
+ *   app is hidden or it has no class (fail closed; `hasFocus` omitted counts
+ *   as focused); hidden nulls the identity fields and adds `hiddenReason`
+ *   ('self', 'app' or 'no_class', see policy.js hiddenReason), which is absent
+ *   otherwise. A non-positive pid (Meta's "unknown") is null.
  */
 export function focusPayload({hasFocus = true, wmClass, title, pid, windowId, hiddenApps, now}) {
     if (hasFocus === false)
         return JSON.stringify({wmClass: null, title: null, pid: null, windowId: null, hidden: false, ts: now});
-    const hidden = isHidden(wmClass, hiddenApps);
+    const reason = hiddenReason(wmClass, hiddenApps);
+    if (reason !== null) {
+        return JSON.stringify({
+            wmClass: null, title: null, pid: null, windowId: null, hidden: true, hiddenReason: reason, ts: now,
+        });
+    }
     return JSON.stringify({
-        wmClass: hidden ? null : wmClass,
-        title: hidden ? null : title ?? null,
-        pid: hidden || !(pid > 0) ? null : pid,
-        windowId: hidden ? null : windowId ?? null,
-        hidden,
+        wmClass,
+        title: title ?? null,
+        pid: pid > 0 ? pid : null,
+        windowId: windowId ?? null,
+        hidden: false,
         ts: now,
     });
 }

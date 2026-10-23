@@ -27,13 +27,27 @@ export function dbusErrorName(name) {
 }
 
 /**
- * True when the app must never be captured or reported. Fails closed: a window
- * without a class is hidden, and the own app is always hidden.
+ * Why a window must never be captured or reported, or null when it may be.
+ * Fails closed: a window without a class is hidden ('no_class'), and the own
+ * app is always hidden ('self', even when also listed); otherwise a class in
+ * hidden-apps is hidden ('app'). The reason names no window, so it can go in
+ * FocusChanged.
+ *
+ * @returns {'no_class'|'self'|'app'|null}
  */
-export function isHidden(wmClass, hiddenApps) {
+export function hiddenReason(wmClass, hiddenApps) {
     if (typeof wmClass !== 'string' || wmClass === '')
-        return true;
-    return wmClass === OWN_APP_ID || (hiddenApps ?? []).includes(wmClass);
+        return 'no_class';
+    if (wmClass === OWN_APP_ID)
+        return 'self';
+    if ((hiddenApps ?? []).includes(wmClass))
+        return 'app';
+    return null;
+}
+
+/** True when the app must never be captured or reported (see hiddenReason). */
+export function isHidden(wmClass, hiddenApps) {
+    return hiddenReason(wmClass, hiddenApps) !== null;
 }
 
 /**

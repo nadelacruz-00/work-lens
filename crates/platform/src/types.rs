@@ -13,8 +13,22 @@ pub struct FocusEvent {
     pub pid: Option<u32>,
     pub window_id: Option<u64>,
     pub hidden: bool,
+    /// Why the window is hidden; `None` when not hidden, or hidden for a
+    /// reason this build does not know. Names no window.
+    pub hidden_reason: Option<HiddenReason>,
     /// Milliseconds since the Unix epoch.
     pub ts_ms: i64,
+}
+
+/// Why a focused window is hidden.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HiddenReason {
+    /// WorkLens's own window.
+    OwnApp,
+    /// An app the user chose to hide.
+    HiddenApp,
+    /// A window without an app class (hidden to fail closed).
+    NoClass,
 }
 
 /// Session state changes.

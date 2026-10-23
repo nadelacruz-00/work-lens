@@ -4,7 +4,9 @@
 //! canonical interface; a test checks these types against it.
 
 use serde::Deserialize;
-use worklens_platform::{CaptureError, FocusEvent, SessionSignal, TrayAction, TrayState};
+use worklens_platform::{
+    CaptureError, FocusEvent, HiddenReason, SessionSignal, TrayAction, TrayState,
+};
 
 /// The extension's well-known bus name.
 pub const BUS_NAME: &str = "org.gnome.Shell.Extensions.WorkLens";
@@ -62,6 +64,11 @@ pub mod wire {
     pub type EmptySignal = ();
 }
 
+/// `FocusChanged` JSON: `{"wmClass": string|null, "title": string|null,
+/// "pid": number|null, "windowId": number|null, "hidden": bool,
+/// "hiddenReason"?: "self"|"app"|"no_class", "ts": <ms since epoch>}`. When
+/// hidden, the four identity fields are null and `hiddenReason` says why
+/// (own app, hidden app, no class); it is absent otherwise.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct FocusPayload {
@@ -70,11 +77,24 @@ struct FocusPayload {
     pid: Option<u32>,
     window_id: Option<u64>,
     hidden: bool,
+    #[serde(default)]
+    hidden_reason: Option<String>,
     ts: i64,
 }
 
+/// `hiddenReason` to a platform reason; `None` for one this build does not know.
+fn parse_hidden_reason(reason: Option<&str>) -> Option<HiddenReason> {
+    match reason? {
+        "self" => Some(HiddenReason::OwnApp),
+        "app" => Some(HiddenReason::HiddenApp),
+        "no_class" => Some(HiddenReason::NoClass),
+        _ => None,
+    }
+}
+
 /// Parses a `FocusChanged` payload. A hidden window never carries identity,
-/// whatever the payload says. `None` when the JSON does not match the contract.
+/// whatever the payload says, and only a hidden one has a reason. `None` when
+/// the JSON does not match the contract.
 pub fn parse_focus(json: &str) -> Option<FocusEvent> {
     let p: FocusPayload = serde_json::from_str(json).ok()?;
     if p.hidden {
@@ -84,6 +104,7 @@ pub fn parse_focus(json: &str) -> Option<FocusEvent> {
             pid: None,
             window_id: None,
             hidden: true,
+            hidden_reason: parse_hidden_reason(p.hidden_reason.as_deref()),
             ts_ms: p.ts,
         });
     }
@@ -93,6 +114,7 @@ pub fn parse_focus(json: &str) -> Option<FocusEvent> {
         pid: p.pid,
         window_id: p.window_id,
         hidden: false,
+        hidden_reason: None,
         ts_ms: p.ts,
     })
 }
@@ -220,6 +242,7 @@ mod tests {
                 pid: Some(42),
                 window_id: Some(7),
                 hidden: false,
+                hidden_reason: None,
                 ts_ms: 1_700_000_000_000,
             }
         );
@@ -240,13 +263,49 @@ mod tests {
     #[test]
     fn hidden_payload_never_carries_identity() {
         let ev = parse_focus(
-            r#"{"wmClass":"secret","title":"t","pid":1,"windowId":2,"hidden":true,"ts":5}"#,
+            r#"{"wmClass":"secret","title":"t","pid":1,"windowId":2,"hidden":true,"hiddenReason":"app","ts":5}"#,
         )
         .unwrap();
         assert_eq!(
             (ev.wm_class, ev.title, ev.pid, ev.window_id, ev.hidden),
             (None, None, None, None, true)
         );
+        assert_eq!(ev.hidden_reason, Some(HiddenReason::HiddenApp));
+    }
+
+    #[test]
+    fn hidden_payloads_carry_their_reason() {
+        let reason = |r: &str| {
+            parse_focus(&format!(
+                r#"{{"wmClass":null,"title":null,"pid":null,"windowId":null,"hidden":true,"hiddenReason":"{r}","ts":5}}"#
+            ))
+            .unwrap()
+        };
+        assert_eq!(reason("self").hidden_reason, Some(HiddenReason::OwnApp));
+        assert_eq!(reason("app").hidden_reason, Some(HiddenReason::HiddenApp));
+        assert_eq!(
+            reason("no_class").hidden_reason,
+            Some(HiddenReason::NoClass)
+        );
+        // An unknown reason (a newer extension) stays hidden, reason unknown.
+        let ev = reason("later");
+        assert_eq!((ev.hidden, ev.hidden_reason), (true, None));
+        // No reason at all: still hidden.
+        let ev = parse_focus(
+            r#"{"wmClass":null,"title":null,"pid":null,"windowId":null,"hidden":true,"ts":5}"#,
+        )
+        .unwrap();
+        assert_eq!((ev.hidden, ev.hidden_reason), (true, None));
+    }
+
+    #[test]
+    fn a_visible_payload_has_no_hidden_reason() {
+        let ev = parse_focus(
+            r#"{"wmClass":"a","title":"b","pid":1,"windowId":2,"hidden":false,"hiddenReason":"app","ts":5}"#,
+        )
+        .unwrap();
+        assert_eq!((ev.hidden, ev.hidden_reason), (false, None));
+        assert_eq!(ev.wm_class.as_deref(), Some("a"));
     }
 
     #[test]

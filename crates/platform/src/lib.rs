@@ -12,8 +12,8 @@ pub mod types;
 pub use keystore::MemoryKeystore;
 pub use keystore::{Keystore, KeystoreError, SecretItem, UnavailableKeystore, ensure_frame_key};
 pub use types::{
-    BoxStream, CaptureError, CaptureRequest, CapturedFrame, FocusEvent, LinkStatus, PlatformEvent,
-    SessionSignal, TrayAction, TrayState,
+    BoxStream, CaptureError, CaptureRequest, CapturedFrame, FocusEvent, HiddenReason, LinkStatus,
+    PlatformEvent, SessionSignal, TrayAction, TrayState,
 };
 use worklens_core::BoxFuture;
 

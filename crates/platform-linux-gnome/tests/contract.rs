@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use futures_core::Stream;
 use worklens_platform::{
-    BoxStream, Capabilities, CaptureError, CaptureRequest, FocusEvent, LinkStatus as Link,
-    Platform, PlatformEvent, SessionSignal, TrayAction, TrayState,
+    BoxStream, Capabilities, CaptureError, CaptureRequest, FocusEvent, HiddenReason,
+    LinkStatus as Link, Platform, PlatformEvent, SessionSignal, TrayAction, TrayState,
 };
 use worklens_platform_linux_gnome::introspect::interface_members;
 use worklens_platform_linux_gnome::protocol::{
@@ -24,6 +24,7 @@ const WAIT: Duration = Duration::from_secs(5);
 const QUIET: Duration = Duration::from_millis(300);
 const FOCUS_A: &str = r#"{"wmClass":"org.example.Editor","title":"notes.md","pid":4242,"windowId":17,"hidden":false,"ts":1761200000000}"#;
 const FOCUS_B: &str = r#"{"wmClass":"firefox","title":"Docs","pid":77,"windowId":18,"hidden":false,"ts":1761200001000}"#;
+const FOCUS_HIDDEN_SELF: &str = r#"{"wmClass":null,"title":null,"pid":null,"windowId":null,"hidden":true,"hiddenReason":"self","ts":1761200002000}"#;
 
 struct Env {
     bus: PrivateBus,
@@ -315,6 +316,7 @@ async fn malformed_focus_is_dropped_and_the_next_valid_one_delivered() {
             pid: Some(4242),
             window_id: Some(17),
             hidden: false,
+            hidden_reason: None,
             ts_ms: 1_761_200_000_000,
         })
     );
@@ -325,6 +327,29 @@ async fn malformed_focus_is_dropped_and_the_next_valid_one_delivered() {
     assert_eq!(
         tokio::time::timeout(WAIT, next_item(&mut again)).await,
         Ok(None)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hidden_focus_arrives_with_its_reason_and_no_identity() {
+    let env = env_or_skip!();
+    let fake = env.fake().await;
+    let (_p, mut events) = env.connect_paired().await;
+
+    fake.emit(signal::FOCUS_CHANGED, Some(FOCUS_HIDDEN_SELF))
+        .await
+        .unwrap();
+    assert_eq!(
+        next(&mut events).await,
+        PlatformEvent::Focus(FocusEvent {
+            wm_class: None,
+            title: None,
+            pid: None,
+            window_id: None,
+            hidden: true,
+            hidden_reason: Some(HiddenReason::OwnApp),
+            ts_ms: 1_761_200_002_000,
+        })
     );
 }
 

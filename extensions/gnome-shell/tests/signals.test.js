@@ -11,14 +11,22 @@ describe('focusPayload', () => {
             wmClass: 'firefox', title: 'Docs', pid: 42, windowId: 7, hidden: false, ts: 1700000000000,
         });
     });
-    it('hidden app nulls identity fields but keeps ts', () => {
+    it('hidden app nulls identity fields but keeps ts, with reason app', () => {
         const o = JSON.parse(focusPayload({...base, hiddenApps: ['firefox']}));
-        assert.deepEqual(o, {wmClass: null, title: null, pid: null, windowId: null, hidden: true, ts: 1700000000000});
+        assert.deepEqual(o, {
+            wmClass: null, title: null, pid: null, windowId: null, hidden: true, hiddenReason: 'app',
+            ts: 1700000000000,
+        });
     });
-    it('own app is hidden', () => {
+    it('own app is hidden, with reason self', () => {
         const o = JSON.parse(focusPayload({...base, wmClass: 'com.nadelacruz.worklens'}));
         assert.equal(o.hidden, true);
         assert.equal(o.wmClass, null);
+        assert.equal(o.hiddenReason, 'self');
+    });
+    it('a visible window or no focus carries no hiddenReason', () => {
+        assert.equal('hiddenReason' in JSON.parse(focusPayload(base)), false);
+        assert.equal('hiddenReason' in JSON.parse(focusPayload({hasFocus: false, hiddenApps: [], now: 1})), false);
     });
     it('no focused window: all null and hidden false', () => {
         const o = JSON.parse(focusPayload({hasFocus: false, hiddenApps: [], now: 1700000000000}));
@@ -36,10 +44,13 @@ describe('focusPayload', () => {
         assert.equal(JSON.parse(focusPayload({...base, pid: 0})).pid, null);
         assert.equal(JSON.parse(focusPayload({...base, pid: -1})).pid, null);
     });
-    it('a window without a class fails closed even when it has a title', () => {
+    it('a window without a class fails closed even when it has a title, with reason no_class', () => {
         for (const wmClass of [null, undefined, '']) {
             const o = JSON.parse(focusPayload({...base, wmClass}));
-            assert.deepEqual(o, {wmClass: null, title: null, pid: null, windowId: null, hidden: true, ts: 1700000000000});
+            assert.deepEqual(o, {
+                wmClass: null, title: null, pid: null, windowId: null, hidden: true, hiddenReason: 'no_class',
+                ts: 1700000000000,
+            });
         }
     });
 });
@@ -116,10 +127,16 @@ describe('shouldEmitFocus', () => {
         assert.equal(shouldEmitFocus(null, a, true), false);
         assert.equal(shouldEmitFocus(a, b, true), false);
     });
-    it('two hidden payloads are the same focus', () => {
+    it('two hidden payloads with the same reason are the same focus', () => {
         const h1 = focusPayload({wmClass: 'x', title: 'one', pid: 1, windowId: 1, hiddenApps: ['x'], now: 1});
         const h2 = focusPayload({wmClass: 'y', title: 'two', pid: 2, windowId: 2, hiddenApps: ['y'], now: 2});
         assert.equal(shouldEmitFocus(h1, h2, false), false);
+    });
+    it('a hidden app after the own app is a new focus (the reason changed)', () => {
+        const own = focusPayload({wmClass: 'com.nadelacruz.worklens', title: 't', pid: 1, windowId: 1,
+            hiddenApps: ['x'], now: 1});
+        const app = focusPayload({wmClass: 'x', title: 't', pid: 1, windowId: 1, hiddenApps: ['x'], now: 2});
+        assert.equal(shouldEmitFocus(own, app, false), true);
     });
 });
 

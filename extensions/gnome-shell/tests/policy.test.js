@@ -3,7 +3,7 @@ import {
     captureDecision, validateCaptureArgs, TRAY_STATES, MENU_ACTIONS, OWN_APP_ID, isHidden,
     BUS_NAME, OBJECT_PATH, INTERFACE_NAME, INTERFACE_VERSION, dbusErrorName, capturePlan, statusDecision,
     pickCandidate, PICK_TIMEOUT_SECONDS, scaledSize, cursorOffset, trayModel, DEFAULT_STATUS,
-    pickDecision, addHiddenApp, failureError,
+    pickDecision, addHiddenApp, failureError, hiddenReason,
 } from '../lib/policy.js';
 
 const win = {};
@@ -46,6 +46,24 @@ describe('isHidden', () => {
         assert.equal(isHidden('firefox', []), false);
         assert.equal(isHidden('firefox', null), false);
         assert.equal(isHidden('firefox', ['firefox']), true);
+    });
+});
+
+describe('hiddenReason', () => {
+    it('no_class for a missing or empty class', () => {
+        for (const c of [null, undefined, ''])
+            assert.equal(hiddenReason(c, []), 'no_class');
+    });
+    it('self for the own app, even when it is also listed', () => {
+        assert.equal(hiddenReason('com.nadelacruz.worklens', []), 'self');
+        assert.equal(hiddenReason('com.nadelacruz.worklens', ['com.nadelacruz.worklens']), 'self');
+    });
+    it('app for a class in hidden-apps', () => {
+        assert.equal(hiddenReason('firefox', ['firefox']), 'app');
+    });
+    it('null for a visible window', () => {
+        assert.equal(hiddenReason('firefox', []), null);
+        assert.equal(hiddenReason('firefox', null), null);
     });
 });
 
