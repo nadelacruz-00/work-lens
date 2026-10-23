@@ -5324,11 +5324,14 @@ name = "worklens-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "futures-core",
  "rusqlite",
  "serde_json",
  "tempfile",
  "tokio",
  "worklens-core",
+ "worklens-platform",
+ "worklens-platform-linux-gnome",
 ]
 
 [[package]]
