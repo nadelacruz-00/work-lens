@@ -18,10 +18,11 @@ pub struct TimelineEntry {
     pub confidence: Option<f64>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BatchFrame {
     pub index: u32,
     pub captured_at_ms: Millis,
+    pub app: Option<String>,
 }
 
 /// V1 `Merge` gap: same-title entries closer than this are joined.
@@ -204,40 +205,65 @@ fn map_task(task: &LlmTask, ctx: &Ctx) -> Option<TimelineEntry> {
             Some((a.min(b), a.max(b)))
         }
     };
-    let mut coverage: Vec<Millis> = match range {
+    let mut covered: Vec<&BatchFrame> = match range {
         Some((lo, hi)) => ctx
             .frames
             .iter()
             .filter(|f| (lo..=hi).contains(&(f.index as i64)))
-            .map(|f| f.captured_at_ms)
             .collect(),
         None => Vec::new(),
     };
-    if let (true, Some((lo, _))) = (coverage.is_empty(), range)
+    if let (true, Some((lo, _))) = (covered.is_empty(), range)
         && let Some(f) = ctx
             .frames
             .iter()
             .min_by_key(|f| (f.index as i64 - lo).abs())
     {
-        coverage.push(f.captured_at_ms);
+        covered.push(f);
     }
+    let coverage: Vec<Millis> = covered.iter().map(|f| f.captured_at_ms).collect();
 
-    let start = range
+    let apps = if apps.is_empty() {
+        dedup_ignore_case(
+            covered
+                .iter()
+                .filter_map(|f| f.app.as_deref())
+                .map(normalize_whitespace)
+                .filter(|a| !a.is_empty()),
+        )
+    } else {
+        apps
+    };
+
+    // A side whose raw index lay outside the batch yields to a parseable time string.
+    let out_of_batch = |raw: Option<i32>| raw.is_some_and(|i| ctx.clamp(i) != i as i64);
+    let start_frame = range
         .filter(|_| task.from_frame.is_some())
-        .and_then(|(lo, _)| ctx.exact(lo))
-        .or_else(|| ctx.parse_time(task.start_time.as_deref()))
-        .or_else(|| coverage.iter().copied().min())
-        .or_else(|| ctx.frames.first().map(|f| f.captured_at_ms))
-        .unwrap_or(ctx.batch_end_ms);
-
-    let end = range
+        .and_then(|(lo, _)| ctx.exact(lo));
+    let end_frame = range
         .filter(|_| task.to_frame.is_some())
-        .and_then(|(_, hi)| ctx.exact(hi))
-        .or_else(|| ctx.parse_time(task.end_time.as_deref()))
-        .or_else(|| coverage.iter().copied().max().filter(|m| *m >= start))
-        .or_else(|| ctx.max_capture.filter(|m| *m >= start))
-        .unwrap_or(start)
-        .max(start);
+        .and_then(|(_, hi)| ctx.exact(hi));
+    let start_time = ctx.parse_time(task.start_time.as_deref());
+    let end_time = ctx.parse_time(task.end_time.as_deref());
+
+    let start = if out_of_batch(task.from_frame) {
+        start_time.or(start_frame)
+    } else {
+        start_frame.or(start_time)
+    }
+    .or_else(|| coverage.iter().copied().min())
+    .or_else(|| ctx.frames.first().map(|f| f.captured_at_ms))
+    .unwrap_or(ctx.batch_end_ms);
+
+    let end = if out_of_batch(task.to_frame) {
+        end_time.or(end_frame)
+    } else {
+        end_frame.or(end_time)
+    }
+    .or_else(|| coverage.iter().copied().max().filter(|m| *m >= start))
+    .or_else(|| ctx.max_capture.filter(|m| *m >= start))
+    .unwrap_or(start)
+    .max(start);
 
     Some(TimelineEntry {
         start_ms: start,
@@ -290,6 +316,15 @@ mod tests {
         BatchFrame {
             index,
             captured_at_ms: at,
+            app: None,
+        }
+    }
+
+    fn fra(index: u32, at: Millis, app: &str) -> BatchFrame {
+        BatchFrame {
+            index,
+            captured_at_ms: at,
+            app: Some(app.into()),
         }
     }
 
@@ -311,9 +346,9 @@ mod tests {
 
     fn frames3() -> Vec<BatchFrame> {
         vec![
-            fr(0, base()),
-            fr(1, base() + 5 * MIN),
-            fr(2, base() + 12 * MIN),
+            fra(0, base(), "Code"),
+            fra(1, base() + 5 * MIN, "Code"),
+            fra(2, base() + 12 * MIN, "Code"),
         ]
     }
 
@@ -321,7 +356,6 @@ mod tests {
     fn maps_frame_indices_to_capture_timestamps() {
         let mut t = task("Fix login redirect", Some(0), Some(2));
         t.category = Some("Development".into());
-        t.apps = vec!["Code".into()];
         t.details = vec!["Edited auth.ts".into()];
         let e = build(&summary(vec![t]), &frames3(), base() + 13 * MIN);
         assert_eq!(e.len(), 1);
@@ -379,8 +413,9 @@ mod tests {
     }
 
     #[test]
-    fn falls_back_to_provided_timestamps_when_no_frame_indices() {
-        let mut t = task("Standup", None, None);
+    fn falls_back_to_provided_timestamps_when_frames_are_missing() {
+        // V1 input: indices 90..95 are outside the batch, valid times win.
+        let mut t = task("Standup", Some(90), Some(95));
         t.category = Some("Meetings".into());
         t.start_time = Some("2026-09-26T10:00:00+08:00".into());
         t.end_time = Some("2026-09-26T10:15:00+08:00".into());
@@ -388,6 +423,47 @@ mod tests {
         assert_eq!(e[0].category, "Meetings");
         assert_eq!(e[0].start_ms, base() + 60 * MIN);
         assert_eq!(e[0].end_ms, base() + 75 * MIN);
+    }
+
+    #[test]
+    fn falls_back_to_provided_timestamps_when_no_frame_indices() {
+        let mut t = task("Standup", None, None);
+        t.start_time = Some("2026-09-26T10:00:00+08:00".into());
+        t.end_time = Some("2026-09-26T10:15:00+08:00".into());
+        let e = build(&summary(vec![t]), &frames3(), base() + 13 * MIN);
+        assert_eq!(e[0].start_ms, base() + 60 * MIN);
+        assert_eq!(e[0].end_ms, base() + 75 * MIN);
+    }
+
+    #[test]
+    fn in_range_indices_beat_time_strings_and_clamped_side_uses_its_own_time() {
+        let mut t = task("Mixed", Some(1), Some(95));
+        t.start_time = Some("01:50".into());
+        t.end_time = Some("01:30".into());
+        let e = build(&summary(vec![t]), &frames3(), base() + 13 * MIN);
+        assert_eq!(e[0].start_ms, base() + 5 * MIN);
+        assert_eq!(e[0].end_ms, base() + 30 * MIN);
+    }
+
+    #[test]
+    fn apps_default_to_distinct_covered_frame_apps_in_order() {
+        let frames = vec![
+            fra(0, base(), "Code"),
+            fra(1, base() + MIN, "Slack"),
+            fr(2, base() + 2 * MIN),
+            fra(3, base() + 3 * MIN, "code"),
+            fra(4, base() + 4 * MIN, "Mail"),
+        ];
+        let mut explicit = task("Explicit", Some(0), Some(4));
+        explicit.apps = vec!["Figma".into()];
+        let e = build(
+            &summary(vec![task("Defaulted", Some(0), Some(3)), explicit]),
+            &frames,
+            base() + 5 * MIN,
+        );
+        let by = |t: &str| e.iter().find(|x| x.title == t).unwrap();
+        assert_eq!(by("Defaulted").apps, vec!["Code", "Slack"]);
+        assert_eq!(by("Explicit").apps, vec!["Figma"]);
     }
 
     #[test]
