@@ -1,0 +1,785 @@
+{
+  "schema": 1,
+  "day": "2026-10-21",
+  "tzOffsetMinutes": 480,
+  "sessions": [
+    {
+      "id": 1,
+      "startedAtMs": 1792544820000,
+      "endedAtMs": 1792554120000,
+      "model": "openai/gpt-4o-mini",
+      "costUsd": 0.0885,
+      "overview": "drawer waffle spruce cushion paddock inkwell flint quartz"
+    },
+    {
+      "id": 2,
+      "startedAtMs": 1792558800000,
+      "endedAtMs": 1792574760000,
+      "model": "openai/gpt-4o-mini",
+      "costUsd": 0.073,
+      "overview": "forest harbor marble spindle chestnut engine hinge penguin"
+    }
+  ],
+  "frames": [
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792544820000,
+      "app": "puzzle.exe",
+      "window": "Statue Pail Tunnel"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792545078333,
+      "app": "penguin.exe",
+      "window": "Sandal Planet Oar"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792545336666,
+      "app": "sapling.exe",
+      "window": "Ripple Raisin Cinder"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792545595000,
+      "app": "nutmeg.exe",
+      "window": "Engine Rooster Lattice"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792545853333,
+      "app": "sapling.exe",
+      "window": "Cellar Firefly Barrel"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792546111666,
+      "app": "sapling.exe",
+      "window": "Locket Saddle Yogurt"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792546370000,
+      "app": "nutmeg.exe",
+      "window": "Marmot Radar Marmot"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792546628333,
+      "app": "puzzle.exe",
+      "window": "Cedar Apron Nickel"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792546886666,
+      "app": "sapling.exe",
+      "window": "Dewdrop Squirrel Flint"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792547145000,
+      "app": "puzzle.exe",
+      "window": "Blanket Vessel Wrench"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792547403333,
+      "app": "penguin.exe",
+      "window": "Rivet Spruce Shuttle"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792547661666,
+      "app": "carpet.exe",
+      "window": "Quiver Yogurt Drum"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792547920000,
+      "app": "puzzle.exe",
+      "window": "Fossil Puffin Magnet"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792548178333,
+      "app": "carpet.exe",
+      "window": "Marble Thunder Stirrup"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792548436666,
+      "app": "puzzle.exe",
+      "window": "Pigeon Jar Tunnel"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792548695000,
+      "app": "penguin.exe",
+      "window": "Sailor Channel Garden"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792548953333,
+      "app": "penguin.exe",
+      "window": "Comet Heron Bramble"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792549211666,
+      "app": "nutmeg.exe",
+      "window": "Wagon Mosaic Dolphin"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792549470000,
+      "app": "nutmeg.exe",
+      "window": "Horizon Tunnel Ladder"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792549728333,
+      "app": "puzzle.exe",
+      "window": "Trowel Channel Maple"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792549986666,
+      "app": "sapling.exe",
+      "window": "Pail Lamp Beetle"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792550245000,
+      "app": "sapling.exe",
+      "window": "Plank Cinder Monsoon"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792550503333,
+      "app": "puzzle.exe",
+      "window": "Oar Flint Statue"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792550761666,
+      "app": "puzzle.exe",
+      "window": "Sailor Quail Parcel"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792551020000,
+      "app": "nutmeg.exe",
+      "window": "Kettle Wheel Lamp"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792551278333,
+      "app": "nutmeg.exe",
+      "window": "Sparrow Honey Pepper"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792551536666,
+      "app": "nutmeg.exe",
+      "window": "Stable Garden Walnut"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792551795000,
+      "app": "penguin.exe",
+      "window": "Buckle Pretzel Pepper"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792552053333,
+      "app": "carpet.exe",
+      "window": "Quiver Nutmeg Penguin"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792552311666,
+      "app": "nutmeg.exe",
+      "window": "Oyster Thimble Oyster"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792552570000,
+      "app": "nutmeg.exe",
+      "window": "Kitten Saddle Mitten"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792552828333,
+      "app": "penguin.exe",
+      "window": "Firefly Fabric Trumpet"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792553086666,
+      "app": "puzzle.exe",
+      "window": "Yogurt Slipper Sapling"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792553345000,
+      "app": "nutmeg.exe",
+      "window": "Cobble Magnet Pudding"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792553603333,
+      "app": "nutmeg.exe",
+      "window": "Penguin Ivory Oyster"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792553861666,
+      "app": "puzzle.exe",
+      "window": "Cabbage Squirrel Goblet"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792558800000,
+      "app": "penguin.exe",
+      "window": "Scone Tin Noodle"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792559269411,
+      "app": "carpet.exe",
+      "window": "Saddle Feather Wizard"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792559738823,
+      "app": "carpet.exe",
+      "window": "Window Nectar Rooster"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792560208235,
+      "app": "puzzle.exe",
+      "window": "Badger Umbrella Pestle"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792560677647,
+      "app": "puzzle.exe",
+      "window": "Puzzle Crystal Cabin"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792561147058,
+      "app": "sapling.exe",
+      "window": "Lattice Lantern Bonnet"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792561616470,
+      "app": "puzzle.exe",
+      "window": "Pepper Almond Satchel"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792562085882,
+      "app": "penguin.exe",
+      "window": "Lagoon Sailor Ferry"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792562555294,
+      "app": "carpet.exe",
+      "window": "Fossil Orchid Tin"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792563024705,
+      "app": "puzzle.exe",
+      "window": "Mango Anchor Firefly"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792563494117,
+      "app": "carpet.exe",
+      "window": "Peach Garden Channel"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792563963529,
+      "app": "penguin.exe",
+      "window": "Dune Almond Rooster"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792564432941,
+      "app": "carpet.exe",
+      "window": "Mitten Plum Fabric"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792564902352,
+      "app": "sapling.exe",
+      "window": "Canyon Locket Winter"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792565371764,
+      "app": "nutmeg.exe",
+      "window": "Skillet Barrel Tulip"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792565841176,
+      "app": "puzzle.exe",
+      "window": "Jar Sailor Feather"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792566310588,
+      "app": "carpet.exe",
+      "window": "Pebble Dolphin Desert"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792566780000,
+      "app": "nutmeg.exe",
+      "window": "Gable Oasis Wizard"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792567249411,
+      "app": "puzzle.exe",
+      "window": "Thimble Candle Rubber"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792567718823,
+      "app": "penguin.exe",
+      "window": "Tulip Kitten Statue"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792568188235,
+      "app": "penguin.exe",
+      "window": "Zucchini Sponge Weasel"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792568657647,
+      "app": "sapling.exe",
+      "window": "Bramble Quail Marmot"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792569127058,
+      "app": "penguin.exe",
+      "window": "Barley Cactus Cabbage"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792569596470,
+      "app": "puzzle.exe",
+      "window": "Lagoon Mushroom Crystal"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792570065882,
+      "app": "carpet.exe",
+      "window": "Oasis Oasis River"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792570535294,
+      "app": "penguin.exe",
+      "window": "Ribbon Blanket Cellar"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792571004705,
+      "app": "sapling.exe",
+      "window": "Pumpkin Heron Glacier"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792571474117,
+      "app": "puzzle.exe",
+      "window": "Ivory Lattice Desert"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792571943529,
+      "app": "sapling.exe",
+      "window": "Gable Goose Maple"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792572412941,
+      "app": "sapling.exe",
+      "window": "Cranberry Pocket Sponge"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792572882352,
+      "app": "nutmeg.exe",
+      "window": "Pulley Bucket Valley"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792573351764,
+      "app": "sapling.exe",
+      "window": "Tulip Zucchini Teapot"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792573821176,
+      "app": "nutmeg.exe",
+      "window": "Tin Rabbit Nectar"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792574290588,
+      "app": "carpet.exe",
+      "window": "Hinge Lamp Vessel"
+    }
+  ],
+  "tasks": [
+    {
+      "sessionId": 1,
+      "startMs": 1792544820000,
+      "endMs": 1792546080000,
+      "title": "Cinder Pail Buffalo Paddle",
+      "category": "Meeting",
+      "apps": [
+        "puzzle.exe"
+      ],
+      "details": [
+        "ceramic mosaic drawer",
+        "jar marmot zucchini"
+      ],
+      "confidence": 0.82
+    },
+    {
+      "sessionId": 1,
+      "startMs": 1792546680000,
+      "endMs": 1792547940000,
+      "title": "Bucket Shovel Raft Dagger",
+      "category": "Research",
+      "apps": [
+        "penguin.exe"
+      ],
+      "details": [
+        "velvet radish otter",
+        "channel whistle stream"
+      ],
+      "confidence": 0.63
+    },
+    {
+      "sessionId": 1,
+      "startMs": 1792548540000,
+      "endMs": 1792549800000,
+      "title": "Thimble Walnut Cotton Jigsaw",
+      "category": "Research",
+      "apps": [
+        "carpet.exe",
+        "penguin.exe"
+      ],
+      "details": [
+        "peach tablet pickle",
+        "fossil fennel fennel"
+      ],
+      "confidence": 0.67
+    },
+    {
+      "sessionId": 1,
+      "startMs": 1792550400000,
+      "endMs": 1792551660000,
+      "title": "Cabin Turtle Rainbow",
+      "category": "Meeting",
+      "apps": [
+        "carpet.exe",
+        "penguin.exe"
+      ],
+      "details": [
+        "pigeon zephyr wizard",
+        "pond goose carpet"
+      ],
+      "confidence": 0.81
+    },
+    {
+      "sessionId": 1,
+      "startMs": 1792552260000,
+      "endMs": 1792553520000,
+      "title": "Buckle Anchor Plank Shovel",
+      "category": "Coding",
+      "apps": [
+        "penguin.exe"
+      ],
+      "details": [
+        "carpet shuttle marmot",
+        "fiddle biscuit magnet",
+        "yogurt eagle orchid"
+      ],
+      "confidence": 0.63
+    },
+    {
+      "sessionId": 2,
+      "startMs": 1792558800000,
+      "endMs": 1792563480000,
+      "title": "Desert Cotton Tomato Rocket",
+      "category": "Research",
+      "apps": [
+        "puzzle.exe",
+        "sapling.exe"
+      ],
+      "details": [
+        "skillet fox fossil",
+        "tangle mirror ceramic"
+      ],
+      "confidence": 0.75
+    },
+    {
+      "sessionId": 2,
+      "startMs": 1792564080000,
+      "endMs": 1792568760000,
+      "title": "Barley Cellar Elbow Buffalo",
+      "category": "Coding",
+      "apps": [
+        "sapling.exe",
+        "nutmeg.exe"
+      ],
+      "details": [
+        "gravel river dewdrop",
+        "pigeon ribbon cinder",
+        "rafter rivet slipper"
+      ],
+      "confidence": 0.78
+    },
+    {
+      "sessionId": 2,
+      "startMs": 1792569360000,
+      "endMs": 1792574040000,
+      "title": "Tunnel Lamp Noodle",
+      "category": "Writing",
+      "apps": [
+        "nutmeg.exe"
+      ],
+      "details": [
+        "firefly plaster oasis",
+        "stirrup cork desert"
+      ],
+      "confidence": 0.91
+    }
+  ],
+  "events": [
+    {
+      "source": "shell",
+      "appId": "puzzle.exe",
+      "title": "Cinder Pail Buffalo Paddle",
+      "url": null,
+      "profile": null,
+      "projectId": 1,
+      "startedAtMs": 1792544820000,
+      "endedAtMs": 1792546080000,
+      "hidden": false,
+      "hiddenReason": null,
+      "afk": false
+    },
+    {
+      "source": "browser",
+      "appId": "browser",
+      "title": "Parcel Tin Ivory",
+      "url": "https://buffalo.example/parcel/tin",
+      "profile": "work",
+      "projectId": 1,
+      "startedAtMs": 1792545120000,
+      "endedAtMs": 1792545720000,
+      "hidden": false,
+      "hiddenReason": null,
+      "afk": false
+    },
+    {
+      "source": "shell",
+      "appId": "penguin.exe",
+      "title": "Bucket Shovel Raft Dagger",
+      "url": null,
+      "profile": null,
+      "projectId": 2,
+      "startedAtMs": 1792546680000,
+      "endedAtMs": 1792547940000,
+      "hidden": false,
+      "hiddenReason": null,
+      "afk": false
+    },
+    {
+      "source": "browser",
+      "appId": "browser",
+      "title": "Pickle Crater Coral",
+      "url": "https://shovel.example/pickle/crater",
+      "profile": "work",
+      "projectId": 2,
+      "startedAtMs": 1792546980000,
+      "endedAtMs": 1792547580000,
+      "hidden": false,
+      "hiddenReason": null,
+      "afk": false
+    },
+    {
+      "source": "shell",
+      "appId": "carpet.exe",
+      "title": "Thimble Walnut Cotton Jigsaw",
+      "url": null,
+      "profile": null,
+      "projectId": 3,
+      "startedAtMs": 1792548540000,
+      "endedAtMs": 1792549800000,
+      "hidden": false,
+      "hiddenReason": null,
+      "afk": false
+    },
+    {
+      "source": "browser",
+      "appId": "browser",
+      "title": "Waffle Blanket Nickel",
+      "url": "https://cotton.example/waffle/blanket",
+      "profile": "work",
+      "projectId": 3,
+      "startedAtMs": 1792548840000,
+      "endedAtMs": 1792549440000,
+      "hidden": false,
+      "hiddenReason": null,
+      "afk": false
+    },
+    {
+      "source": "browser",
+      "appId": null,
+      "title": null,
+      "url": null,
+      "profile": "personal",
+      "projectId": null,
+      "startedAtMs": 1792549860000,
+      "endedAtMs": 1792550340000,
+      "hidden": true,
+      "hiddenReason": "no_work_signal",
+      "afk": false
+    },
+    {
+      "source": "shell",
+      "appId": "carpet.exe",
+      "title": "Cabin Turtle Rainbow",
+      "url": null,
+      "profile": null,
+      "projectId": null,
+      "startedAtMs": 1792550400000,
+      "endedAtMs": 1792551660000,
+      "hidden": false,
+      "hiddenReason": null,
+      "afk": false
+    },
+    {
+      "source": "shell",
+      "appId": "penguin.exe",
+      "title": "Buckle Anchor Plank Shovel",
+      "url": null,
+      "profile": null,
+      "projectId": 2,
+      "startedAtMs": 1792552260000,
+      "endedAtMs": 1792553520000,
+      "hidden": false,
+      "hiddenReason": null,
+      "afk": false
+    },
+    {
+      "source": "shell",
+      "appId": null,
+      "title": null,
+      "url": null,
+      "profile": null,
+      "projectId": null,
+      "startedAtMs": 1792555860000,
+      "endedAtMs": 1792557960000,
+      "hidden": false,
+      "hiddenReason": null,
+      "afk": true
+    },
+    {
+      "source": "shell",
+      "appId": "puzzle.exe",
+      "title": "Desert Cotton Tomato Rocket",
+      "url": null,
+      "profile": null,
+      "projectId": 3,
+      "startedAtMs": 1792558800000,
+      "endedAtMs": 1792563480000,
+      "hidden": false,
+      "hiddenReason": null,
+      "afk": false
+    },
+    {
+      "source": "browser",
+      "appId": "browser",
+      "title": "Salmon Harvest Lantern",
+      "url": "https://cotton.example/salmon/harvest",
+      "profile": "work",
+      "projectId": 3,
+      "startedAtMs": 1792559940000,
+      "endedAtMs": 1792562280000,
+      "hidden": false,
+      "hiddenReason": null,
+      "afk": false
+    },
+    {
+      "source": "shell",
+      "appId": "sapling.exe",
+      "title": "Barley Cellar Elbow Buffalo",
+      "url": null,
+      "profile": null,
+      "projectId": 1,
+      "startedAtMs": 1792564080000,
+      "endedAtMs": 1792568760000,
+      "hidden": false,
+      "hiddenReason": null,
+      "afk": false
+    },
+    {
+      "source": "shell",
+      "appId": "nutmeg.exe",
+      "title": "Tunnel Lamp Noodle",
+      "url": null,
+      "profile": null,
+      "projectId": null,
+      "startedAtMs": 1792569360000,
+      "endedAtMs": 1792574040000,
+      "hidden": false,
+      "hiddenReason": null,
+      "afk": false
+    },
+    {
+      "source": "manual",
+      "appId": null,
+      "title": "Offline: Monsoon Loom Cabbage",
+      "url": null,
+      "profile": null,
+      "projectId": null,
+      "startedAtMs": 1792575300000,
+      "endedAtMs": 1792577400000,
+      "hidden": false,
+      "hiddenReason": null,
+      "afk": false
+    }
+  ],
+  "projects": [
+    {
+      "id": 1,
+      "name": "Buffalo Paprika"
+    },
+    {
+      "id": 2,
+      "name": "Shovel Curtain"
+    },
+    {
+      "id": 3,
+      "name": "Cotton Hollow"
+    }
+  ],
+  "yesterdayRef": "Done: Prairie Zucchini Cricket Statue, Skillet Pebble Oasis Rocket; In progress: River Fossil Spinach Horizon; Up next: Lemon Lamp Cucumber"
+}

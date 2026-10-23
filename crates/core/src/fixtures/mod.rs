@@ -4,6 +4,8 @@
 //! anonymised copies (see [`crate::anonymise`]) are committed.
 
 use crate::time::Millis;
+pub mod synth;
+
 use serde::{Deserialize, Serialize};
 
 /// Current fixture schema version.

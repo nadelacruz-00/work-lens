@@ -1,0 +1,455 @@
+{
+  "schema": 1,
+  "day": "2026-10-22",
+  "tzOffsetMinutes": 480,
+  "sessions": [
+    {
+      "id": 1,
+      "startedAtMs": 1792631340000,
+      "endedAtMs": 1792640700000,
+      "model": "openai/gpt-4o-mini",
+      "costUsd": 0.0377,
+      "overview": "window cotton flannel drawer igloo mortar rooster wicker"
+    },
+    {
+      "id": 2,
+      "startedAtMs": 1792645380000,
+      "endedAtMs": 1792660320000,
+      "model": "openai/gpt-4o-mini",
+      "costUsd": 0.0396,
+      "overview": "scarf rainbow horizon rabbit heron teapot statue winter"
+    }
+  ],
+  "frames": [
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792631340000,
+      "app": "vine.exe",
+      "window": "Pigeon Waffle Pigeon"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792631574000,
+      "app": "sundial.exe",
+      "window": "Stable Window Fox"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792631808000,
+      "app": "vine.exe",
+      "window": "Tangle Raisin Spindle"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792632042000,
+      "app": "sundial.exe",
+      "window": "Ferret Marble Penguin"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792632276000,
+      "app": "sundial.exe",
+      "window": "Wheel Window Rubber"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792632510000,
+      "app": "sapling.exe",
+      "window": "Parsley Curtain Gourd"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792632744000,
+      "app": "horizon.exe",
+      "window": "Cabbage Gourd Sapling"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792632978000,
+      "app": "vine.exe",
+      "window": "Engine Paddle Flannel"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792633212000,
+      "app": "vine.exe",
+      "window": "Plank Otter Mirror"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792633446000,
+      "app": "spinach.exe",
+      "window": "Tulip Prairie Weasel"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792633680000,
+      "app": "sundial.exe",
+      "window": "Cobweb Saddle Lizard"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792633914000,
+      "app": "spinach.exe",
+      "window": "Pillar Crayon Ripple"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792634148000,
+      "app": "spinach.exe",
+      "window": "Feather Sunset Gazebo"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792634382000,
+      "app": "spinach.exe",
+      "window": "Swallow Salmon Parsley"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792634616000,
+      "app": "sundial.exe",
+      "window": "Orchid Dragon Trellis"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792634850000,
+      "app": "sundial.exe",
+      "window": "Rocket Comet Chalk"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792635084000,
+      "app": "sapling.exe",
+      "window": "Cork Mushroom Nickel"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792635318000,
+      "app": "sapling.exe",
+      "window": "Marble Maple Lumber"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792635552000,
+      "app": "sundial.exe",
+      "window": "Pickle Teapot Planet"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792635786000,
+      "app": "sapling.exe",
+      "window": "Rocket Anchor Puffin"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792636020000,
+      "app": "vine.exe",
+      "window": "Parcel Flannel Gadget"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792636254000,
+      "app": "vine.exe",
+      "window": "Pillow Hammer Kayak"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792636488000,
+      "app": "spinach.exe",
+      "window": "Valley Kettle Nectar"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792636722000,
+      "app": "horizon.exe",
+      "window": "Trunk Paddle Cucumber"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792636956000,
+      "app": "spinach.exe",
+      "window": "Tin Tin Fossil"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792637190000,
+      "app": "horizon.exe",
+      "window": "Sparrow Slipper Thunder"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792637424000,
+      "app": "spinach.exe",
+      "window": "Rabbit Pickle Mango"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792637658000,
+      "app": "sapling.exe",
+      "window": "Puffin Mortar Skillet"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792637892000,
+      "app": "vine.exe",
+      "window": "Harvest Parsley Rabbit"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792638126000,
+      "app": "spinach.exe",
+      "window": "Plank Dune Spinach"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792638360000,
+      "app": "sapling.exe",
+      "window": "Ladder Shelf Cinder"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792638594000,
+      "app": "spinach.exe",
+      "window": "Dolphin Firefly Mango"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792638828000,
+      "app": "horizon.exe",
+      "window": "Curtain Silver Honey"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792639062000,
+      "app": "horizon.exe",
+      "window": "Harvest Muffin Comet"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792639296000,
+      "app": "sundial.exe",
+      "window": "Glacier Lumber Valley"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792639530000,
+      "app": "vine.exe",
+      "window": "Rafter Trunk Pulley"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792639764000,
+      "app": "vine.exe",
+      "window": "Dragon Wicker Helmet"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792639998000,
+      "app": "spinach.exe",
+      "window": "Quail Pigeon Waffle"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792640232000,
+      "app": "sundial.exe",
+      "window": "Raisin Window Summit"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792640466000,
+      "app": "horizon.exe",
+      "window": "Parcel Penguin Spinach"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792645380000,
+      "app": "sundial.exe",
+      "window": "Quartz Wrench Rabbit"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792645861935,
+      "app": "horizon.exe",
+      "window": "Spindle Sundial Scarf"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792646343870,
+      "app": "horizon.exe",
+      "window": "Funnel Dagger Barrel"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792646825806,
+      "app": "sapling.exe",
+      "window": "Cliff Plank Rooster"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792647307741,
+      "app": "spinach.exe",
+      "window": "Elbow Sundial Jigsaw"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792647789677,
+      "app": "sapling.exe",
+      "window": "Lamp Walrus Zucchini"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792648271612,
+      "app": "horizon.exe",
+      "window": "Spinach Gravel Silver"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792648753548,
+      "app": "sundial.exe",
+      "window": "Cable Salmon Rabbit"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792649235483,
+      "app": "sundial.exe",
+      "window": "Stream Bobbin Maple"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792649717419,
+      "app": "sundial.exe",
+      "window": "Ivory Tangle Lizard"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792650199354,
+      "app": "vine.exe",
+      "window": "Coral Goose Timber"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792650681290,
+      "app": "vine.exe",
+      "window": "Sparrow Thimble Vessel"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792651163225,
+      "app": "horizon.exe",
+      "window": "Garden Paprika Valley"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792651645161,
+      "app": "vine.exe",
+      "window": "Raft Needle Stirrup"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792652127096,
+      "app": "vine.exe",
+      "window": "Tin Sickle Cloak"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792652609032,
+      "app": "spinach.exe",
+      "window": "Quilt Dolphin Fountain"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792653090967,
+      "app": "horizon.exe",
+      "window": "Satchel Bucket Raft"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792653572903,
+      "app": "sundial.exe",
+      "window": "Ivory Umbrella Sickle"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792654054838,
+      "app": "sapling.exe",
+      "window": "Parcel Oar Valley"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792654536774,
+      "app": "spinach.exe",
+      "window": "Pepper Tulip Rabbit"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792655018709,
+      "app": "sapling.exe",
+      "window": "Violin Trumpet Parcel"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792655500645,
+      "app": "sundial.exe",
+      "window": "Puffin Anvil Satchel"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792655982580,
+      "app": "sundial.exe",
+      "window": "Blanket Tin Kitten"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792656464516,
+      "app": "vine.exe",
+      "window": "Chimney Pumpkin Oasis"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792656946451,
+      "app": "vine.exe",
+      "window": "Fossil Channel Canyon"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792657428387,
+      "app": "sundial.exe",
+      "window": "Pillow Engine Heron"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792657910322,
+      "app": "vine.exe",
+      "window": "Vessel Island Harbor"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792658392258,
+      "app": "horizon.exe",
+      "window": "Rafter Parcel Rubber"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792658874193,
+      "app": "sapling.exe",
+      "window": "Ferret Pretzel Monsoon"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792659356129,
+      "app": "sapling.exe",
+      "window": "Paprika Pail Slipper"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792659838064,
+      "app": "spinach.exe",
+      "window": "Hammer Cork Ivory"
+    }
+  ],
+  "tasks": [],
+  "events": [],
+  "projects": [],
+  "yesterdayRef": null
+}

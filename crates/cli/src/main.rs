@@ -1,6 +1,7 @@
 use clap::Parser;
 
 mod import_v1;
+mod synth_fixture;
 
 /// WorkLens command-line tools.
 #[derive(Debug, Parser)]
@@ -20,6 +21,8 @@ enum Command {
     },
     /// Export V1 sessions as a fixture day (raw into `fixtures/private/`, or anonymised).
     ImportV1(import_v1::ImportV1),
+    /// Write a deterministic synthetic fixture day (seeded; no real data).
+    SynthFixture(synth_fixture::SynthFixture),
 }
 
 fn main() {
@@ -35,6 +38,12 @@ fn main() {
         }
         Some(Command::ImportV1(args)) => {
             if let Err(f) = import_v1::run(args) {
+                eprintln!("worklens: {}", f.message);
+                std::process::exit(f.code);
+            }
+        }
+        Some(Command::SynthFixture(args)) => {
+            if let Err(f) = synth_fixture::run(args) {
                 eprintln!("worklens: {}", f.message);
                 std::process::exit(f.code);
             }
