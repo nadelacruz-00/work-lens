@@ -510,7 +510,8 @@ async fn without_a_frame_key_a_failed_batch_writes_no_bytes_and_reports_the_loss
         guard.frames.take_notices(),
         vec![FrameNotice::FramesLost {
             batch_id: 1,
-            frames: 6
+            frames: 6,
+            reason: LossReason::KeyUnavailable,
         }]
     );
 }
@@ -1206,4 +1207,95 @@ async fn launch_recovery_resets_a_batch_whose_retry_was_in_flight_at_a_crash() {
     assert_eq!(sender.received().len(), 1);
     assert_eq!(h.batches().await, vec!["done"]);
     assert_eq!(states(&h.frames().await), vec!["uploaded"; 6]);
+}
+
+#[tokio::test]
+async fn an_envelope_that_no_longer_opens_is_purged_and_reported_as_unreadable() {
+    let sender = FakeSender::new();
+    sender.push(Err(BatchFailure::Failed(LlmError::Timeout)));
+    let h = harness_with(FrameConfig::default(), sender.clone(), Some(key())).await;
+    h.accept(6).await;
+    let mut guard = h.lock().await;
+    let State { store, frames } = &mut *guard;
+    frames.take_notices();
+    // The keystore was reset: a different key.
+    frames.set_frame_key(Some(FrameKey::from_secret(&Secret::new([7u8; 32]))));
+    assert_eq!(frames.retry_spilled(store, RetryScope::Failed).unwrap(), 0);
+    assert_eq!(
+        frames.take_notices(),
+        vec![FrameNotice::FramesLost {
+            batch_id: 1,
+            frames: 6,
+            reason: LossReason::UnreadableEnvelope,
+        }]
+    );
+    drop(guard);
+    assert_eq!(h.frames().await, vec![("purged".to_string(), false); 6]);
+    assert_eq!(sender.received().len(), 1, "nothing was sent again");
+}
+
+/// Privacy invariant on every spill path: without a frame key no row
+/// gets bytes, and the loss is reported as KeyUnavailable.
+async fn assert_lost_without_bytes(h: &Harness, batch_id: i64, frames: usize) {
+    assert_eq!(
+        h.i64("SELECT count(*) FROM frames WHERE bytes_encrypted IS NOT NULL")
+            .await,
+        0
+    );
+    let lost: Vec<FrameNotice> = h
+        .lock()
+        .await
+        .frames
+        .take_notices()
+        .into_iter()
+        .filter(|n| matches!(n, FrameNotice::FramesLost { .. }))
+        .collect();
+    assert_eq!(
+        lost,
+        vec![FrameNotice::FramesLost {
+            batch_id,
+            frames,
+            reason: LossReason::KeyUnavailable,
+        }]
+    );
+}
+
+#[tokio::test]
+async fn without_a_frame_key_the_memory_cap_writes_no_bytes() {
+    let config = FrameConfig {
+        memory_cap_frames: 3,
+        ..FrameConfig::default()
+    };
+    let h = harness_with(config, FakeSender::new(), None).await;
+    h.accept(3).await;
+    assert_eq!(states(&h.frames().await), vec!["purged"; 3]);
+    assert_lost_without_bytes(&h, 1, 3).await;
+}
+
+#[tokio::test]
+async fn without_a_frame_key_the_exit_spill_writes_no_bytes() {
+    let h = harness_with(FrameConfig::default(), FakeSender::new(), None).await;
+    h.accept(2).await;
+    {
+        let mut guard = h.lock().await;
+        let State { store, frames } = &mut *guard;
+        assert_eq!(frames.spill_all_on_exit(store).unwrap(), 0);
+    }
+    assert_eq!(states(&h.frames().await), vec!["purged"; 2]);
+    assert_lost_without_bytes(&h, 1, 2).await;
+}
+
+#[tokio::test]
+async fn without_a_frame_key_a_stop_straggler_writes_no_bytes() {
+    let hold = Arc::new(Semaphore::new(0));
+    let h = harness_with(FrameConfig::default(), FakeSender::held(hold), None).await;
+    h.accept(6).await;
+    h.close_queue().await;
+    let stop = h.await_in_flight();
+    run_ready().await;
+    h.timer.advance_ms(STOP_CEILING_MS as Millis);
+    run_ready().await;
+    assert_eq!(stop.await.unwrap().unwrap(), StopReport { stragglers: 1 });
+    assert_eq!(states(&h.frames().await), vec!["purged"; 6]);
+    assert_lost_without_bytes(&h, 1, 6).await;
 }

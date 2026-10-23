@@ -215,9 +215,13 @@ pub trait FrameHost: Send + 'static {
 pub enum FrameNotice {
     /// Frames of `batch_id` were spilled encrypted.
     Spilled { batch_id: i64, frames: usize },
-    /// The frame key was unavailable: the frames were dropped, nothing was
-    /// written.
-    FramesLost { batch_id: i64, frames: usize },
+    /// Frames were dropped (rows `purged`, no bytes written); `reason` says
+    /// why.
+    FramesLost {
+        batch_id: i64,
+        frames: usize,
+        reason: LossReason,
+    },
     /// Unauthorized or out of credits: the session should stop summarising.
     SummarisingStopped { batch_id: i64, error: LlmError },
     /// A store or build error kept the batch from being sent or its result
@@ -225,6 +229,17 @@ pub enum FrameNotice {
     BatchError { batch_id: i64, reason: String },
     /// A capture failed or reached a cap (forwarded from the capture policy).
     Capture { event_id: i64, error: CaptureError },
+}
+
+/// Why frames were lost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LossReason {
+    /// No frame key (keystore locked or absent): a spill could not encrypt.
+    KeyUnavailable,
+    /// Encrypting a frame failed (CSPRNG or cipher error).
+    EncryptionFailed,
+    /// A spilled envelope did not open at retry (another key, corruption).
+    UnreadableEnvelope,
 }
 
 /// Which failed batches [`FrameStore::retry_spilled`] sends again.
@@ -519,7 +534,11 @@ impl FrameStore {
                 match envelope::open(key, &aad, &blob) {
                     Ok(jpeg) => plain.push((event_id, captured_at_ms, jpeg)),
                     Err(e) => {
-                        tracing::error!(frame_id = id, error = %e, "spilled frame unreadable; purged");
+                        tracing::error!(
+                            frame_id = id,
+                            error = %e,
+                            "spilled frame envelope does not open (other key or corrupt); purged"
+                        );
                         unreadable += store.conn().execute(
                             "UPDATE frames SET state = 'purged', bytes_encrypted = NULL WHERE id = ?1",
                             [id],
@@ -531,6 +550,7 @@ impl FrameStore {
                 self.notices.push(FrameNotice::FramesLost {
                     batch_id,
                     frames: unreadable,
+                    reason: LossReason::UnreadableEnvelope,
                 });
             }
             if plain.is_empty() {
@@ -921,10 +941,11 @@ impl FrameStore {
             return Ok(0);
         }
         let now = self.clock.now_ms();
-        // Encrypt first; a frame that cannot be sealed (no key, CSPRNG
-        // failure) is dropped, never written in plaintext.
+        // Encrypt first; a frame that cannot be sealed (no key, CSPRNG or
+        // cipher failure) is dropped, never written in plaintext.
         let mut sealed: Vec<(i64, Vec<u8>)> = Vec::with_capacity(frames.len());
-        let mut lost: Vec<i64> = Vec::new();
+        let mut no_key: Vec<i64> = Vec::new();
+        let mut not_sealed: Vec<i64> = Vec::new();
         for f in &frames {
             match self
                 .key
@@ -933,10 +954,10 @@ impl FrameStore {
             {
                 Some(Ok(blob)) => sealed.push((f.id, blob)),
                 Some(Err(e)) => {
-                    tracing::error!(frame_id = f.id, error = %e, "frame not encrypted; dropped");
-                    lost.push(f.id);
+                    tracing::error!(frame_id = f.id, error = %e, "frame encryption failed; frame dropped");
+                    not_sealed.push(f.id);
                 }
-                None => lost.push(f.id),
+                None => no_key.push(f.id),
             }
         }
         drop(frames);
@@ -949,23 +970,36 @@ impl FrameStore {
                 rusqlite::params![id, now, blob],
             )?;
         }
-        let mut dropped = 0;
-        for id in &lost {
-            dropped += tx.execute(
-                "UPDATE frames SET state = 'purged' WHERE id = ?1 AND state = 'captured'",
-                [id],
-            )?;
-        }
+        let purge = |ids: &[i64]| -> Result<usize, StoreError> {
+            let mut n = 0;
+            for id in ids {
+                n += tx.execute(
+                    "UPDATE frames SET state = 'purged' WHERE id = ?1 AND state = 'captured'",
+                    [id],
+                )?;
+            }
+            Ok(n)
+        };
+        let dropped_no_key = purge(&no_key)?;
+        let dropped_not_sealed = purge(&not_sealed)?;
         tx.commit()?;
-        if dropped > 0 {
+        if dropped_no_key > 0 {
             tracing::warn!(
                 batch_id,
-                frames = dropped,
-                "frame key unavailable: frames dropped"
+                frames = dropped_no_key,
+                "frame key unavailable: frames dropped, nothing written"
             );
             self.notices.push(FrameNotice::FramesLost {
                 batch_id,
-                frames: dropped,
+                frames: dropped_no_key,
+                reason: LossReason::KeyUnavailable,
+            });
+        }
+        if dropped_not_sealed > 0 {
+            self.notices.push(FrameNotice::FramesLost {
+                batch_id,
+                frames: dropped_not_sealed,
+                reason: LossReason::EncryptionFailed,
             });
         }
         if spilled > 0 {
