@@ -56,7 +56,27 @@ pub async fn ensure_frame_key(ks: &dyn Keystore) -> Result<Secret<[u8; 32]>, Key
 }
 
 #[cfg(any(test, feature = "test-util"))]
-pub use fakes::{MemoryKeystore, UnavailableKeystore};
+pub use fakes::MemoryKeystore;
+
+/// A keystore that is always locked/absent.
+#[derive(Debug, Default)]
+pub struct UnavailableKeystore;
+
+fn unavailable() -> KeystoreError {
+    KeystoreError::Unavailable("keystore locked or absent".into())
+}
+
+impl Keystore for UnavailableKeystore {
+    fn get(&self, _: SecretItem) -> BoxFuture<'_, Result<Option<Secret<Vec<u8>>>, KeystoreError>> {
+        Box::pin(async { Err(unavailable()) })
+    }
+    fn set<'a>(&'a self, _: SecretItem, _: &'a [u8]) -> BoxFuture<'a, Result<(), KeystoreError>> {
+        Box::pin(async { Err(unavailable()) })
+    }
+    fn delete(&self, _: SecretItem) -> BoxFuture<'_, Result<(), KeystoreError>> {
+        Box::pin(async { Err(unavailable()) })
+    }
+}
 
 #[cfg(any(test, feature = "test-util"))]
 mod fakes {
@@ -107,33 +127,6 @@ mod fakes {
                 self.lock()?.remove(&item);
                 Ok(())
             })
-        }
-    }
-
-    /// A keystore that is always locked/absent.
-    #[derive(Debug, Default)]
-    pub struct UnavailableKeystore;
-
-    fn unavailable() -> KeystoreError {
-        KeystoreError::Unavailable("keystore locked or absent".into())
-    }
-
-    impl Keystore for UnavailableKeystore {
-        fn get(
-            &self,
-            _: SecretItem,
-        ) -> BoxFuture<'_, Result<Option<Secret<Vec<u8>>>, KeystoreError>> {
-            Box::pin(async { Err(unavailable()) })
-        }
-        fn set<'a>(
-            &'a self,
-            _: SecretItem,
-            _: &'a [u8],
-        ) -> BoxFuture<'a, Result<(), KeystoreError>> {
-            Box::pin(async { Err(unavailable()) })
-        }
-        fn delete(&self, _: SecretItem) -> BoxFuture<'_, Result<(), KeystoreError>> {
-            Box::pin(async { Err(unavailable()) })
         }
     }
 }
