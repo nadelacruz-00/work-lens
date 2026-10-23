@@ -67,9 +67,10 @@ async fn harness_on(
     store
         .conn()
         .execute_batch(&format!(
-            "INSERT INTO sessions(id, started_at, state) VALUES (1, {T0}, 'recording');
-             INSERT INTO events(id, source, app_id, title, started_at)
-               VALUES (1, 'shell', 'code', 'main.rs', {T0});"
+            "INSERT OR IGNORE INTO sessions(id, started_at, state) VALUES (1, {T0}, 'recording');
+             INSERT OR IGNORE INTO events(id, source, app_id, title, started_at)
+               VALUES (1, 'shell', 'code', 'main.rs', {T0}),
+                      (2, 'shell', 'secret-app', 'Private', {T0});"
         ))
         .unwrap();
     let mut frames = FrameStore::new(1, config, sender, Arc::new(clock), Arc::new(timer.clone()));
@@ -1153,4 +1154,58 @@ async fn a_failed_task_write_rolls_back_the_success_and_spills_the_frames() {
     );
     let notices = h.lock().await.frames.take_notices();
     assert_eq!(Harness::batch_errors(&notices), vec![1]);
+}
+
+/// A retry from spilled blobs is in flight when the app dies: at the next
+/// launch its batch must not stay `sending` (retry would skip it forever).
+#[tokio::test]
+async fn launch_recovery_resets_a_batch_whose_retry_was_in_flight_at_a_crash() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("worklens.db");
+    {
+        let hold = Arc::new(Semaphore::new(1)); // the first send answers
+        let sender = FakeSender::held(hold);
+        sender.push(Err(BatchFailure::Failed(LlmError::Timeout)));
+        let h = harness_on(
+            Store::open(&path).unwrap(),
+            FrameConfig::default(),
+            sender,
+            Some(key()),
+        )
+        .await;
+        h.accept(6).await;
+        assert_eq!(h.batches().await, vec!["failed"]);
+        {
+            let mut guard = h.lock().await;
+            let State { store, frames } = &mut *guard;
+            assert_eq!(frames.retry_spilled(store, RetryScope::Failed).unwrap(), 1);
+        }
+        run_ready().await;
+        assert_eq!(h.batches().await, vec!["sending"]);
+        // The process dies with the retry in flight: no exit spill.
+    }
+    let store = Store::open(&path).unwrap();
+    assert_eq!(
+        lost_frames_on_launch(&store).unwrap(),
+        None,
+        "nothing was only in memory"
+    );
+    let state: String = store
+        .conn()
+        .query_row("SELECT state FROM batches", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(state, "failed");
+
+    let sender = FakeSender::new();
+    sender.push(ok("Recovered"));
+    let h = harness_on(store, FrameConfig::default(), sender.clone(), Some(key())).await;
+    {
+        let mut guard = h.lock().await;
+        let State { store, frames } = &mut *guard;
+        assert_eq!(frames.retry_spilled(store, RetryScope::Failed).unwrap(), 1);
+    }
+    run_ready().await;
+    assert_eq!(sender.received().len(), 1);
+    assert_eq!(h.batches().await, vec!["done"]);
+    assert_eq!(states(&h.frames().await), vec!["uploaded"; 6]);
 }

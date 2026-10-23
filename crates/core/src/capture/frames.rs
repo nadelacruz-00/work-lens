@@ -1116,17 +1116,19 @@ pub fn spilled_count(store: &Store) -> Result<usize, StoreError> {
     Ok(usize::try_from(n).unwrap_or(0))
 }
 
-/// At launch, before any session starts: the frames that were only in
-/// memory when the app last died, as a time range; marks them lost.
+/// At launch, before any session starts: recovers what the last run left
+/// behind and reports the frames it lost from memory, once.
 ///
-/// The range runs from [`PENDING_SINCE_KEY`] (the oldest frame that was
-/// only in memory) to the newest `captured` row. Those rows become `purged`,
-/// their `open`/`sending` batches `failed`, and the setting is cleared, so
-/// the loss is reported once. Call it before the new session's
-/// [`FrameStore`] accepts a frame.
+/// Always (one transaction): every `open`/`sending` batch becomes `failed`
+/// (an interrupted upload or retry; a spilled batch is then retried again),
+/// every `captured` row (bytes that were only in memory) becomes `purged`,
+/// and [`PENDING_SINCE_KEY`] is cleared. Returns the lost range only when
+/// there were `captured` rows: from the setting (the oldest frame only in
+/// memory) or else the oldest such row, to the newest one. Call it before
+/// the new session's [`FrameStore`] accepts a frame.
 pub fn lost_frames_on_launch(store: &Store) -> Result<Option<LostFrames>, StoreError> {
-    let since: Option<Millis> = store
-        .conn()
+    let tx = store.conn().unchecked_transaction()?;
+    let since: Option<Millis> = tx
         .query_row(
             "SELECT value FROM settings WHERE key = ?1",
             [PENDING_SINCE_KEY],
@@ -1138,42 +1140,43 @@ pub fn lost_frames_on_launch(store: &Store) -> Result<Option<LostFrames>, StoreE
             other => Err(other),
         })?
         .and_then(|v| v.parse().ok());
-    let (count, first, last): (i64, Option<Millis>, Option<Millis>) = store.conn().query_row(
+    let (count, first, last): (i64, Option<Millis>, Option<Millis>) = tx.query_row(
         "SELECT count(*), min(captured_at), max(captured_at) FROM frames WHERE state = 'captured'",
         [],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
-    let Some(from_ms) = since.or(first).filter(|_| count > 0) else {
-        // A setting left without any lost row (the app died between a
-        // spill and clearing it) reports nothing.
-        store
-            .conn()
-            .execute("DELETE FROM settings WHERE key = ?1", [PENDING_SINCE_KEY])?;
-        return Ok(None);
-    };
-    let to_ms = last.map_or(from_ms, |l| l.max(from_ms));
-    let tx = store.conn().unchecked_transaction()?;
     tx.execute(
         "UPDATE frames SET state = 'purged' WHERE state = 'captured'",
         [],
     )?;
-    tx.execute(
-        "UPDATE batches SET state = 'failed', last_error = 'lost: the app exited with frames in memory'
+    let interrupted = tx.execute(
+        "UPDATE batches SET state = 'failed', last_error = 'interrupted: the app exited before the batch finished'
          WHERE state IN ('open', 'sending')",
         [],
     )?;
     tx.execute("DELETE FROM settings WHERE key = ?1", [PENDING_SINCE_KEY])?;
     tx.commit()?;
-    let lost = LostFrames {
-        from_ms,
-        to_ms,
-        frames: usize::try_from(count).unwrap_or(0),
-    };
-    tracing::warn!(
-        frames = lost.frames,
-        "frames lost from memory when the app last exited"
-    );
-    Ok(Some(lost))
+    if interrupted > 0 {
+        tracing::info!(
+            batches = interrupted,
+            "batches interrupted by the last exit marked failed"
+        );
+    }
+    let lost = since
+        .or(first)
+        .filter(|_| count > 0)
+        .map(|from_ms| LostFrames {
+            from_ms,
+            to_ms: last.map_or(from_ms, |l| l.max(from_ms)),
+            frames: usize::try_from(count).unwrap_or(0),
+        });
+    if let Some(lost) = &lost {
+        tracing::warn!(
+            frames = lost.frames,
+            "frames lost from memory when the app last exited"
+        );
+    }
+    Ok(lost)
 }
 
 #[cfg(test)]
