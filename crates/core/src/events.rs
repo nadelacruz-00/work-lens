@@ -11,6 +11,7 @@ use crate::store::{Store, StoreError};
 use crate::time::{Clock, DayRange, Millis};
 
 pub mod browser;
+pub mod gate;
 
 /// WorkLens's own application id; always hidden with reason `self`.
 pub const OWN_APP_ID: &str = "com.nadelacruz.worklens";
