@@ -2,6 +2,7 @@
 //! policy (behind the `tokio` feature) that decides when to capture.
 
 pub mod dhash;
+pub mod envelope;
 #[cfg(feature = "tokio")]
 pub mod policy;
 
