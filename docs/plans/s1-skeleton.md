@@ -13,7 +13,7 @@ S5 (the browser host does not exist yet).
 - Workspace layout is fixed by the spec (section "Workspace layout", eng review D1): `crates/core`, `crates/cli`
   (binary `worklens`), `crates/platform` (trait + `null` module), `crates/platform-linux-gnome` (whole crate
   `#![cfg(target_os = "linux")]`), `apps/desktop` (Tauri 2 + React/TS/Tailwind), `extensions/`, `docs/`, `fixtures/`.
-- Rust: edition 2024, `rust-version = "1.85"`. `core` denies `clippy::unwrap_used` and `clippy::expect_used`
+- Rust: edition 2024, `rust-version = "1.90"` (Tauri 2.12 crates require 1.90). `core` denies `clippy::unwrap_used` and `clippy::expect_used`
   (`clippy.toml` allows them inside `#[test]`). Every task ends with these three commands clean:
   `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`.
 - Local toolchain: prefix commands with `export PATH=$HOME/.cargo/bin:$PATH`. npm is not installed system-wide; use
