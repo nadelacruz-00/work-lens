@@ -49,23 +49,41 @@
 //!    NoFocus, lock/idle/sleep gap, Stop), `pause`, `resume`.
 //! 2. The timer is a task owned by the open event: its `JoinHandle` is stored
 //!    with the event and aborted under the mutex when the event closes or is
-//!    replaced. The task holds only a `Weak` handle to the state.
+//!    replaced (or the policy is dropped). The task holds only a `Weak`
+//!    handle to the state and upgrades it just for each lock.
 //! 3. A tick acquires the mutex, checks that its event is still the open one
-//!    (by a token unique to each scheduled event), that capture is not paused, the
-//!    caps, and the gate (`gate.current()` is Allow for the settle tick,
-//!    `gate.periodic_allowed()` for later ticks), then **releases** the mutex
-//!    and awaits the capturer.
-//! 4. With the frame in hand it decodes and hashes it (outside the lock, on
-//!    the timer task), re-acquires the
-//!    mutex and re-checks token, pause and gate. A frame whose event closed,
-//!    was replaced or lost its Allow while the capture was in flight is
-//!    discarded; otherwise it calls [`Gate::on_capture`], applies dedup and
-//!    caps and hands the frame to the sink, all under the mutex.
+//!    (by a token unique to each scheduled event), the gate
+//!    (`gate.current()` is Allow for the settle tick, `gate.periodic_allowed()`
+//!    for later ticks), the caps and the pause, records the pause epoch, then
+//!    **releases** the mutex and its strong reference and awaits the
+//!    capturer.
+//! 4. The JPEG decode and dHash then run on the [`BlockingExecutor`]
+//!    (`spawn_blocking` in production, so the CPU work never runs on an async
+//!    worker; a panicked job becomes [`CaptureError::Decode`]). The tick
+//!    upgrades its `Weak` again (a session dropped meanwhile discards the
+//!    frame and ends the timer), re-acquires the mutex and re-checks token,
+//!    gate and pause epoch. A frame whose event closed, was replaced, lost its
+//!    Allow, or overlapped a pause (even one already resumed) is discarded;
+//!    otherwise it calls [`Gate::on_capture`], applies dedup and caps and
+//!    hands the frame to the sink, all under the mutex.
 //!
 //! Aborting covers a tick that has not reached step 3; the re-check in step 4
 //! covers a tick already past an await when the event closed (abort takes
 //! effect only at the task's next await). Both delivery orders therefore end
 //! with zero frames after close.
+//!
+//! **Capture may start just after close.** On a multi-thread runtime a tick
+//! that passed step 3 can call the platform capturer an instant after the
+//! session closed the event (the abort lands at the tick's next await, and
+//! the event can close between the unlock and the call). Such a frame is
+//! always discarded in step 4 and never reaches the sink, but the capture
+//! itself happens: S6's [`Capturer`] must be cheap to discard (no side
+//! effects beyond producing the bytes) and must not store or log them.
+//!
+//! Tests inject `InlineBlocking` (`test-util`) so hashing runs on the timer
+//! task and every ordering stays deterministic on a current-thread runtime;
+//! one test drives the real `spawn_blocking` path with a bounded (≤ 50 ms)
+//! wait.
 //!
 //! # Plugging in
 //!
@@ -176,6 +194,46 @@ pub trait Capturer: Send + Sync {
     fn capture(&self) -> BoxFuture<'_, Result<CapturedImage, CaptureError>>;
 }
 
+/// What a [`HashJob`] returns: the image with its dHash.
+pub type Hashed = Result<(CapturedImage, u64), CaptureError>;
+
+/// The CPU-bound step of a capture: decode the JPEG and compute its dHash.
+pub type HashJob = Box<dyn FnOnce() -> Hashed + Send>;
+
+/// Runs a [`HashJob`] off the async workers.
+pub trait BlockingExecutor: Send + Sync {
+    fn run(&self, job: HashJob) -> BoxFuture<'static, Hashed>;
+}
+
+/// Production executor: `tokio::task::spawn_blocking`. A job that panics or
+/// is cancelled becomes [`CaptureError::Decode`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TokioBlocking;
+
+impl BlockingExecutor for TokioBlocking {
+    fn run(&self, job: HashJob) -> BoxFuture<'static, Hashed> {
+        let handle = tokio::task::spawn_blocking(job);
+        Box::pin(async move {
+            handle
+                .await
+                .unwrap_or_else(|e| Err(CaptureError::Decode(format!("hash task failed: {e}"))))
+        })
+    }
+}
+
+/// Test executor: runs the job inline on the timer task, so tests stay
+/// deterministic on a current-thread runtime.
+#[cfg(any(test, feature = "test-util"))]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct InlineBlocking;
+
+#[cfg(any(test, feature = "test-util"))]
+impl BlockingExecutor for InlineBlocking {
+    fn run(&self, job: HashJob) -> BoxFuture<'static, Hashed> {
+        Box::pin(std::future::ready(job()))
+    }
+}
+
 /// A kept frame of an open event, handed to the [`FrameSink`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
@@ -226,6 +284,7 @@ pub struct CapturePolicy {
     config: CaptureConfig,
     capturer: Arc<dyn Capturer>,
     sleeper: Arc<dyn Sleeper>,
+    blocking: Arc<dyn BlockingExecutor>,
     open: Option<OpenEvent>,
     next_token: u64,
     session_frames: u32,
@@ -245,12 +304,20 @@ impl CapturePolicy {
             config: config.with_period_ms(config.period_ms),
             capturer,
             sleeper,
+            blocking: Arc::new(TokioBlocking),
             open: None,
             next_token: 0,
             session_frames: 0,
             paused: BTreeSet::new(),
             pause_epoch: 0,
         }
+    }
+
+    /// Replaces the executor for decode + dHash ([`TokioBlocking`] by
+    /// default); tests pass `InlineBlocking`.
+    pub fn with_blocking(mut self, blocking: Arc<dyn BlockingExecutor>) -> Self {
+        self.blocking = blocking;
+        self
     }
 
     /// A focus was decided and its row written (`event_id`). Cancels any
@@ -282,6 +349,7 @@ impl CapturePolicy {
             Arc::downgrade(shared),
             self.sleeper.clone(),
             self.capturer.clone(),
+            self.blocking.clone(),
             token,
             self.config.settle_ms,
             self.config.period_ms,
@@ -506,6 +574,7 @@ async fn run_timer<H: CaptureHost>(
     shared: Weak<Mutex<H>>,
     sleeper: Arc<dyn Sleeper>,
     capturer: Arc<dyn Capturer>,
+    blocking: Arc<dyn BlockingExecutor>,
     token: u64,
     settle_ms: u64,
     period_ms: u64,
@@ -513,7 +582,7 @@ async fn run_timer<H: CaptureHost>(
     let (mut kind, mut delay) = (Tick::Settle, settle_ms);
     loop {
         sleeper.sleep_ms(delay).await;
-        if !tick(&shared, capturer.as_ref(), token, kind).await {
+        if !tick(&shared, capturer.as_ref(), blocking.as_ref(), token, kind).await {
             return;
         }
         (kind, delay) = (Tick::Periodic, period_ms);
@@ -526,6 +595,7 @@ async fn run_timer<H: CaptureHost>(
 async fn tick<H: CaptureHost>(
     shared: &Weak<Mutex<H>>,
     capturer: &dyn Capturer,
+    blocking: &dyn BlockingExecutor,
     token: u64,
     kind: Tick,
 ) -> bool {
@@ -541,10 +611,17 @@ async fn tick<H: CaptureHost>(
             Begin::Stop => return false,
         }
     };
-    let shot = capturer.capture().await.and_then(|image| {
-        let hash = dhash_jpeg(&image.jpeg)?;
-        Ok((image, hash))
-    });
+    let shot = match capturer.capture().await {
+        Ok(image) => {
+            blocking
+                .run(Box::new(move || {
+                    let hash = dhash_jpeg(&image.jpeg)?;
+                    Ok((image, hash))
+                }))
+                .await
+        }
+        Err(e) => Err(e),
+    };
     let Some(state) = shared.upgrade() else {
         tracing::debug!("frame dropped: the session ended during the capture");
         return false;

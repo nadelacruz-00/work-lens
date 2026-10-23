@@ -121,6 +121,14 @@ struct Harness {
 }
 
 fn harness_with(frames: Vec<Vec<u8>>, hold: Option<Arc<Semaphore>>) -> Harness {
+    harness_on(frames, hold, Arc::new(InlineBlocking))
+}
+
+fn harness_on(
+    frames: Vec<Vec<u8>>,
+    hold: Option<Arc<Semaphore>>,
+    blocking: Arc<dyn BlockingExecutor>,
+) -> Harness {
     let clock = FakeClock::new(T0);
     let timer = FakeTimer::new(clock.clone());
     let capturer = Arc::new(FakeCapturer {
@@ -133,7 +141,8 @@ fn harness_with(frames: Vec<Vec<u8>>, hold: Option<Arc<Semaphore>>) -> Harness {
         CaptureConfig::default(),
         capturer.clone(),
         Arc::new(timer.clone()),
-    );
+    )
+    .with_blocking(blocking);
     let state = State {
         policy,
         gate: Gate::new(Arc::new(clock)),
@@ -899,4 +908,70 @@ async fn dropping_the_session_during_a_held_capture_frees_the_state() {
     );
     assert_eq!(capturer.calls(), 1);
     assert_eq!(timer.armed(), 0);
+}
+
+// ---- decode + dHash off the async workers (R18) ----
+
+/// Counts jobs and runs them inline.
+#[derive(Default)]
+struct CountingBlocking(AtomicUsize);
+
+impl BlockingExecutor for CountingBlocking {
+    fn run(&self, job: HashJob) -> BoxFuture<'static, Hashed> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Box::pin(std::future::ready(job()))
+    }
+}
+
+#[tokio::test]
+async fn decode_and_dhash_run_through_the_blocking_executor() {
+    let blocking = Arc::new(CountingBlocking::default());
+    let h = harness_on(vec![plain(), stripes()], None, blocking.clone());
+    h.focus(1).await;
+    run_ticks(&h, 2).await;
+    assert_eq!(h.capturer.calls(), 3);
+    assert_eq!(blocking.0.load(Ordering::SeqCst), 3, "one job per capture");
+    assert_eq!(h.frames().await.len(), 3);
+}
+
+#[tokio::test]
+async fn tokio_blocking_turns_a_panicked_job_into_a_decode_error() {
+    let out = TokioBlocking
+        .run(Box::new(|| panic!("decoder blew up")))
+        .await;
+    assert!(matches!(out, Err(CaptureError::Decode(_))), "{out:?}");
+    // A normal job returns its result.
+    let image = CapturedImage {
+        jpeg: stripes(),
+        captured_at_ms: T0,
+    };
+    let expected = crate::capture::dhash::dhash_jpeg(&image.jpeg).unwrap();
+    let out = TokioBlocking
+        .run(Box::new(move || Ok((image, expected))))
+        .await
+        .unwrap();
+    assert_eq!(out.1, expected);
+}
+
+/// The production executor end to end. The blocking pool runs on its own
+/// thread, so this test waits for the frame with a bounded real wait
+/// (yielding, at most 50 ms) instead of assuming an order.
+#[tokio::test]
+async fn default_executor_hashes_on_the_blocking_pool() {
+    let h = harness_on(vec![plain(), stripes()], None, Arc::new(TokioBlocking));
+    h.focus(1).await;
+    h.advance(1_500).await;
+    let arrived = tokio::time::timeout(std::time::Duration::from_millis(50), async {
+        while h.frames().await.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(arrived.is_ok(), "frame hashed on the blocking pool");
+    let frames = h.frames().await;
+    assert_eq!(frames.len(), 1);
+    assert_eq!(
+        frames[0].dhash,
+        crate::capture::dhash::dhash_jpeg(&plain()).unwrap()
+    );
 }
