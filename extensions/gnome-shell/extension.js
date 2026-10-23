@@ -21,7 +21,7 @@ import {WorkLensIndicator} from './lib/panel.js';
 /** Pair file contents, read fresh on every Pair call; null when missing or unreadable. */
 function readPairFile() {
     try {
-        const [, bytes] = GLib.file_get_contents(pairFilePath(GLib.get_home_dir()));
+        const [, bytes] = GLib.file_get_contents(pairFilePath(GLib.get_user_data_dir()));
         return normalizePairFile(new TextDecoder().decode(bytes));
     } catch (_e) {
         return null;

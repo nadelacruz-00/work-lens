@@ -10,9 +10,13 @@ export function constantTimeEqual(a, b) {
     return diff === 0;
 }
 
-/** The pair file, `~/.local/share/gnome-shell/worklens/pair`, for a home directory. */
-export function pairFilePath(homeDir) {
-    return `${homeDir.replace(/\/+$/, '')}/.local/share/gnome-shell/worklens/pair`;
+/**
+ * The pair file, `<data dir>/gnome-shell/worklens/pair`, for the XDG user
+ * data dir (GLib.get_user_data_dir(): $XDG_DATA_HOME, else ~/.local/share).
+ * The app resolves the same path.
+ */
+export function pairFilePath(userDataDir) {
+    return `${userDataDir.replace(/\/+$/, '')}/gnome-shell/worklens/pair`;
 }
 
 /** Pair file contents as compared against tokens: trailing whitespace trimmed. */

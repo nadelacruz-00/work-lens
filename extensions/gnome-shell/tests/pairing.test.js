@@ -110,9 +110,10 @@ describe('PairingState.release return value', () => {
 });
 
 describe('pair file', () => {
-    it('lives under ~/.local/share/gnome-shell/worklens/pair', () => {
-        assert.equal(pairFilePath('/home/u'), '/home/u/.local/share/gnome-shell/worklens/pair');
-        assert.equal(pairFilePath('/home/u/'), '/home/u/.local/share/gnome-shell/worklens/pair');
+    it('lives under the user data dir (XDG_DATA_HOME or ~/.local/share)', () => {
+        assert.equal(pairFilePath('/home/u/.local/share'), '/home/u/.local/share/gnome-shell/worklens/pair');
+        assert.equal(pairFilePath('/data/'), '/data/gnome-shell/worklens/pair');
+        assert.equal(pairFilePath('/data//'), '/data/gnome-shell/worklens/pair');
     });
     it('trims trailing whitespace only', () => {
         assert.equal(normalizePairFile(`${TOKEN}\n`), TOKEN);
