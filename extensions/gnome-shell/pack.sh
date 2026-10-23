@@ -12,10 +12,10 @@ schema=schemas/org.gnome.shell.extensions.worklens.gschema.xml
 glib-compile-schemas --strict schemas/
 
 mkdir -p dist
-# Shell-side lib modules only; tests/ is not shipped.
+# Shell-side lib modules only; tests/ is not shipped. dbus.xml is embedded
+# as lib/dbus-interface.js, so it is not shipped either.
 gnome-extensions pack --force --out-dir=dist \
     --schema="$schema" \
-    --extra-source=dbus.xml \
     --extra-source=icons \
     --extra-source=lib \
     .

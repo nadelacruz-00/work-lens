@@ -1,6 +1,7 @@
 // Real GdkPixbuf check of lib/jpeg.js (needs the GdkPixbuf typelib, so it is
 // not part of run.js): gjs -m extensions/gnome-shell/tests/jpeg.itest.js
 import GdkPixbuf from 'gi://GdkPixbuf';
+import GLib from 'gi://GLib';
 import System from 'system';
 
 import {describe, it, assert, runAll} from './harness.js';
@@ -11,6 +12,24 @@ function frame(width, height, alpha = true, rgba = 0x336699ff) {
     const p = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, alpha, 8, width, height);
     p.fill(rgba);
     return p;
+}
+
+// Deterministic noise over a gradient: enough detail that JPEG quality matters.
+function noisyFrame(width, height) {
+    const rowstride = width * 3;
+    const data = new Uint8Array(rowstride * height);
+    let seed = 12345;
+    for (let y = 0; y < height; y++) {
+        for (let x = 0; x < width; x++) {
+            for (let c = 0; c < 3; c++) {
+                seed = (seed * 1103515245 + 12345) >>> 0;
+                const gradient = ((x + y) * 255 / (width + height)) | 0;
+                data[y * rowstride + x * 3 + c] = (gradient + (seed >>> 24)) & 0xff;
+            }
+        }
+    }
+    return GdkPixbuf.Pixbuf.new_from_bytes(new GLib.Bytes(data), GdkPixbuf.Colorspace.RGB, false, 8,
+        width, height, rowstride);
 }
 
 function decode(bytes) {
@@ -47,12 +66,11 @@ describe('encodeJpeg', () => {
         const px = out.get_pixels();
         assert.ok(px[0] > 240 && px[1] > 240 && px[2] > 240, `got ${px[0]},${px[1]},${px[2]}`);
     });
-    it('higher quality is not smaller', () => {
-        const solid = frame(64, 64);
-        const px = solid.get_pixels();
-        const lo = encodeJpeg(solid, 100, 30).length;
-        const hi = encodeJpeg(solid, 100, 95).length;
-        assert.ok(px.length > 0 && hi >= lo, `q30=${lo} q95=${hi}`);
+    it('q95 output is larger than q30 output on a detailed frame', () => {
+        const noisy = noisyFrame(128, 96);
+        const lo = encodeJpeg(noisy, 100, 30).length;
+        const hi = encodeJpeg(noisy, 100, 95).length;
+        assert.ok(hi > lo, `q30=${lo} q95=${hi}`);
     });
 });
 

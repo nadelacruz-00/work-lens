@@ -1,19 +1,23 @@
-// Integration test for lib/dbus-service.js on a PRIVATE bus only:
-//   WORKLENS_PRIVATE_BUS=1 dbus-run-session -- gjs -m extensions/gnome-shell/tests/dbus-service.itest.js
-// Refuses to run when gnome-shell owns org.gnome.Shell on the bus (i.e. the
-// user's real session bus). Not part of run.js.
+// Integration test for lib/dbus-service.js on a private bus it creates itself:
+// it spawns its own dbus-daemon (minimal config, no service directories,
+// socket in a fresh temp dir) and never uses Gio.DBus.session or the
+// environment's bus address. Every connection is opened explicitly to that
+// daemon, and the allow-list in bus-guard.js is checked before anything is
+// exported. (Gio.TestDBus is not used: its forked watcher is a copy of gjs
+// that deadlocks in exit() and lingers holding the parent's stdout.)
+//   GIO_USE_VFS=local gjs -m extensions/gnome-shell/tests/dbus-service.itest.js
+// Not part of run.js (needs the dbus-daemon binary).
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import System from 'system';
 
 import {WorkLensService} from '../lib/dbus-service.js';
+import {INTERFACE_XML} from '../lib/dbus-interface.js';
+import {PairingState} from '../lib/pairing.js';
 import {BUS_NAME, OBJECT_PATH, INTERFACE_NAME} from '../lib/policy.js';
+import {isIsolatedBus} from './bus-guard.js';
 
 Gio._promisify(Gio.DBusConnection.prototype, 'call');
-
-const here = GLib.path_get_dirname(GLib.filename_from_uri(import.meta.url)[0]);
-const xml = new TextDecoder().decode(
-    GLib.file_get_contents(GLib.build_filenamev([here, '..', 'dbus.xml']))[1]);
 
 let passed = 0, failed = 0;
 function check(name, cond, detail = '') {
@@ -33,7 +37,18 @@ function sleep(ms) {
     }));
 }
 
-async function busCall(conn, method, params, replyType) {
+function connect(address) {
+    return Gio.DBusConnection.new_for_address_sync(address,
+        Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
+        null, null);
+}
+
+function listNames(conn) {
+    return conn.call_sync('org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus',
+        'ListNames', null, null, Gio.DBusCallFlags.NONE, -1, null).deepUnpack()[0];
+}
+
+function busCall(conn, method, params, replyType) {
     return conn.call(BUS_NAME, OBJECT_PATH, INTERFACE_NAME, method, params,
         replyType ? new GLib.VariantType(replyType) : null, Gio.DBusCallFlags.NONE, 5000, null);
 }
@@ -47,59 +62,64 @@ async function remoteError(promise) {
     }
 }
 
-/** Refuses anything that looks like the user's real session/user bus. */
-function onPrivateBus() {
-    if (GLib.getenv('WORKLENS_PRIVATE_BUS') !== '1')
-        return false;
-    const address = GLib.getenv('DBUS_SESSION_BUS_ADDRESS') ?? '';
-    const runtimeDir = GLib.getenv('XDG_RUNTIME_DIR');
-    if (address === '' || address.includes('/run/user/') ||
-        (runtimeDir && address.includes(`${runtimeDir}/bus`)))
-        return false;
-    // Checked before anything is exported or owned on the bus.
-    const [names] = Gio.DBus.session.call_sync('org.freedesktop.DBus', '/org/freedesktop/DBus',
-        'org.freedesktop.DBus', 'ListNames', null, null, Gio.DBusCallFlags.NONE, -1, null).deepUnpack();
-    return !names.some(n => n === 'org.gnome.Shell' || n === 'org.freedesktop.systemd1' || n === BUS_NAME);
-}
+const ERR = 'org.gnome.Shell.Extensions.WorkLens.Error.';
 
-async function main() {
-    const bus = Gio.DBus.session;
-    if (!onPrivateBus()) {
-        print('refusing to run: not on a private bus (use WORKLENS_PRIVATE_BUS=1 dbus-run-session -- ...)');
+async function main(address) {
+    const serviceConn = connect(address);
+    if (!isIsolatedBus(listNames(serviceConn), [serviceConn.get_unique_name()])) {
+        print('refusing to run: the test bus is not isolated');
         return 2;
     }
 
+    const pairing = new PairingState();
     const calls = [];
     const vanished = [];
-    const service = new WorkLensService(xml, {
+    let mode = 'normal';
+    const service = new WorkLensService(serviceConn, INTERFACE_XML, {
         pair: (sender, token) => {
             calls.push(['pair', sender, token]);
-            return token === 'good';
+            if (mode === 'throw')
+                throw new Error('boom');
+            return pairing.pair(token, sender, () => 'good').ok;
         },
-        info: () => '{"version":"0.1.0","interface":1}',
+        info: () => {
+            if (mode === 'throw')
+                throw new Error('boom');
+            return '{"version":"0.1.0","interface":1}';
+        },
         captureFocused: async (sender, token, includeCursor, scale, quality) => {
             calls.push(['capture', sender, token, includeCursor, scale, quality]);
             await sleep(10);
-            if (token !== 'good')
+            if (mode === 'throw')
+                throw new Error('boom');
+            if (!pairing.isAuthorized(token, sender))
                 return {ok: false, error: 'AccessDenied', message: 'nope'};
             return {ok: true, value: new Uint8Array([0xff, 0xd8, 0xff, 0xd9])};
         },
-        pickWindow: async (_sender, token) => token === 'good'
-            ? {ok: true, value: 'firefox'}
-            : {ok: false, error: 'Timeout', message: 'no pick'},
+        pickWindow: async (_sender, token) => {
+            if (mode === 'throw')
+                throw new Error('boom');
+            if (mode === 'badreply')
+                return {ok: true, value: 42};
+            return token === 'good' ? {ok: true, value: 'firefox'} : {ok: false, error: 'Timeout', message: 'no pick'};
+        },
         setStatus: (sender, token, state, label) => {
             calls.push(['status', sender, token, state, label]);
+            if (mode === 'throw')
+                throw new Error('boom');
             return state === 'idle' ? {ok: true} : {ok: false, error: 'BadArgs', message: 'state'};
         },
-        nameVanished: name => vanished.push(name),
+        nameVanished: name => {
+            vanished.push(name);
+            pairing.release(name);
+        },
     });
     service.start();
+    const emit = (signal, arg) => service.emit(pairing.signalDestination(), signal, arg);
 
-    // A second connection, so the caller has its own unique name.
-    const address = Gio.dbus_address_get_for_bus_sync(Gio.BusType.SESSION, null);
-    const client = Gio.DBusConnection.new_for_address_sync(address,
-        Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
-        null, null);
+    // The app (paired) and an eavesdropper (never paired), each with its own unique name.
+    const client = connect(address);
+    const other = connect(address);
     const clientName = client.get_unique_name();
 
     for (let i = 0; i < 50; i++) {
@@ -110,75 +130,152 @@ async function main() {
         await sleep(20);
     }
 
-    const signals = [];
-    client.signal_subscribe(null, INTERFACE_NAME, null, OBJECT_PATH, null, Gio.DBusSignalFlags.NONE,
-        (_c, _s, _p, _i, name, params) => signals.push([name, params?.deepUnpack() ?? []]));
+    const got = {client: [], other: []};
+    for (const [key, conn] of [['client', client], ['other', other]]) {
+        conn.signal_subscribe(null, INTERFACE_NAME, null, OBJECT_PATH, null, Gio.DBusSignalFlags.NONE,
+            (_c, _s, _p, _i, name, params) => got[key].push([name, params?.deepUnpack() ?? []]));
+    }
+
+    // Unbound: nothing is sent to anyone.
+    emit('FocusChanged', '{"before":"pair"}');
+    await sleep(100);
+    check('unbound: no signal reaches anyone', got.client.length === 0 && got.other.length === 0,
+        JSON.stringify(got));
 
     const [ok] = (await busCall(client, 'Pair', new GLib.Variant('(s)', ['good']), '(b)')).deepUnpack();
     check('Pair returns the handler boolean', ok === true);
-    check('Pair handler gets the caller unique name', calls[0]?.[1] === clientName,
-        JSON.stringify(calls[0]));
-    const [bad] = (await busCall(client, 'Pair', new GLib.Variant('(s)', ['bad']), '(b)')).deepUnpack();
+    check('Pair handler gets the caller unique name', calls[0]?.[1] === clientName, JSON.stringify(calls[0]));
+    const [bad] = (await busCall(other, 'Pair', new GLib.Variant('(s)', ['bad']), '(b)')).deepUnpack();
     check('Pair false is returned as false, not an error', bad === false);
+    check('a failed Pair keeps the binding', pairing.signalDestination() === clientName);
 
     const [info] = (await busCall(client, 'GetInfo', null, '(s)')).deepUnpack();
     check('GetInfo returns the JSON', info === '{"version":"0.1.0","interface":1}');
 
-    const reply = await busCall(client, 'CaptureFocused',
-        new GLib.Variant('(sbuu)', ['good', true, 60, 70]), '(ay)');
+    const reply = await busCall(client, 'CaptureFocused', new GLib.Variant('(sbuu)', ['good', true, 60, 70]), '(ay)');
     const bytes = reply.get_child_value(0).get_data_as_bytes().toArray();
     check('CaptureFocused returns ay bytes', bytes.length === 4 && bytes[0] === 0xff && bytes[1] === 0xd8);
     const cap = calls.find(c => c[0] === 'capture');
     check('CaptureFocused unpacks sbuu', JSON.stringify(cap?.slice(1)) ===
         JSON.stringify([clientName, 'good', true, 60, 70]), JSON.stringify(cap));
 
-    const capErr = await remoteError(busCall(client, 'CaptureFocused',
-        new GLib.Variant('(sbuu)', ['bad', false, 60, 70]), '(ay)'));
-    check('CaptureFocused maps errors to ...Error.<Name>',
-        capErr === 'org.gnome.Shell.Extensions.WorkLens.Error.AccessDenied', String(capErr));
+    const capErr = await remoteError(busCall(other, 'CaptureFocused',
+        new GLib.Variant('(sbuu)', ['good', false, 60, 70]), '(ay)'));
+    check('unpaired caller with the right token gets AccessDenied', capErr === `${ERR}AccessDenied`, String(capErr));
 
     const [picked] = (await busCall(client, 'PickWindow', new GLib.Variant('(s)', ['good']), '(s)')).deepUnpack();
     check('PickWindow returns the class', picked === 'firefox');
     const pickErr = await remoteError(busCall(client, 'PickWindow', new GLib.Variant('(s)', ['bad']), '(s)'));
-    check('PickWindow Timeout error name', pickErr === 'org.gnome.Shell.Extensions.WorkLens.Error.Timeout',
-        String(pickErr));
+    check('PickWindow Timeout error name', pickErr === `${ERR}Timeout`, String(pickErr));
 
     await busCall(client, 'SetStatus', new GLib.Variant('(sss)', ['good', 'idle', 'Idle']), '()');
     check('SetStatus ok replies empty', calls.some(c => c[0] === 'status' && c[3] === 'idle'));
     const stErr = await remoteError(busCall(client, 'SetStatus', new GLib.Variant('(sss)', ['good', 'x', '']), '()'));
-    check('SetStatus BadArgs error name', stErr === 'org.gnome.Shell.Extensions.WorkLens.Error.BadArgs',
-        String(stErr));
+    check('SetStatus BadArgs error name', stErr === `${ERR}BadArgs`, String(stErr));
 
-    service.emit('FocusChanged', '{"hidden":true}');
-    service.emit('Locked');
-    service.emit('MenuAction', 'quit');
-    await sleep(100);
-    check('FocusChanged carries its string', signals.some(([n, a]) => n === 'FocusChanged' && a[0] === '{"hidden":true}'),
-        JSON.stringify(signals));
-    check('Locked has no arguments', signals.some(([n, a]) => n === 'Locked' && a.length === 0));
-    check('MenuAction carries the action', signals.some(([n, a]) => n === 'MenuAction' && a[0] === 'quit'));
+    // Thrown handlers and unpackable replies still answer, with an error.
+    mode = 'throw';
+    const thrown = {
+        Pair: await remoteError(busCall(client, 'Pair', new GLib.Variant('(s)', ['good']), '(b)')),
+        GetInfo: await remoteError(busCall(client, 'GetInfo', null, '(s)')),
+        CaptureFocused: await remoteError(busCall(client, 'CaptureFocused',
+            new GLib.Variant('(sbuu)', ['good', false, 60, 70]), '(ay)')),
+        PickWindow: await remoteError(busCall(client, 'PickWindow', new GLib.Variant('(s)', ['good']), '(s)')),
+        SetStatus: await remoteError(busCall(client, 'SetStatus', new GLib.Variant('(sss)', ['good', 'idle', '']), '()')),
+    };
+    check('thrown handlers answer with the per-method error', JSON.stringify(thrown) === JSON.stringify({
+        Pair: `${ERR}AccessDenied`, GetInfo: `${ERR}BadArgs`, CaptureFocused: `${ERR}NoCapture`,
+        PickWindow: `${ERR}NoCapture`, SetStatus: `${ERR}BadArgs`,
+    }), JSON.stringify(thrown));
+    mode = 'badreply';
+    const packErr = await remoteError(busCall(client, 'PickWindow', new GLib.Variant('(s)', ['good']), '(s)'));
+    check('an unpackable reply answers BadArgs', packErr === `${ERR}BadArgs`, String(packErr));
+    mode = 'normal';
+
+    // Bound: signals go to the paired connection only.
+    got.client.length = 0;
+    got.other.length = 0;
+    emit('FocusChanged', '{"hidden":true}');
+    emit('Locked');
+    emit('MenuAction', 'quit');
+    await sleep(150);
+    check('paired connection receives FocusChanged with its string',
+        got.client.some(([n, a]) => n === 'FocusChanged' && a[0] === '{"hidden":true}'), JSON.stringify(got.client));
+    check('paired connection receives Locked without arguments',
+        got.client.some(([n, a]) => n === 'Locked' && a.length === 0));
+    check('paired connection receives MenuAction', got.client.some(([n, a]) => n === 'MenuAction' && a[0] === 'quit'));
+    check('unpaired connection receives no FocusChanged (or anything else)', got.other.length === 0,
+        JSON.stringify(got.other));
 
     client.close_sync(null);
     for (let i = 0; i < 50 && !vanished.includes(clientName); i++)
         await sleep(20);
     check('nameVanished fires for the caller unique name', vanished.includes(clientName), JSON.stringify(vanished));
+    check('after the app leaves, no destination remains', pairing.signalDestination() === null);
+    emit('FocusChanged', '{"after":"leave"}');
+    await sleep(100);
+    check('after the app leaves, nothing is sent', got.other.length === 0, JSON.stringify(got.other));
 
     service.stop();
     await sleep(100);
-    const [stillOwned] = bus.call_sync('org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus',
-        'NameHasOwner', new GLib.Variant('(s)', [BUS_NAME]), null, Gio.DBusCallFlags.NONE, -1, null).deepUnpack();
+    const stillOwned = listNames(other).includes(BUS_NAME);
     check('stop releases the bus name', stillOwned === false);
+    other.close_sync(null);
+    serviceConn.close_sync(null);
 
     print(`${passed} passed, ${failed} failed`);
     return failed === 0 ? 0 : 1;
 }
 
+const CONFIG = `<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <listen>unix:dir=@DIR@</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow send_destination="*"/>
+    <allow receive_sender="*"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+`;
+
+/** Starts a private dbus-daemon; returns {address, stop}. */
+function startPrivateBus() {
+    const dir = GLib.dir_make_tmp('worklens-itest-XXXXXX');
+    const configPath = GLib.build_filenamev([dir, 'bus.conf']);
+    GLib.file_set_contents(configPath, CONFIG.replace('@DIR@', dir));
+    const proc = Gio.Subprocess.new(
+        ['dbus-daemon', `--config-file=${configPath}`, '--nofork', '--nopidfile', '--print-address=1'],
+        Gio.SubprocessFlags.STDOUT_PIPE);
+    const out = new Gio.DataInputStream({base_stream: proc.get_stdout_pipe()});
+    const [line] = out.read_line_utf8(null);
+    if (!line || !line.includes(dir))
+        throw new Error(`private dbus-daemon did not report an address in ${dir}: ${line}`);
+    return {
+        address: line.trim(),
+        stop() {
+            proc.force_exit();
+            proc.wait(null);
+            GLib.unlink(configPath);
+            const d = Gio.File.new_for_path(dir);
+            const children = d.enumerate_children('standard::name', Gio.FileQueryInfoFlags.NONE, null);
+            for (let info; (info = children.next_file(null));)
+                d.get_child(info.get_name()).delete(null);
+            d.delete(null);
+        },
+    };
+}
+
+const bus = startPrivateBus();
 const loop = new GLib.MainLoop(null, false);
 let code = 1;
-main().then(c => {
+main(bus.address).then(c => {
     code = c;
 }).catch(e => {
     print(`FAIL uncaught: ${e}\n${e.stack}`);
 }).finally(() => loop.quit());
 loop.run();
+bus.stop();
 System.exit(code);

@@ -1,21 +1,22 @@
 // WorkLens GNOME Shell extension (GNOME 46-50, ESM). This file adapts GNOME
 // objects to plain values; every decision is made in lib/pairing.js,
 // lib/policy.js and lib/signals.js, which are unit-tested under plain gjs.
+import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 import {PairingState, pairFilePath, normalizePairFile} from './lib/pairing.js';
-import {capturePlan, statusDecision, DEFAULT_STATUS} from './lib/policy.js';
+import {capturePlan, statusDecision, pickDecision, addHiddenApp, DEFAULT_STATUS} from './lib/policy.js';
 import {
     focusPayload, shouldEmitFocus, idleTransition, idleThresholdMs, infoJson, lockState, lockTransition,
+    pairAnnouncements, TITLE_DEBOUNCE_MS,
 } from './lib/signals.js';
+import {INTERFACE_XML} from './lib/dbus-interface.js';
 import {WorkLensService} from './lib/dbus-service.js';
 import {captureWindowJpeg} from './lib/capture-shell.js';
 import {WindowPicker} from './lib/picker.js';
 import {WorkLensIndicator} from './lib/panel.js';
-
-const DENIED = {ok: false, error: 'AccessDenied', message: 'caller is not paired'};
 
 /** Pair file contents, read fresh on every Pair call; null when missing or unreadable. */
 function readPairFile() {
@@ -37,17 +38,15 @@ export default class WorkLensExtension extends Extension {
         this._lastFocusJson = null;
         this._focusWindow = null;
         this._focusWindowIds = [];
+        this._titleTimeoutId = 0;
+        this._announceId = 0;
         this._idleMonitor = global.backend.get_core_idle_monitor();
         this._idleWatchId = 0;
         this._activeWatchId = 0;
-
         this._picker = new WindowPicker();
-        this._indicator = new WorkLensIndicator(this.dir.get_child('icons'),
-            action => this._service?.emit('MenuAction', action));
-        Main.panel.addToStatusArea(this.uuid, this._indicator);
 
-        const [, xmlBytes] = this.dir.get_child('dbus.xml').load_contents(null);
-        this._service = new WorkLensService(new TextDecoder().decode(xmlBytes), {
+        // The service exists before any UI that can emit through it.
+        this._service = new WorkLensService(Gio.DBus.session, INTERFACE_XML, {
             pair: (sender, token) => this._pair(sender, token),
             info: () => infoJson(this.metadata['version-name']),
             captureFocused: (sender, token, cursor, scale, quality) =>
@@ -57,6 +56,10 @@ export default class WorkLensExtension extends Extension {
             nameVanished: name => this._nameVanished(name),
         });
         this._service.start();
+
+        this._indicator = new WorkLensIndicator(this.dir.get_child('icons'),
+            action => this._emit('MenuAction', action));
+        Main.panel.addToStatusArea(this.uuid, this._indicator);
 
         this._connect(global.display, 'notify::focus-window', () => this._trackFocusWindow());
         this._connect(this._settings, 'changed::hidden-apps', () => this._emitFocus());
@@ -80,13 +83,17 @@ export default class WorkLensExtension extends Extension {
         this._untrackFocusWindow();
         this._disarmIdleWatches();
         this._idleMonitor = null;
+        if (this._announceId) {
+            GLib.source_remove(this._announceId);
+            this._announceId = 0;
+        }
 
         this._picker.cancel();
         this._picker = null;
-        this._service.stop();
-        this._service = null;
         this._indicator.destroy();
         this._indicator = null;
+        this._service.stop();
+        this._service = null;
 
         this._settings = null;
         this._pairing = null;
@@ -97,13 +104,33 @@ export default class WorkLensExtension extends Extension {
         this._handlerIds.push([obj, obj.connect(signal, handler)]);
     }
 
+    /** Every signal is unicast to the paired caller; nothing is sent while unbound. */
+    _emit(signal, arg = undefined) {
+        this._service?.emit(this._pairing?.signalDestination() ?? null, signal, arg);
+    }
+
     // --- D-Bus methods -----------------------------------------------------
 
     _pair(sender, token) {
         const result = this._pairing.pair(token, sender, readPairFile);
-        if (!result.ok)
+        if (!result.ok) {
             console.warn(`WorkLens: Pair from ${sender} refused (${result.error})`);
-        return result.ok === true;
+            return false;
+        }
+        // Re-announce state to the (new) caller once the Pair reply has gone out.
+        if (!this._announceId) {
+            this._announceId = GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+                this._announceId = 0;
+                const {signals, focus} = pairAnnouncements({locked: this._locked, idle: this._idle});
+                for (const signal of signals)
+                    this._emit(signal);
+                this._lastFocusJson = null;
+                if (focus)
+                    this._emitFocus();
+                return GLib.SOURCE_REMOVE;
+            });
+        }
+        return true;
     }
 
     _authorized(method, sender, token) {
@@ -136,22 +163,33 @@ export default class WorkLensExtension extends Extension {
         }
     }
 
-    _pickWindow(sender, token) {
-        if (!this._authorized('PickWindow', sender, token))
-            return Promise.resolve(DENIED);
-        return this._picker.pick();
+    async _pickWindow(sender, token) {
+        const decision = pickDecision({
+            authorized: this._authorized('PickWindow', sender, token),
+            locked: this._locked || this._lockedNow(),
+        });
+        if (!decision.ok)
+            return decision;
+        const result = await this._picker.pick();
+        // Disabled while waiting: still report the pick, but there is nothing to write to.
+        if (result.ok && this._settings) {
+            const {list, changed} = addHiddenApp(this._settings.get_strv('hidden-apps'), result.value);
+            if (changed)
+                this._settings.set_strv('hidden-apps', list);
+        }
+        return result;
     }
 
     _setStatus(sender, token, state, label) {
         const decision = statusDecision({authorized: this._authorized('SetStatus', sender, token), state});
         if (decision.ok)
-            this._indicator.setStatus(state, label);
+            this._indicator?.setStatus(state, label);
         return decision;
     }
 
     _nameVanished(name) {
         if (this._pairing.release(name))
-            this._indicator.setStatus(DEFAULT_STATUS.state, DEFAULT_STATUS.label);
+            this._indicator?.setStatus(DEFAULT_STATUS.state, DEFAULT_STATUS.label);
     }
 
     // --- Focus ---------------------------------------------------------------
@@ -161,27 +199,49 @@ export default class WorkLensExtension extends Extension {
         const win = global.display.focus_window;
         if (win) {
             this._focusWindow = win;
-            // Title and class changes of the focused window are focus changes too
-            // (tab switches; apps that set their class after mapping).
             this._focusWindowIds = [
-                win.connect('notify::title', () => this._emitFocus()),
+                // Title changes (tab switches) are debounced, trailing edge.
+                win.connect('notify::title', () => this._scheduleTitleEmit()),
+                // A class appearing late changes hidden-ness: emit at once.
                 win.connect('notify::wm-class', () => this._emitFocus()),
                 win.connect('unmanaging', () => this._untrackFocusWindow()),
             ];
         }
+        // Focus switches emit immediately.
         this._emitFocus();
     }
 
     _untrackFocusWindow() {
+        this._cancelTitleEmit();
         for (const id of this._focusWindowIds)
             this._focusWindow.disconnect(id);
         this._focusWindowIds = [];
         this._focusWindow = null;
     }
 
+    _scheduleTitleEmit() {
+        this._cancelTitleEmit();
+        this._titleTimeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, TITLE_DEBOUNCE_MS, () => {
+            this._titleTimeoutId = 0;
+            this._emitFocus();
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _cancelTitleEmit() {
+        if (this._titleTimeoutId) {
+            GLib.source_remove(this._titleTimeoutId);
+            this._titleTimeoutId = 0;
+        }
+    }
+
     _emitFocus() {
+        // Nothing to send while unbound; Pair re-announces focus.
+        if (!this._pairing?.signalDestination())
+            return;
         const win = global.display.focus_window;
         const json = focusPayload({
+            hasFocus: Boolean(win),
             wmClass: win?.get_wm_class() ?? null,
             title: win?.get_title() ?? null,
             pid: win?.get_pid() ?? null,
@@ -192,7 +252,7 @@ export default class WorkLensExtension extends Extension {
         if (!shouldEmitFocus(this._lastFocusJson, json, this._locked))
             return;
         this._lastFocusJson = json;
-        this._service.emit('FocusChanged', json);
+        this._emit('FocusChanged', json);
     }
 
     // --- Lock ----------------------------------------------------------------
@@ -210,13 +270,15 @@ export default class WorkLensExtension extends Extension {
         this._locked = locked;
         if (signal === null)
             return;
-        this._service.emit(signal);
+        this._emit(signal);
         // Extension UI must not be reachable on the lock screen.
         if (locked)
             this._indicator.menu.close();
         this._indicator.visible = !locked;
         if (signal === 'Locked') {
+            // An in-flight pick must not complete on the lock screen.
             this._picker.cancel();
+            this._cancelTitleEmit();
             // Re-announce focus after unlock so the app can reopen its event.
             this._lastFocusJson = null;
         } else {
@@ -243,7 +305,7 @@ export default class WorkLensExtension extends Extension {
         if (signal === null)
             return;
         this._idle = signal === 'Idle';
-        this._service.emit(signal);
+        this._emit(signal);
         if (signal === 'Idle' && !this._activeWatchId) {
             // One-shot: Mutter removes it after it fires.
             this._activeWatchId = this._idleMonitor.add_user_active_watch(() => {

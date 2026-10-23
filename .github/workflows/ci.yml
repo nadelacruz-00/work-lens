@@ -130,8 +130,8 @@ jobs:
       - name: JPEG encode test
         run: gjs -m extensions/gnome-shell/tests/jpeg.itest.js
 
-      - name: D-Bus service test (private bus)
-        run: WORKLENS_PRIVATE_BUS=1 GIO_USE_VFS=local dbus-run-session -- gjs -m extensions/gnome-shell/tests/dbus-service.itest.js
+      - name: D-Bus service test (own Gio.TestDBus bus)
+        run: GIO_USE_VFS=local gjs -m extensions/gnome-shell/tests/dbus-service.itest.js
 
       - name: GSettings schema
         run: glib-compile-schemas --strict --dry-run extensions/gnome-shell/schemas/

@@ -7,15 +7,16 @@ import Shell from 'gi://Shell';
 import {cursorOffset} from './policy.js';
 import {encodeJpeg} from './jpeg.js';
 
-// Idempotent: gnome-shell's screenshot.js already promisifies this.
-Gio._promisify(Shell.Screenshot, 'composite_to_stream');
-
 /**
  * @param {Meta.Window} window the focused window, already cleared by capturePlan
  * @param {{includeCursor: boolean, scalePercent: number, quality: number}} opts
  * @returns {Promise<Uint8Array>} JPEG bytes
  */
 export async function captureWindowJpeg(window, {includeCursor, scalePercent, quality}) {
+    // No module-scope side effects. Idempotent; gnome-shell's screenshot.js
+    // has normally done this already.
+    Gio._promisify(Shell.Screenshot, 'composite_to_stream');
+
     const actor = window.get_compositor_private();
     if (!actor)
         throw new Error('window has no compositor actor');
