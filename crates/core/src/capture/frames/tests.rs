@@ -218,6 +218,15 @@ async fn six_frames_send_one_batch_and_drop_the_bytes() {
     let requests = client.requests();
     assert_eq!(requests.len(), 1, "the 6th frame sends one batch");
     assert_eq!(requests[0].images.len(), 6);
+    assert!(
+        requests[0].user_text.contains("\"code\"") && requests[0].user_text.contains("main.rs"),
+        "frames are annotated with their event's app and title"
+    );
+    assert_eq!(
+        h.timer.armed(),
+        0,
+        "the count-sealed batch's window timer is gone"
+    );
     assert_eq!(states(&h.frames().await), vec!["uploaded"; 6]);
     assert!(h.frames().await.iter().all(|(_, bytes)| !bytes));
     assert_eq!(
@@ -676,4 +685,408 @@ async fn a_crash_reports_the_range_of_frames_lost_from_memory_once() {
         None,
         "reported once"
     );
+}
+
+impl Harness {
+    /// Stop, step 1 (under the lock): send the open batch, close the queue.
+    async fn close_queue(&self) {
+        let mut guard = self.lock().await;
+        let State { store, frames } = &mut *guard;
+        frames.close_queue(store).unwrap();
+    }
+
+    /// Stop, step 2: await the uploads (60 s ceiling) on a task of its own.
+    fn await_in_flight(&self) -> tokio::task::JoinHandle<Result<StopReport, StoreError>> {
+        let shared = self.shared.clone();
+        tokio::spawn(async move { FrameStore::await_in_flight(&shared, STOP_CEILING_MS).await })
+    }
+}
+
+#[tokio::test]
+async fn stop_waits_for_a_batch_that_resolves_after_stop_began() {
+    let hold = Arc::new(Semaphore::new(0));
+    let sender = FakeSender::held(hold.clone());
+    sender.push(ok("First"));
+    sender.push(ok("Second"));
+    let h = harness_with(FrameConfig::default(), sender.clone(), Some(key())).await;
+    h.accept(8).await; // batch 1 in flight, batch 2 open with 2 frames
+
+    h.close_queue().await;
+    run_ready().await;
+    assert_eq!(
+        sender.received().len(),
+        2,
+        "close sends the open batch last"
+    );
+    let stop = h.await_in_flight();
+    run_ready().await;
+    assert!(!stop.is_finished(), "pass 2 must wait for the uploads");
+
+    hold.add_permits(2); // the fake LLM answers after Stop began
+    run_ready().await;
+    assert!(stop.is_finished());
+    assert_eq!(stop.await.unwrap().unwrap(), StopReport { stragglers: 0 });
+    assert_eq!(h.batches().await, vec!["done", "done"]);
+    assert_eq!(states(&h.frames().await), vec!["uploaded"; 8]);
+    assert_eq!(h.lock().await.frames.in_flight(), 0);
+
+    // No new sends after Stop: a late frame is spilled, never sent.
+    h.accept(1).await;
+    h.timer.advance_ms(BATCH_WINDOW_MS as Millis);
+    run_ready().await;
+    assert_eq!(sender.received().len(), 2);
+    assert_eq!(h.batches().await, vec!["done", "done", "failed"]);
+    assert_eq!(states(&h.frames().await)[8], "spilled");
+}
+
+#[tokio::test]
+async fn stop_marks_an_upload_still_running_at_60_seconds_failed_and_spills_it() {
+    let hold = Arc::new(Semaphore::new(0));
+    let sender = FakeSender::held(hold.clone());
+    sender.push(ok("Late"));
+    let h = harness_with(FrameConfig::default(), sender.clone(), Some(key())).await;
+    h.accept(6).await;
+    h.close_queue().await;
+    let stop = h.await_in_flight();
+    run_ready().await;
+    h.timer.advance_ms(STOP_CEILING_MS as Millis - 1);
+    run_ready().await;
+    assert!(!stop.is_finished(), "not before the 60 s ceiling");
+    h.timer.advance_ms(1);
+    run_ready().await;
+    assert!(stop.is_finished());
+    assert_eq!(stop.await.unwrap().unwrap(), StopReport { stragglers: 1 });
+    assert_eq!(h.batches().await, vec!["failed"]);
+    assert_eq!(states(&h.frames().await), vec!["spilled"; 6]);
+    assert_envelopes(&h.blobs().await, &(0..6).map(jpeg).collect::<Vec<_>>());
+    assert_eq!(h.lock().await.frames.in_flight(), 0);
+
+    // The straggler's task was aborted: a late answer changes nothing.
+    hold.add_permits(1);
+    run_ready().await;
+    assert_eq!(h.batches().await, vec!["failed"]);
+    assert_eq!(states(&h.frames().await), vec!["spilled"; 6]);
+}
+
+impl Harness {
+    async fn uploaded_at(&self) -> Vec<Option<Millis>> {
+        let guard = self.lock().await;
+        let mut stmt = guard
+            .store
+            .conn()
+            .prepare("SELECT uploaded_at FROM frames ORDER BY id")
+            .unwrap();
+        stmt.query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+}
+
+fn ok_report(batch_id: i64) -> SummariseReport {
+    SummariseReport {
+        result: ok("Write code"),
+        calls: vec![LlmCallRecord {
+            kind: CallKind::Pass1,
+            batch_id: Some(batch_id),
+            draft_id: None,
+            model: "m".into(),
+            prompt_tokens: 1,
+            completion_tokens: 1,
+            cost_usd: None,
+            status: "ok",
+            created_at: T0,
+        }],
+    }
+}
+
+/// 4d, order 1: the upload succeeds, then a spill runs: the uploaded
+/// frames are never spilled.
+#[tokio::test]
+async fn upload_success_then_spill_never_spills_an_uploaded_frame() {
+    let hold = Arc::new(Semaphore::new(0));
+    let sender = FakeSender::held(hold.clone());
+    sender.push(ok("Write code"));
+    let h = harness_with(FrameConfig::default(), sender, Some(key())).await;
+    h.accept(6).await;
+    hold.add_permits(1);
+    run_ready().await;
+    assert_eq!(states(&h.frames().await), vec!["uploaded"; 6]);
+    {
+        let mut guard = h.lock().await;
+        let State { store, frames } = &mut *guard;
+        assert_eq!(frames.spill_all_on_exit(store).unwrap(), 0);
+        // spill() itself skips a row already uploaded, even if handed its
+        // bytes (a stale in-memory copy).
+        let stale = MemFrame {
+            id: 1,
+            event_id: 1,
+            captured_at_ms: T0,
+            jpeg: jpeg(0),
+        };
+        assert_eq!(frames.spill(store, 1, vec![stale]).unwrap(), 0);
+    }
+    assert_eq!(h.frames().await, vec![("uploaded".to_string(), false); 6]);
+    assert_eq!(h.batches().await, vec!["done"]);
+}
+
+/// 4d, order 2: the batch is spilled while its upload runs, then the
+/// upload succeeds: the spilled frames become uploaded and their blobs are
+/// deleted exactly once.
+#[tokio::test]
+async fn spill_then_upload_success_deletes_the_spilled_frames_exactly_once() {
+    let hold = Arc::new(Semaphore::new(0));
+    let sender = FakeSender::held(hold.clone());
+    sender.push(ok("Write code"));
+    let h = harness_with(FrameConfig::default(), sender, Some(key())).await;
+    h.accept(6).await;
+    {
+        let mut guard = h.lock().await;
+        let State { store, frames } = &mut *guard;
+        assert_eq!(frames.spill_all_on_exit(store).unwrap(), 6);
+    }
+    assert_eq!(states(&h.frames().await), vec!["spilled"; 6]);
+
+    hold.add_permits(1); // the upload succeeds after the spill
+    run_ready().await;
+    assert_eq!(h.frames().await, vec![("uploaded".to_string(), false); 6]);
+    assert_eq!(h.batches().await, vec!["done"]);
+    assert_eq!(h.lock().await.frames.in_flight(), 0);
+    let first = h.uploaded_at().await;
+    assert!(first.iter().all(Option::is_some));
+
+    // Deleting again is a no-op: the same success applied twice changes
+    // nothing and duplicates no task.
+    h.timer.advance_ms(MIN);
+    {
+        let mut guard = h.lock().await;
+        let State { store, frames } = &mut *guard;
+        frames.on_sent(store, 1, ok_report(1)).unwrap();
+        assert_eq!(spilled_count(store).unwrap(), 0);
+        assert_eq!(crate::tasks::session_tasks(store, 1).unwrap().len(), 1);
+    }
+    assert_eq!(h.uploaded_at().await, first);
+    assert_eq!(h.frames().await, vec![("uploaded".to_string(), false); 6]);
+}
+
+#[tokio::test]
+async fn retry_sends_spilled_frames_from_their_blobs_and_never_reloads_memory() {
+    let sender = FakeSender::new();
+    sender.push(Err(BatchFailure::Failed(LlmError::Timeout)));
+    sender.push(Err(BatchFailure::Permanent(LlmError::Refusal)));
+    sender.push(ok("Retried"));
+    sender.push(ok("Retried permanent"));
+    let h = harness_with(FrameConfig::default(), sender.clone(), Some(key())).await;
+    h.accept(12).await;
+    assert_eq!(h.batches().await, vec!["failed", "failed_permanent"]);
+    assert_eq!(states(&h.frames().await), vec!["spilled"; 12]);
+
+    let retried = {
+        let mut guard = h.lock().await;
+        let State { store, frames } = &mut *guard;
+        let n = frames.retry_spilled(store, RetryScope::Failed).unwrap();
+        assert_eq!(
+            frames.memory_frames(),
+            0,
+            "spilled frames never re-enter the memory cap"
+        );
+        n
+    };
+    assert_eq!(retried, 1, "a failed_permanent batch waits for the user");
+    run_ready().await;
+    let received = sender.received();
+    assert_eq!(received.len(), 3);
+    assert_eq!(received[2].0, 1);
+    assert_eq!(received[2].2, (0..6).map(jpeg).collect::<Vec<_>>());
+    assert_eq!(received[2].1, received[0].1, "the original capture times");
+    assert_eq!(h.batches().await, vec!["done", "failed_permanent"]);
+    let mut want = vec![("uploaded".to_string(), false); 6];
+    want.extend(vec![("spilled".to_string(), true); 6]);
+    assert_eq!(h.frames().await, want);
+
+    {
+        let mut guard = h.lock().await;
+        let State { store, frames } = &mut *guard;
+        assert_eq!(frames.retry_spilled(store, RetryScope::Failed).unwrap(), 0);
+        assert_eq!(
+            frames
+                .retry_spilled(store, RetryScope::FailedAndPermanent)
+                .unwrap(),
+            1
+        );
+    }
+    run_ready().await;
+    assert_eq!(h.batches().await, vec!["done", "done"]);
+    assert_eq!(h.frames().await, vec![("uploaded".to_string(), false); 12]);
+    let titles: Vec<String> = crate::tasks::session_tasks(&h.lock().await.store, 1)
+        .unwrap()
+        .into_iter()
+        .map(|t| t.title)
+        .collect();
+    assert_eq!(titles, vec!["Retried", "Retried permanent"]);
+}
+
+#[tokio::test]
+async fn retry_without_a_frame_key_sends_nothing() {
+    let sender = FakeSender::new();
+    sender.push(Err(BatchFailure::Failed(LlmError::Timeout)));
+    let h = harness_with(FrameConfig::default(), sender.clone(), Some(key())).await;
+    h.accept(6).await;
+    let mut guard = h.lock().await;
+    let State { store, frames } = &mut *guard;
+    frames.set_frame_key(None);
+    assert_eq!(frames.retry_spilled(store, RetryScope::Failed).unwrap(), 0);
+    drop(guard);
+    run_ready().await;
+    assert_eq!(sender.received().len(), 1);
+    assert_eq!(states(&h.frames().await), vec!["spilled"; 6]);
+}
+
+impl Harness {
+    /// One frame of `event_id` with these bytes and dHash, through the sink.
+    async fn accept_frame(&self, jpeg: Vec<u8>, dhash: u64) {
+        {
+            let mut guard = self.lock().await;
+            let now = self.timer.clock().now_ms();
+            let mut sink = guard.frame_parts();
+            FrameSink::accept(
+                &mut sink,
+                Frame {
+                    event_id: 1,
+                    jpeg,
+                    captured_at_ms: now,
+                    dhash,
+                },
+            );
+        }
+        run_ready().await;
+    }
+}
+
+#[tokio::test]
+async fn dhash_round_trips_the_u64_bit_pattern_through_sqlite() {
+    let h = harness(FakeSender::new()).await;
+    let hashes = [0, 1, 1 << 63, u64::MAX, 0x8000_0000_0000_0001];
+    for d in hashes {
+        h.accept_frame(jpeg(d), d).await;
+    }
+    let guard = h.lock().await;
+    let stored: Vec<i64> = guard
+        .store
+        .conn()
+        .prepare("SELECT dhash FROM frames ORDER BY id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(stored[3], -1, "u64::MAX is stored as the i64 bit pattern");
+    let back: Vec<u64> = stored.into_iter().map(dhash_from_sql).collect();
+    assert_eq!(back, hashes);
+    assert_eq!(dhash_to_sql(1 << 63), i64::MIN);
+}
+
+#[tokio::test]
+async fn a_frame_without_bytes_fails_the_batch_permanently_before_any_call() {
+    let client = Arc::new(FakeLlmClient::new());
+    let h = harness(summarise_sender(client.clone())).await;
+    h.accept(5).await;
+    h.accept_frame(Vec::new(), 99).await;
+    assert!(client.requests().is_empty());
+    assert_eq!(h.batches().await, vec!["failed_permanent"]);
+    assert_eq!(
+        h.i64("SELECT count(*) FROM batches WHERE last_error LIKE '%no image data%'")
+            .await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn capture_errors_reach_the_session_as_notices() {
+    let h = harness(FakeSender::new()).await;
+    let mut guard = h.lock().await;
+    let mut sink = guard.frame_parts();
+    let cap = CaptureError::CapReached {
+        scope: crate::capture::CapScope::Event,
+    };
+    FrameSink::capture_error(&mut sink, 4, &cap);
+    assert_eq!(
+        guard.frames.take_notices(),
+        vec![FrameNotice::Capture {
+            event_id: 4,
+            error: cap
+        }]
+    );
+}
+
+#[tokio::test]
+async fn a_store_never_attached_spills_instead_of_losing_the_batch() {
+    let store = Store::open_in_memory().unwrap();
+    store
+        .conn()
+        .execute_batch(&format!(
+            "INSERT INTO sessions(id, started_at, state) VALUES (1, {T0}, 'recording');
+             INSERT INTO events(id, source, app_id, started_at) VALUES (1, 'shell', 'code', {T0});"
+        ))
+        .unwrap();
+    let clock = FakeClock::new(T0);
+    let sender = FakeSender::new();
+    let mut frames = FrameStore::new(
+        1,
+        FrameConfig {
+            batch_frames: 1,
+            ..FrameConfig::default()
+        },
+        sender.clone(),
+        Arc::new(clock.clone()),
+        Arc::new(FakeTimer::new(clock)),
+    );
+    frames.set_frame_key(Some(key()));
+    let frame = Frame {
+        event_id: 1,
+        jpeg: jpeg(0),
+        captured_at_ms: T0,
+        dhash: 0,
+    };
+    frames.accept(&store, frame).unwrap();
+    run_ready().await;
+    assert!(sender.received().is_empty());
+    let state: String = store
+        .conn()
+        .query_row("SELECT state FROM frames", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(state, "spilled");
+}
+
+#[test]
+fn a_leftover_pending_since_without_lost_rows_reports_nothing() {
+    let store = Store::open_in_memory().unwrap();
+    store
+        .conn()
+        .execute(
+            "INSERT INTO settings(key, value) VALUES (?1, '1800000000000')",
+            [PENDING_SINCE_KEY],
+        )
+        .unwrap();
+    assert_eq!(lost_frames_on_launch(&store).unwrap(), None);
+    let left: i64 = store
+        .conn()
+        .query_row("SELECT count(*) FROM settings", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(left, 0, "the stale setting is cleared");
+}
+
+#[test]
+fn defaults_are_the_spec_values() {
+    assert_eq!(
+        FrameConfig::default(),
+        FrameConfig {
+            batch_frames: 6,
+            batch_window_ms: 600_000,
+            memory_cap_frames: 300,
+            memory_cap_bytes: 96 * 1024 * 1024,
+            spill_retention_ms: 86_400_000,
+        }
+    );
+    assert_eq!(STOP_CEILING_MS, 60_000);
 }

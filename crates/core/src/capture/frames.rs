@@ -1,7 +1,79 @@
 //! Memory-first frame lifecycle (spec "Frame lifecycle", FRAME and BATCH
 //! state machines, 4c, 4d).
 //!
-//! Skeleton: behaviour arrives test by test.
+//! [`FrameStore`] receives the frames the capture policy keeps (through
+//! [`FrameParts`], its [`FrameSink`]) and owns them until they are uploaded,
+//! spilled or lost:
+//!
+//! * **Batching.** Frames are held in memory in the open batch, which is
+//!   sent at [`BATCH_FRAMES`] (6) frames or [`BATCH_WINDOW_MS`] (10 min)
+//!   after its first frame, whichever comes first. Sending goes through a
+//!   caller-supplied [`BatchSender`] ([`SummariseSender`] wraps S2's
+//!   [`summarise_batch`] with its retry policy; tests use a fake).
+//! * **Success:** the frames become `uploaded` and their bytes are dropped;
+//!   the batch's entries are merged into the session's timeline with
+//!   `merge_incremental` and written with `replace_session_tasks` (R6).
+//!   Every attempt's call record is persisted with `record_calls` (R5).
+//! * **Failure:** `BatchFailure::Failed` / `Stopped` → batch `failed`;
+//!   `Permanent` (refusal, empty, rejected, `EmptyFrame`) →
+//!   `failed_permanent`. Either way the frames are spilled encrypted
+//!   (`WLF1` envelope, [`super::envelope`]) and kept 24 h. `Stopped` also
+//!   raises [`FrameNotice::SummarisingStopped`].
+//! * **No frame key** (keystore locked/absent): a spill drops the bytes, the
+//!   rows become `purged` with no bytes, and [`FrameNotice::FramesLost`]
+//!   records the loss. Plaintext is never written.
+//! * **Memory cap** ([`MEMORY_CAP_FRAMES`] frames or [`MEMORY_CAP_BYTES`]):
+//!   reaching it is a failure; the oldest batch still holding frames in
+//!   memory is spilled (an in-flight batch stays `sending` and its upload
+//!   decides; the open batch becomes `failed`).
+//! * **Retry / purge / discard / exit:** [`FrameStore::retry_spilled`]
+//!   decrypts spilled blobs straight into an upload (never back into
+//!   memory); [`FrameStore::purge_expired`] purges spills older than 24 h,
+//!   [`FrameStore::discard_spilled`] all of them;
+//!   [`FrameStore::spill_all_on_exit`] spills everything held in memory.
+//! * **Crash loss:** [`PENDING_SINCE_KEY`] holds the capture time of the
+//!   oldest frame held only in memory (written with the first unsent frame,
+//!   cleared once memory holds none). At the next launch
+//!   [`lost_frames_on_launch`] reports `HH:MM - HH:MM` of the frames lost.
+//!
+//! # State machines vs the schema
+//!
+//! `frames.state`: `captured` (row written on accept, bytes in memory only)
+//! → `uploaded` (bytes dropped) | `spilled` (`bytes_encrypted` set, the only
+//! state with bytes, as the schema CHECK requires) → `uploaded` (retry or a
+//! late upload success; blob deleted) | `purged` (24 h, Discard, no key, a
+//! crash). `spilled → captured` never happens. "deleted" in the spec is the
+//! bytes being dropped; the row stays as `uploaded`.
+//!
+//! `batches.state`: `open` → `sending` (6 frames, 10 min, Stop's flush, a
+//! retry) → `done` | `failed` | `failed_permanent`; `open` → `failed` on the
+//! memory cap, at exit or after Stop. `attempts` adds the LLM attempts of
+//! each send (S2 retries inside one send).
+//!
+//! # Locking (spec 4c, 4d)
+//!
+//! The store lives in the session state beside the `Store`, behind the
+//! session's one `tokio::sync::Mutex` (the state implements [`FrameHost`];
+//! call [`FrameStore::attach`] once with that mutex). Every frame and batch
+//! transition runs under that mutex: the caller holds it for the public
+//! methods; the upload tasks (in a `JoinSet`) and the batch window timers
+//! lock it themselves, holding only a `Weak` while they wait. The sender is
+//! awaited without the mutex.
+//!
+//! * **4d:** a spill only touches rows still `captured`, so an uploaded frame
+//!   is never spilled; an upload success moves `captured` and `spilled` rows
+//!   to `uploaded` and is a no-op on rows already `uploaded`, so a spilled
+//!   frame's blob is deleted exactly once, in either order.
+//! * **4c:** Stop calls [`FrameStore::close_queue`] (the open batch is sent
+//!   as the last send; afterwards nothing is sent and a late batch is
+//!   spilled), then [`FrameStore::await_in_flight`] with
+//!   [`STOP_CEILING_MS`], which awaits the `JoinSet` without the mutex.
+//!   Uploads still running at the ceiling are aborted, marked `failed` and
+//!   spilled. Pass 2 runs after it returns: no batch is left `sending`.
+//!
+//! Encryption runs under the mutex: AES-GCM costs well under a millisecond
+//! per frame, so a 6-frame batch is negligible; the worst case (an exit
+//! spill at the 96 MB cap) blocks the session for tens of milliseconds.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
@@ -202,7 +274,6 @@ struct InFlight {
     /// The plaintext frames still held in memory (empty for a retry from
     /// spilled blobs, or once spilled meanwhile).
     frames: Vec<MemFrame>,
-    #[allow(dead_code)]
     abort: AbortHandle,
 }
 
@@ -299,7 +370,8 @@ impl FrameStore {
             });
             open.frames.len() >= self.config.batch_frames
         });
-        if full {
+        if full || self.closed {
+            // After Stop nothing is sent: a late frame is spilled at once.
             self.seal_open(store)?;
         }
         self.enforce_memory_cap(store)?;
@@ -315,32 +387,152 @@ impl FrameStore {
     }
 
     /// Sends the open batch now, whatever its size.
-    pub fn flush(&mut self, _store: &Store) -> Result<(), StoreError> {
+    pub fn flush(&mut self, store: &Store) -> Result<(), StoreError> {
+        self.seal_open(store)?;
+        self.sync_pending_since(store)
+    }
+
+    /// Stop, step 1 (4c): sends the open batch as the last send, then closes
+    /// the queue. From now on no batch is sent: a batch sealed later (a late
+    /// frame, its window) becomes `failed` and is spilled. Idempotent.
+    pub fn close_queue(&mut self, store: &Store) -> Result<(), StoreError> {
+        if !self.closed {
+            self.flush(store)?;
+            self.closed = true;
+        }
         Ok(())
     }
 
-    /// Stop (4c): sends the open batch, then refuses every later send.
-    pub fn close_queue(&mut self, _store: &Store) -> Result<(), StoreError> {
-        self.closed = true;
-        Ok(())
-    }
-
-    /// Stop (4c): waits for every in-flight upload, at most `ceiling_ms`;
-    /// stragglers are marked failed and spilled.
+    /// Stop, step 2 (4c): waits, without holding the session mutex, until
+    /// every in-flight upload has resolved (each applies its own result
+    /// under the mutex) or `ceiling_ms` ([`STOP_CEILING_MS`]) has passed on
+    /// the store's sleeper. Uploads still running then are aborted, marked
+    /// failed and their frames spilled. Closes the queue first if
+    /// [`Self::close_queue`] was not called. Pass 2 may run once this
+    /// returns: no batch is left `sending`.
     pub async fn await_in_flight<H: FrameHost>(
-        _shared: &Arc<Mutex<H>>,
-        _ceiling_ms: u64,
+        shared: &Arc<Mutex<H>>,
+        ceiling_ms: u64,
     ) -> Result<StopReport, StoreError> {
-        Ok(StopReport::default())
+        let (mut uploads, sleeper) = {
+            let mut guard = shared.lock().await;
+            let parts = guard.frame_parts();
+            parts.frames.close_queue(parts.store)?;
+            (
+                std::mem::take(&mut parts.frames.uploads),
+                parts.frames.sleeper.clone(),
+            )
+        };
+        let mut deadline = sleeper.sleep_ms(ceiling_ms);
+        loop {
+            tokio::select! {
+                biased;
+                joined = uploads.join_next() => {
+                    if joined.is_none() {
+                        break;
+                    }
+                }
+                () = &mut deadline => break,
+            }
+        }
+        // Dropping the set aborts what is still running; the stragglers'
+        // results can no longer be applied.
+        uploads.abort_all();
+        drop(uploads);
+        let mut guard = shared.lock().await;
+        let parts = guard.frame_parts();
+        let stragglers = parts.frames.fail_stragglers(parts.store)?;
+        Ok(StopReport { stragglers })
     }
 
-    /// Sends the spilled frames of failed batches again, from their blobs.
-    pub fn retry_spilled(
-        &mut self,
-        _store: &Store,
-        _scope: RetryScope,
-    ) -> Result<usize, StoreError> {
-        Ok(0)
+    /// Sends the spilled frames of failed batches again, decrypted straight
+    /// from their blobs into the upload (spec: spilled frames never re-enter
+    /// memory or the memory cap). The rows stay `spilled` until the upload
+    /// succeeds; a failure leaves them spilled. Batches already in flight
+    /// are skipped. Nothing is sent after Stop or without a frame key; an
+    /// envelope that fails to open is purged and reported as lost. Returns
+    /// the batches sent.
+    pub fn retry_spilled(&mut self, store: &Store, scope: RetryScope) -> Result<usize, StoreError> {
+        if self.closed {
+            tracing::info!("queue closed: spilled frames not retried");
+            return Ok(0);
+        }
+        let Some(key) = self.key.clone() else {
+            tracing::warn!("frame key unavailable: spilled frames not retried");
+            return Ok(0);
+        };
+        let states = match scope {
+            RetryScope::Failed => "('failed')",
+            RetryScope::FailedAndPermanent => "('failed', 'failed_permanent')",
+        };
+        let batches: Vec<(i64, i64, Millis)> = store
+            .conn()
+            .prepare(&format!(
+                "SELECT id, session_id, COALESCE(closed_at, opened_at) FROM batches
+                 WHERE state IN {states}
+                   AND EXISTS (SELECT 1 FROM frames WHERE batch_id = batches.id AND state = 'spilled')
+                 ORDER BY id"
+            ))?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        let mut sent = 0;
+        for (batch_id, session_id, batch_end_ms) in batches {
+            if self.in_flight.contains_key(&batch_id) {
+                continue;
+            }
+            let rows: Vec<(i64, i64, Millis, Vec<u8>)> = store
+                .conn()
+                .prepare(
+                    "SELECT id, event_id, captured_at, bytes_encrypted FROM frames
+                     WHERE batch_id = ?1 AND state = 'spilled' AND bytes_encrypted IS NOT NULL
+                     ORDER BY captured_at, id",
+                )?
+                .query_map([batch_id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })?
+                .collect::<Result<_, _>>()?;
+            let mut plain = Vec::with_capacity(rows.len());
+            let mut unreadable = 0;
+            for (id, event_id, captured_at_ms, blob) in rows {
+                match envelope::open(&key, id, &blob) {
+                    Ok(jpeg) => plain.push((event_id, captured_at_ms, jpeg)),
+                    Err(e) => {
+                        tracing::error!(frame_id = id, error = %e, "spilled frame unreadable; purged");
+                        unreadable += store.conn().execute(
+                            "UPDATE frames SET state = 'purged', bytes_encrypted = NULL WHERE id = ?1",
+                            [id],
+                        )?;
+                    }
+                }
+            }
+            if unreadable > 0 {
+                self.notices.push(FrameNotice::FramesLost {
+                    batch_id,
+                    frames: unreadable,
+                });
+            }
+            if plain.is_empty() {
+                continue;
+            }
+            store.conn().execute(
+                "UPDATE batches SET state = 'sending', last_error = NULL WHERE id = ?1",
+                [batch_id],
+            )?;
+            let frames = plain
+                .into_iter()
+                .enumerate()
+                .map(|(i, f)| pass1_frame(store, i, f))
+                .collect::<Result<Vec<_>, _>>()?;
+            let outgoing = OutgoingBatch {
+                batch_id,
+                frames,
+                context: batch_context(store, session_id, batch_id)?,
+                batch_end_ms,
+            };
+            self.dispatch(store, batch_id, Vec::new(), outgoing)?;
+            sent += 1;
+        }
+        Ok(sent)
     }
 
     /// Purges spilled bytes older than the retention (24 h): the rows become
@@ -415,16 +607,26 @@ impl FrameStore {
         self.in_flight.len()
     }
 
-    #[allow(dead_code)]
-    fn unused(&self) -> (i64, FrameConfig, bool, usize) {
-        let _ = (
-            &self.sender,
-            &self.clock,
-            &self.sleeper,
-            &self.shared,
-            &self.uploads,
-        );
-        (self.session_id, self.config, self.closed, 0)
+    /// After the Stop ceiling: every upload still in flight is failed and
+    /// its frames spilled. Returns how many there were.
+    fn fail_stragglers(&mut self, store: &Store) -> Result<usize, StoreError> {
+        let stragglers = std::mem::take(&mut self.in_flight);
+        let n = stragglers.len();
+        for (batch_id, entry) in stragglers {
+            entry.abort.abort();
+            tracing::warn!(
+                batch_id,
+                "upload still running at the Stop ceiling; spilling"
+            );
+            self.fail_batch(
+                store,
+                batch_id,
+                "stop: the upload did not finish within 60 s",
+            )?;
+            self.spill(store, batch_id, entry.frames)?;
+        }
+        self.sync_pending_since(store)?;
+        Ok(n)
     }
 
     /// Memory cap (300 frames or 96 MB): reaching it is a failure. Spills
@@ -516,6 +718,12 @@ impl FrameStore {
         if let Some(timer) = open.timer {
             timer.abort();
         }
+        if self.closed {
+            tracing::warn!(batch_id = open.id, "batch sealed after Stop; spilling");
+            self.fail_batch(store, open.id, "queue closed")?;
+            self.spill(store, open.id, open.frames)?;
+            return Ok(());
+        }
         let now = self.clock.now_ms();
         store.conn().execute(
             "UPDATE batches SET state = 'sending', closed_at = ?2 WHERE id = ?1",
@@ -534,24 +742,40 @@ impl FrameStore {
             context: batch_context(store, self.session_id, open.id)?,
             batch_end_ms: now,
         };
-        self.dispatch(open.id, open.frames, outgoing);
-        Ok(())
+        self.dispatch(store, open.id, open.frames, outgoing)
     }
 
-    /// Spawns the upload of `outgoing` into the `JoinSet`.
-    fn dispatch(&mut self, batch_id: i64, frames: Vec<MemFrame>, outgoing: OutgoingBatch) {
-        let shared = self.shared.clone();
+    /// Spawns the upload of `outgoing` into the `JoinSet`. Without a tokio
+    /// runtime or an [`Self::attach`]ed session the batch cannot be sent: it
+    /// is failed and its frames spilled.
+    fn dispatch(
+        &mut self,
+        store: &Store,
+        batch_id: i64,
+        frames: Vec<MemFrame>,
+        outgoing: OutgoingBatch,
+    ) -> Result<(), StoreError> {
+        let (Some(shared), Ok(runtime)) =
+            (self.shared.clone(), tokio::runtime::Handle::try_current())
+        else {
+            tracing::error!(
+                batch_id,
+                "frame store not attached or no tokio runtime: batch not sent"
+            );
+            self.fail_batch(store, batch_id, "not sent: no runtime")?;
+            self.spill(store, batch_id, frames)?;
+            return Ok(());
+        };
+        // Reap finished uploads so the set holds only running ones.
+        while self.uploads.try_join_next().is_some() {}
         let sender = self.sender.clone();
         let task = async move {
             let report = sender.send(outgoing).await;
-            deliver(shared, batch_id, report).await;
-        };
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            tracing::error!(batch_id, "no tokio runtime: batch not sent");
-            return;
+            deliver(&shared, batch_id, report).await;
         };
         let abort = self.uploads.spawn_on(task, &runtime);
         self.in_flight.insert(batch_id, InFlight { frames, abort });
+        Ok(())
     }
 
     /// An upload task finished (under the session mutex).
@@ -713,12 +937,8 @@ impl FrameStore {
 
 /// Applies an upload's report under the session mutex. A session dropped
 /// meanwhile discards it.
-async fn deliver(
-    shared: Option<Weak<Mutex<dyn FrameHost>>>,
-    batch_id: i64,
-    report: SummariseReport,
-) {
-    let Some(state) = shared.and_then(|w| w.upgrade()) else {
+async fn deliver(shared: &Weak<Mutex<dyn FrameHost>>, batch_id: i64, report: SummariseReport) {
+    let Some(state) = shared.upgrade() else {
         tracing::warn!(batch_id, "batch result dropped: the session is gone");
         return;
     };
@@ -729,14 +949,15 @@ async fn deliver(
     }
 }
 
-/// R7: `frames.dhash` holds the u64 bit pattern as an i64.
-fn dhash_to_sql(dhash: u64) -> i64 {
+/// R7: `frames.dhash` (SQLite INTEGER, signed 64-bit) holds the u64 dHash's
+/// bit pattern reinterpreted as an i64: `u64::MAX` is stored as -1.
+/// [`dhash_from_sql`] is the exact inverse.
+pub fn dhash_to_sql(dhash: u64) -> i64 {
     dhash as i64
 }
 
 /// The inverse of [`dhash_to_sql`].
-#[allow(dead_code)]
-fn dhash_from_sql(value: i64) -> u64 {
+pub fn dhash_from_sql(value: i64) -> u64 {
     value as u64
 }
 
@@ -789,6 +1010,17 @@ fn batch_context(
     })
 }
 
+impl Drop for FrameStore {
+    /// Stops the open batch's window timer; dropping the `JoinSet` aborts
+    /// the uploads. Nothing is spilled here: exit calls
+    /// [`FrameStore::spill_all_on_exit`] first.
+    fn drop(&mut self) {
+        if let Some(timer) = self.open.as_mut().and_then(|o| o.timer.take()) {
+            timer.abort();
+        }
+    }
+}
+
 impl FrameSink for FrameParts<'_> {
     fn accept(&mut self, frame: Frame) {
         if let Err(e) = self.frames.accept(self.store, frame) {
@@ -838,7 +1070,12 @@ pub fn lost_frames_on_launch(store: &Store) -> Result<Option<LostFrames>, StoreE
         [],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
-    let Some(from_ms) = since.or(first) else {
+    let Some(from_ms) = since.or(first).filter(|_| count > 0) else {
+        // A setting left without any lost row (the app died between a
+        // spill and clearing it) reports nothing.
+        store
+            .conn()
+            .execute("DELETE FROM settings WHERE key = ?1", [PENDING_SINCE_KEY])?;
         return Ok(None);
     };
     let to_ms = last.map_or(from_ms, |l| l.max(from_ms));
