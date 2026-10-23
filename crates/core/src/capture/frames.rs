@@ -10,10 +10,13 @@
 //!   after its first frame, whichever comes first. Sending goes through a
 //!   caller-supplied [`BatchSender`] ([`SummariseSender`] wraps S2's
 //!   [`summarise_batch`] with its retry policy; tests use a fake).
-//! * **Success:** the frames become `uploaded` and their bytes are dropped;
-//!   the batch's entries are merged into the session's timeline with
-//!   `merge_incremental` and written with `replace_session_tasks` (R6).
-//!   Every attempt's call record is persisted with `record_calls` (R5).
+//! * **Success:** in one transaction (R19) the frames become `uploaded`,
+//!   the batch `done`, and the session's tasks are re-read, merged with
+//!   `merge_incremental` and replaced (R6); the bytes are then dropped. If
+//!   that transaction fails it rolls back and the batch is failed and
+//!   spilled ([`FrameNotice::BatchError`]). Every attempt's call record is
+//!   persisted first, with `record_calls` in its own transaction (R5): the
+//!   calls were spent whatever happens to the result.
 //! * **Failure:** `BatchFailure::Failed` / `Stopped` → batch `failed`;
 //!   `Permanent` (refusal, empty, rejected, `EmptyFrame`) →
 //!   `failed_permanent`. Either way the frames are spilled encrypted
@@ -21,7 +24,13 @@
 //!   raises [`FrameNotice::SummarisingStopped`].
 //! * **No frame key** (keystore locked/absent): a spill drops the bytes, the
 //!   rows become `purged` with no bytes, and [`FrameNotice::FramesLost`]
-//!   records the loss. Plaintext is never written.
+//!   records the loss with a [`LossReason`] (key unavailable, encryption
+//!   failed, or an envelope that no longer opens at retry). Plaintext is
+//!   never written.
+//! * **Errors** building or marking a batch `sending` never drop frames: the
+//!   batch is failed and spilled (a retried batch keeps its spilled frames)
+//!   with [`FrameNotice::BatchError`]; so is a batch whose upload task
+//!   panicked (reaped at the next dispatch or by Stop).
 //! * **Memory cap** ([`MEMORY_CAP_FRAMES`] frames or [`MEMORY_CAP_BYTES`]):
 //!   reaching it is a failure. It counts the open batch and in-flight
 //!   uploads but spills only the oldest unsent frames (the open batch
@@ -30,11 +39,16 @@
 //!   decrypts spilled blobs straight into an upload (never back into
 //!   memory); [`FrameStore::purge_expired`] purges spills older than 24 h,
 //!   [`FrameStore::discard_spilled`] all of them;
-//!   [`FrameStore::spill_all_on_exit`] spills everything held in memory.
+//!   [`FrameStore::spill_all_on_exit`] spills everything held in memory;
+//!   [`FrameStore::discard_event_frames`] (R20) drops a hidden app's unsent
+//!   frames and purges its spilled bytes (in-flight uploads untouched).
 //! * **Crash loss:** [`PENDING_SINCE_KEY`] holds the capture time of the
 //!   oldest frame held only in memory (written with the first unsent frame,
-//!   cleared once memory holds none). At the next launch
-//!   [`lost_frames_on_launch`] reports `HH:MM - HH:MM` of the frames lost.
+//!   cleared once memory holds none). It stays set while an upload is in
+//!   flight, since a crash then loses that batch too (ruling: later than
+//!   the brief's "cleared on send", deliberately). At the next launch
+//!   [`lost_frames_on_launch`] resets interrupted batches and reports
+//!   `HH:MM - HH:MM` of the frames lost.
 //!
 //! # State machines vs the schema
 //!
@@ -74,6 +88,17 @@
 //! Encryption runs under the mutex: AES-GCM costs well under a millisecond
 //! per frame, so a 6-frame batch is negligible; the worst case (an exit
 //! spill at the 96 MB cap) blocks the session for tens of milliseconds.
+//!
+//! # Known costs (documented, by ruling)
+//!
+//! * **In-flight memory.** The cap counts FrameStore's own copy of each
+//!   frame. An upload also holds the bytes it was handed (cloned into the
+//!   request, then base64-encoded for the API), so while uploads run the
+//!   real footprint is about 2-3x the counted bytes. Uploads are not
+//!   limited in number; the session cap of 400 frames bounds them.
+//! * **Aborted uploads lose their call records.** `summarise_batch` returns
+//!   its calls only when it finishes; an upload aborted at the Stop ceiling
+//!   (or by dropping the store) records none of the attempts it made.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
