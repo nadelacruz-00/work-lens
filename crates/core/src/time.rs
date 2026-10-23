@@ -47,6 +47,131 @@ impl Clock for FakeClock {
     }
 }
 
+#[cfg(any(test, feature = "test-util"))]
+pub use fake_timer::FakeTimer;
+
+#[cfg(any(test, feature = "test-util"))]
+mod fake_timer {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+    use std::task::{Context, Poll, Waker};
+
+    use super::{Clock, FakeClock, Millis};
+    use crate::BoxFuture;
+    use crate::llm::Sleeper;
+
+    /// Deterministic timer for tests: a [`crate::llm::Sleeper`] driven by a
+    /// [`FakeClock`]. `sleep_ms(ms)` is due at `clock.now_ms() + ms` measured
+    /// when it is called; it completes only once [`FakeTimer::advance_ms`] (or
+    /// [`FakeTimer::fire_due`] after a `set_ms`) moves the clock to or past that
+    /// instant. Clones share the clock and the pending sleeps, so the code under
+    /// test and the test see one time line.
+    #[derive(Clone, Default)]
+    pub struct FakeTimer {
+        clock: FakeClock,
+        pending: Arc<Mutex<Vec<FakeSleep>>>,
+    }
+
+    /// One registered sleep: its deadline and the slot its future polls.
+    struct FakeSleep {
+        due_ms: Millis,
+        slot: Arc<Mutex<SleepSlot>>,
+    }
+
+    #[derive(Default)]
+    struct SleepSlot {
+        fired: bool,
+        waker: Option<Waker>,
+    }
+
+    fn lock_ignoring_poison<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+        m.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    impl FakeTimer {
+        pub fn new(clock: FakeClock) -> Self {
+            Self {
+                clock,
+                pending: Arc::default(),
+            }
+        }
+
+        /// The clock this timer reads.
+        pub fn clock(&self) -> &FakeClock {
+            &self.clock
+        }
+
+        /// Advances the clock by `delta` and wakes every sleep now due.
+        pub fn advance_ms(&self, delta: Millis) {
+            self.clock.advance_ms(delta);
+            self.fire_due();
+        }
+
+        /// Wakes every sleep due at the clock's current time.
+        pub fn fire_due(&self) {
+            let now = self.clock.now_ms();
+            let due: Vec<FakeSleep> = {
+                let mut pending = lock_ignoring_poison(&self.pending);
+                let (due, rest) = pending.drain(..).partition(|s| s.due_ms <= now);
+                *pending = rest;
+                due
+            };
+            for sleep in due {
+                let waker = {
+                    let mut slot = lock_ignoring_poison(&sleep.slot);
+                    slot.fired = true;
+                    slot.waker.take()
+                };
+                if let Some(w) = waker {
+                    w.wake();
+                }
+            }
+        }
+
+        /// Sleeps not yet due whose future is still alive (not dropped/aborted).
+        pub fn armed(&self) -> usize {
+            lock_ignoring_poison(&self.pending)
+                .iter()
+                .filter(|s| Arc::strong_count(&s.slot) > 1)
+                .count()
+        }
+    }
+
+    struct FakeSleepFuture(Arc<Mutex<SleepSlot>>);
+
+    impl Future for FakeSleepFuture {
+        type Output = ();
+
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+            let mut slot = lock_ignoring_poison(&self.0);
+            if slot.fired {
+                Poll::Ready(())
+            } else {
+                slot.waker = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }
+    }
+
+    impl Sleeper for FakeTimer {
+        fn sleep_ms(&self, ms: u64) -> BoxFuture<'_, ()> {
+            let now = self.clock.now_ms();
+            let due_ms = now.saturating_add(Millis::try_from(ms).unwrap_or(Millis::MAX));
+            let slot = Arc::new(Mutex::new(SleepSlot::default()));
+            if due_ms <= now {
+                lock_ignoring_poison(&slot).fired = true;
+            } else {
+                lock_ignoring_poison(&self.pending).push(FakeSleep {
+                    due_ms,
+                    slot: slot.clone(),
+                });
+            }
+            Box::pin(FakeSleepFuture(slot))
+        }
+    }
+}
+
 /// A calendar day as a half-open `[start_ms, end_ms)` interval.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DayRange {
@@ -211,6 +336,37 @@ mod tests {
         assert_eq!(c2.now_ms(), 1_500);
         c2.set_ms(42);
         assert_eq!(c.now_ms(), 42);
+    }
+
+    fn poll_once(fut: &mut crate::BoxFuture<'_, ()>) -> bool {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        fut.as_mut().poll(&mut cx).is_ready()
+    }
+
+    #[test]
+    fn fake_timer_sleep_completes_only_once_the_clock_reaches_its_deadline() {
+        use crate::llm::Sleeper;
+        let timer = FakeTimer::new(FakeClock::new(10_000));
+        let mut short = timer.sleep_ms(1_500);
+        let mut long = timer.sleep_ms(60_000);
+        let mut zero = timer.sleep_ms(0);
+        assert!(poll_once(&mut zero), "a zero sleep is ready at once");
+        assert!(!poll_once(&mut short));
+        assert_eq!(timer.armed(), 2);
+        timer.advance_ms(1_499);
+        assert!(!poll_once(&mut short));
+        timer.advance_ms(1);
+        assert!(poll_once(&mut short));
+        assert!(!poll_once(&mut long));
+        assert_eq!(timer.armed(), 1);
+        drop(long);
+        assert_eq!(timer.armed(), 0, "a dropped sleep is no longer armed");
+        // set_ms + fire_due wakes what is due at the new time.
+        let mut next = timer.sleep_ms(500);
+        timer.clock().set_ms(20_000);
+        timer.fire_due();
+        assert!(poll_once(&mut next));
+        assert_eq!(timer.clock().now_ms(), 20_000);
     }
 
     #[test]
