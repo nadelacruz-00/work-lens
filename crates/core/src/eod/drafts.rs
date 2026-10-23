@@ -2,7 +2,7 @@
 
 use chrono::NaiveDate;
 
-use super::model::EodDraft;
+use super::model::{EodDraft, EodItem};
 use crate::store::{Store, StoreError};
 use crate::time::Millis;
 
@@ -142,10 +142,64 @@ pub fn yesterday_ref(
     )
 }
 
+/// What [`reference_text`] writes for an empty section.
+const NOTHING: &str = "nothing";
+
+/// The canonical text form of a finalized draft used as Yesterday's Ref: one
+/// line, `Done: a, b; In progress: c; Up next: d`. An empty section reads
+/// `nothing`. Inside an item, `;` and `,` become ` -` (lossy) so the
+/// separators stay unambiguous for [`pending_titles`].
+pub fn reference_text(draft: &EodDraft) -> String {
+    let section = |items: &[EodItem]| {
+        let texts: Vec<String> = items
+            .iter()
+            .map(|i| {
+                i.text
+                    .replace([';', ','], " -")
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .filter(|t| !t.is_empty())
+            .collect();
+        if texts.is_empty() {
+            NOTHING.to_string()
+        } else {
+            texts.join(", ")
+        }
+    };
+    format!(
+        "Done: {}; In progress: {}; Up next: {}",
+        section(&draft.done),
+        section(&draft.in_progress),
+        section(&draft.up_next)
+    )
+}
+
+/// The "In progress" and "Up next" item texts of a [`reference_text`] line,
+/// labels stripped; a section that reads `nothing` contributes none.
+pub fn pending_titles(reference: &str) -> Vec<String> {
+    let mut titles = Vec::new();
+    for part in reference.split(';') {
+        let Some((label, rest)) = part.trim().split_once(':') else {
+            continue;
+        };
+        let label = label.trim().to_lowercase();
+        if (label == "in progress" || label == "up next") && rest.trim() != NOTHING {
+            titles.extend(
+                rest.split(',')
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .map(String::from),
+            );
+        }
+    }
+    titles
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::eod::model::EodItem;
 
     fn d(s: &str) -> NaiveDate {
         s.parse().unwrap()
@@ -275,6 +329,93 @@ mod tests {
         finalize(&s, a, 5).unwrap();
         assert_eq!(unfinalize(&s, d("2026-10-22")).unwrap(), 0);
         assert_eq!(finalized_ids(&s, "2026-10-21"), vec![a]);
+    }
+
+    fn items(texts: &[&str]) -> Vec<EodItem> {
+        texts
+            .iter()
+            .map(|t| EodItem {
+                text: (*t).into(),
+                project_id: None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn reference_text_keeps_the_labelled_single_line_format() {
+        let d = EodDraft {
+            done: items(&["Alpha Gadget", "Beta Widget"]),
+            in_progress: items(&["River Fossil"]),
+            up_next: items(&["Lemon Lamp"]),
+        };
+        assert_eq!(
+            reference_text(&d),
+            "Done: Alpha Gadget, Beta Widget; In progress: River Fossil; Up next: Lemon Lamp"
+        );
+    }
+
+    #[test]
+    fn reference_text_writes_nothing_for_empty_sections() {
+        let d = EodDraft {
+            in_progress: items(&["Only this"]),
+            ..Default::default()
+        };
+        assert_eq!(
+            reference_text(&d),
+            "Done: nothing; In progress: Only this; Up next: nothing"
+        );
+        assert_eq!(
+            reference_text(&EodDraft::default()),
+            "Done: nothing; In progress: nothing; Up next: nothing"
+        );
+    }
+
+    #[test]
+    fn reference_text_neutralises_separators_inside_titles() {
+        let d = EodDraft {
+            done: items(&["Fix a, b ; c"]),
+            in_progress: items(&["Review x;y", "Plan p, q"]),
+            up_next: items(&["Ship,  it"]),
+        };
+        assert_eq!(
+            reference_text(&d),
+            "Done: Fix a - b - c; In progress: Review x -y, Plan p - q; Up next: Ship - it"
+        );
+    }
+
+    #[test]
+    fn reference_text_round_trips_through_pending_titles() {
+        let d = EodDraft {
+            done: items(&["Done one", "Done two"]),
+            in_progress: items(&["River Fossil, Spinach", "Horizon; work"]),
+            up_next: items(&["Lemon Lamp Cucumber"]),
+        };
+        assert_eq!(
+            pending_titles(&reference_text(&d)),
+            vec![
+                "River Fossil - Spinach",
+                "Horizon - work",
+                "Lemon Lamp Cucumber"
+            ]
+        );
+        let none_next = EodDraft {
+            in_progress: items(&["Only this"]),
+            ..Default::default()
+        };
+        assert_eq!(
+            pending_titles(&reference_text(&none_next)),
+            vec!["Only this"]
+        );
+        assert!(pending_titles(&reference_text(&EodDraft::default())).is_empty());
+    }
+
+    #[test]
+    fn pending_titles_strip_labels_and_skip_done() {
+        let r = "Done: Alpha Gadget; In progress: River Fossil Spinach Horizon; Up next: Lemon Lamp Cucumber";
+        assert_eq!(
+            pending_titles(r),
+            vec!["River Fossil Spinach Horizon", "Lemon Lamp Cucumber"]
+        );
     }
 
     #[test]

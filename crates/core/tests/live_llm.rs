@@ -9,6 +9,7 @@
 
 use regex::Regex;
 use std::path::{Path, PathBuf};
+use worklens_core::eod::drafts::pending_titles;
 use worklens_core::eod::model::EodDraft;
 use worklens_core::eod::pass2::{Pass2Input, run_pass2};
 use worklens_core::eod::render::{ClientGroup, Format, render_client};
@@ -42,27 +43,6 @@ fn all_items(draft: &EodDraft) -> impl Iterator<Item = &worklens_core::eod::mode
 const STOP_WORDS: [&str; 10] = [
     "progress", "next", "done", "today", "tomorrow", "work", "with", "from", "working", "continue",
 ];
-
-/// Pending titles of a yesterday reference ("In progress" and "Up next" parts), labels stripped.
-fn pending_titles(yesterday_ref: &str) -> Vec<String> {
-    let mut titles = Vec::new();
-    for part in yesterday_ref.split(';') {
-        let part = part.trim();
-        let Some((label, rest)) = part.split_once(':') else {
-            continue;
-        };
-        let label = label.trim().to_lowercase();
-        if label == "in progress" || label == "up next" {
-            titles.extend(
-                rest.split(',')
-                    .map(str::trim)
-                    .filter(|t| !t.is_empty())
-                    .map(String::from),
-            );
-        }
-    }
-    titles
-}
 
 /// Distinct lowercase words of 4+ letters, minus stop words.
 fn key_words(text: &str) -> std::collections::BTreeSet<String> {

@@ -8,6 +8,8 @@
 use super::{
     FixtureDay, FixtureEvent, FixtureFrame, FixtureProject, FixtureSession, FixtureTask, SCHEMA,
 };
+use crate::eod::drafts::reference_text;
+use crate::eod::model::{EodDraft, EodItem};
 use crate::time::Millis;
 use chrono::NaiveDate;
 use sha2::{Digest, Sha256};
@@ -326,19 +328,22 @@ pub fn inject_title(day: &mut FixtureDay) {
     }
 }
 
-/// Short "yesterday" text derived from the tasks of `prev`.
+/// Yesterday's Ref for the day after `prev`, in the production format
+/// ([`reference_text`]): the first two tasks by start are Done, the third is
+/// In progress and the fourth is Up next.
 pub fn yesterday_ref(prev: &FixtureDay) -> String {
     let mut tasks: Vec<&FixtureTask> = prev.tasks.iter().collect();
     tasks.sort_by_key(|t| t.start_ms);
-    let titles: Vec<&str> = tasks.iter().map(|t| t.title.as_str()).collect();
-    let done = titles
-        .iter()
-        .take(2)
-        .copied()
-        .collect::<Vec<_>>()
-        .join(", ");
-    let at = |i: usize| titles.get(i).copied().unwrap_or("nothing");
-    format!("Done: {done}; In progress: {}; Up next: {}", at(2), at(3))
+    let item = |t: &&FixtureTask| EodItem {
+        text: t.title.clone(),
+        project_id: None,
+    };
+    let draft = EodDraft {
+        done: tasks.iter().take(2).map(item).collect(),
+        in_progress: tasks.iter().skip(2).take(1).map(item).collect(),
+        up_next: tasks.iter().skip(3).take(1).map(item).collect(),
+    };
+    reference_text(&draft)
 }
 
 #[cfg(test)]
@@ -538,5 +543,16 @@ mod tests {
         );
         assert!(text.contains(&prev.tasks[0].title));
         assert_eq!(text, yesterday_ref(&prev));
+    }
+
+    #[test]
+    fn yesterday_ref_pending_titles_are_the_third_and_fourth_tasks() {
+        let prev = made(2);
+        let mut tasks = prev.tasks.clone();
+        tasks.sort_by_key(|t| t.start_ms);
+        assert_eq!(
+            crate::eod::drafts::pending_titles(&yesterday_ref(&prev)),
+            vec![tasks[2].title.clone(), tasks[3].title.clone()]
+        );
     }
 }
