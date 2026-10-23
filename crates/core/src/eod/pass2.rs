@@ -593,7 +593,7 @@ pub fn parse_draft(content: &str, input: &Pass2Input) -> Result<EodDraft, LlmErr
     let json = extract_json_object(content)
         .ok_or_else(|| LlmError::BadJson("no complete JSON object in response".into()))?;
     let raw: RawDraft =
-        serde_json::from_str(&sanitize(json)).map_err(|e| LlmError::BadJson(e.to_string()))?;
+        serde_json::from_str(&sanitize(json)).map_err(|e| LlmError::bad_json(&e))?;
     let items = |list: Vec<RawItem>| -> Vec<EodItem> {
         list.into_iter()
             .filter_map(|i| {
@@ -1697,8 +1697,11 @@ mod tests {
     #[test]
     fn missing_lists_default_to_empty() {
         let i = Pass2Input::from_fixture(&fixture("day-a")).unwrap();
-        let d = parse_draft(r#"{"done":[{"text":"A","projectId":null}],"inProgress":[]}"#, &i)
-            .unwrap();
+        let d = parse_draft(
+            r#"{"done":[{"text":"A","projectId":null}],"inProgress":[]}"#,
+            &i,
+        )
+        .unwrap();
         assert_eq!(d.done.len(), 1);
         assert!(d.in_progress.is_empty() && d.up_next.is_empty());
         let d = parse_draft(r#"{"upNext":[{"text":"B","projectId":null}]}"#, &i).unwrap();
@@ -1708,6 +1711,20 @@ mod tests {
             parse_draft(r#"{"done":[{"text":"A"}],"later":[]}"#, &i),
             Err(LlmError::BadJson(_))
         ));
+    }
+
+    #[test]
+    fn type_errors_do_not_quote_model_text() {
+        let i = Pass2Input::from_fixture(&fixture("day-a")).unwrap();
+        for content in [
+            r#"{"done":"Acme Secret Project shipped"}"#,
+            r#"{"done":[{"text":"x","projectId":"Acme Secret Project"}]}"#,
+            r#"{"done":[],"Acme Secret Project":[]}"#,
+        ] {
+            let e = parse_draft(content, &i).unwrap_err();
+            assert!(matches!(e, LlmError::BadJson(_)), "{e:?}");
+            assert!(!e.to_string().contains("Acme"), "{content} -> {e}");
+        }
     }
 
     #[test]

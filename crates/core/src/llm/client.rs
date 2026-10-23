@@ -112,7 +112,7 @@ impl OpenRouterClient {
         if !(200..300).contains(&status) {
             return Err(map_status(status));
         }
-        let v: Value = serde_json::from_str(&text).map_err(|e| LlmError::BadJson(e.to_string()))?;
+        let v: Value = serde_json::from_str(&text).map_err(|e| LlmError::bad_json(&e))?;
         let data = v
             .get("data")
             .filter(|d| d.is_object())
@@ -190,7 +190,7 @@ fn build_body(req: &LlmRequest, json_mode: bool) -> Value {
 }
 
 fn parse_completion(text: &str) -> Result<LlmCompletion, LlmError> {
-    let root: Value = serde_json::from_str(text).map_err(|e| LlmError::BadJson(e.to_string()))?;
+    let root: Value = serde_json::from_str(text).map_err(|e| LlmError::bad_json(&e))?;
     if let Some(err) = root.get("error").filter(|e| !e.is_null()) {
         // OpenRouter can report upstream failures inside a 200 body.
         let code = err.get("code").and_then(Value::as_u64).unwrap_or(0);

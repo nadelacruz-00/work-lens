@@ -15,14 +15,14 @@ pub fn parse_summary(content: Option<&str>) -> Result<LlmSummary, LlmError> {
     let json = extract_json_object(content)
         .ok_or_else(|| LlmError::BadJson("no complete JSON object in response".into()))?;
     let mut value: Value =
-        serde_json::from_str(&sanitize(json)).map_err(|e| LlmError::BadJson(e.to_string()))?;
+        serde_json::from_str(&sanitize(json)).map_err(|e| LlmError::bad_json(&e))?;
     remap_keys(&mut value, SUMMARY_KEYS);
     if let Some(Value::Array(tasks)) = value.get_mut("tasks") {
         for task in tasks {
             remap_keys(task, TASK_KEYS);
         }
     }
-    serde_json::from_value(value).map_err(|e| LlmError::BadJson(e.to_string()))
+    serde_json::from_value(value).map_err(|e| LlmError::bad_json(&e))
 }
 
 const SUMMARY_KEYS: &[&str] = &["overview", "tasks"];
@@ -200,6 +200,14 @@ pub fn extract_json_object(content: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn type_errors_do_not_quote_model_text() {
+        let e =
+            parse_summary(Some(r#"{"tasks":[{"fromFrame":"Acme Secret Project"}]}"#)).unwrap_err();
+        assert!(matches!(e, LlmError::BadJson(_)), "{e:?}");
+        assert!(!e.to_string().contains("Acme"), "{e}");
+    }
 
     // V1 ParsesPlainJson
     #[test]

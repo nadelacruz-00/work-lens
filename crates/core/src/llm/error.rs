@@ -31,6 +31,25 @@ pub enum LlmError {
 }
 
 impl LlmError {
+    /// `BadJson` for a serde error, built from its category and position
+    /// only: serde's own message can quote the offending value (model text,
+    /// which may name clients), and these errors end up in logs.
+    pub fn bad_json(e: &serde_json::Error) -> Self {
+        use serde_json::error::Category;
+        let what = match e.classify() {
+            Category::Io => "io error",
+            Category::Syntax => "syntax error",
+            Category::Data => "data error",
+            Category::Eof => "unexpected end of input",
+        };
+        // `from_value` errors carry no position (line 0).
+        Self::BadJson(if e.line() == 0 {
+            what.to_string()
+        } else {
+            format!("{what} at line {} column {}", e.line(), e.column())
+        })
+    }
+
     /// Whether retrying the same request may succeed.
     pub fn is_retryable(&self) -> bool {
         matches!(
@@ -64,5 +83,32 @@ mod tests {
         ];
         assert!(retryable.iter().all(LlmError::is_retryable));
         assert!(fatal.iter().all(|e| !e.is_retryable()));
+    }
+
+    #[test]
+    fn bad_json_names_category_and_position_but_never_the_value() {
+        #[derive(Debug, serde::Deserialize)]
+        #[allow(dead_code)]
+        struct S {
+            n: i64,
+        }
+        let e = serde_json::from_str::<S>(r#"{"n": "Acme Secret Project"}"#).unwrap_err();
+        let LlmError::BadJson(msg) = LlmError::bad_json(&e) else {
+            panic!("not BadJson");
+        };
+        assert_eq!(msg, "data error at line 1 column 27");
+        let e = serde_json::from_str::<S>(r#"{"zz_unknown_field": 1}"#).unwrap_err();
+        assert!(!LlmError::bad_json(&e).to_string().contains("n`"));
+        let e = serde_json::from_str::<S>("{\"n\": xyz}").unwrap_err();
+        assert_eq!(
+            LlmError::bad_json(&e),
+            LlmError::BadJson(format!("syntax error at line 1 column {}", e.column()))
+        );
+        let e = serde_json::from_str::<S>("{\"n\": ").unwrap_err();
+        assert!(
+            LlmError::bad_json(&e)
+                .to_string()
+                .contains("unexpected end of input")
+        );
     }
 }
