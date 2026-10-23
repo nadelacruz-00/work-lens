@@ -531,13 +531,16 @@ pub fn build_request(input: &Pass2Input, model: &str, fallback_models: &[String]
     }
 }
 
+/// A missing list is empty (the model often omits empty sections); unknown
+/// fields are still rejected.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawDraft {
+    #[serde(default)]
     done: Vec<RawItem>,
-    #[serde(rename = "inProgress")]
+    #[serde(default, rename = "inProgress")]
     in_progress: Vec<RawItem>,
-    #[serde(rename = "upNext")]
+    #[serde(default, rename = "upNext")]
     up_next: Vec<RawItem>,
 }
 
@@ -1660,7 +1663,7 @@ mod tests {
             ("   ", "empty"),
             ("sorry, no", "bad"),
             ("{\"done\": [", "bad"),
-            (r#"{"done":[]}"#, "bad"),
+            (r#"{"done":[]}"#, "empty"),
             (
                 r#"{"done":[],"inProgress":[],"upNext":[],"extra":1}"#,
                 "bad",
@@ -1689,6 +1692,22 @@ mod tests {
             assert!(ok, "{content:?} -> {e:?}");
             assert_eq!(report.calls.len(), 2, "{content:?}");
         }
+    }
+
+    #[test]
+    fn missing_lists_default_to_empty() {
+        let i = Pass2Input::from_fixture(&fixture("day-a")).unwrap();
+        let d = parse_draft(r#"{"done":[{"text":"A","projectId":null}],"inProgress":[]}"#, &i)
+            .unwrap();
+        assert_eq!(d.done.len(), 1);
+        assert!(d.in_progress.is_empty() && d.up_next.is_empty());
+        let d = parse_draft(r#"{"upNext":[{"text":"B","projectId":null}]}"#, &i).unwrap();
+        assert_eq!(d.up_next.len(), 1);
+        // Unknown fields are still rejected.
+        assert!(matches!(
+            parse_draft(r#"{"done":[{"text":"A"}],"later":[]}"#, &i),
+            Err(LlmError::BadJson(_))
+        ));
     }
 
     #[test]
