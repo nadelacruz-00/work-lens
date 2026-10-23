@@ -1,0 +1,27 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Node / Vite
+node_modules/
+apps/desktop/dist/
+*.tsbuildinfo
+
+# Tauri
+apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/gen/schemas/
+
+# Real V1 exports never leave this machine (plan D10)
+fixtures/private/*
+!fixtures/private/.gitkeep
+
+# Local tooling state
+.gstack/
+.claude/settings.local.json
+*.db
+*.db-wal
+*.db-shm
+*.db.bak-*
+
+# Claude Code project settings stay local
+.claude/
