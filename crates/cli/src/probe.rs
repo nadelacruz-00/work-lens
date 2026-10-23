@@ -74,6 +74,12 @@ pub fn run(args: Probe) -> Result<(), Failure> {
         (None, Some(m)) => Duration::from_secs(m.saturating_mul(60)),
         (None, None) => return Err(fail(2, "give --minutes")),
     };
+    if duration.is_zero() {
+        return Err(fail(
+            2,
+            "the run time must be positive: use --minutes 1 or more",
+        ));
+    }
     if args.interval_ms == 0 {
         return Err(fail(2, "the interval must be positive"));
     }
@@ -87,7 +93,7 @@ pub fn run(args: Probe) -> Result<(), Failure> {
             .bus_address
             .map_or(BusTarget::Session, BusTarget::Address),
     };
-    create_private_dir(&out)?;
+    ensure_private_dir(&out)?;
     let cfg = ProbeConfig {
         duration,
         focus_delay: Duration::from_millis(args.focus_delay_ms),
@@ -103,10 +109,13 @@ pub fn run(args: Probe) -> Result<(), Failure> {
             .await
             .map_err(|e| fail(1, format!("cannot connect to the session bus: {e}")))?;
         eprintln!("worklens: link status {:?}", platform.status());
-        run_loop(&platform, &cfg).await
+        Ok::<_, Failure>(run_loop(&platform, &cfg).await)
     })?;
     print!("{}", summary(&stats));
-    Ok(())
+    match stats.aborted {
+        Some(message) => Err(fail(1, message)),
+        None => Ok(()),
+    }
 }
 
 /// Timing of the probe loop; production values come from the CLI defaults.
@@ -128,6 +137,39 @@ pub struct Stats {
     pub errors: BTreeMap<&'static str, u64>,
     /// `ExtensionGone` events seen.
     pub gone: u64,
+    /// Set when the run stopped early; the summary is still printed.
+    pub aborted: Option<String>,
+}
+
+/// Consecutive frame-write failures after which the run stops.
+const MAX_WRITE_FAILURES: u32 = 3;
+
+/// Counts the outcome of a frame write; `true` means stop the run.
+fn record_write(
+    stats: &mut Stats,
+    consecutive: &mut u32,
+    result: std::io::Result<()>,
+    path: &Path,
+) -> bool {
+    match result {
+        Ok(()) => {
+            *consecutive = 0;
+            false
+        }
+        Err(e) => {
+            *stats.errors.entry("Write").or_default() += 1;
+            *consecutive += 1;
+            if *consecutive >= MAX_WRITE_FAILURES {
+                stats.aborted = Some(format!(
+                    "stopped after {MAX_WRITE_FAILURES} failed frame writes (last: {}: {e})",
+                    path.display()
+                ));
+                true
+            } else {
+                false
+            }
+        }
+    }
 }
 
 /// `$XDG_RUNTIME_DIR/worklens-probe`, or `--out`; exit 2 when neither exists.
@@ -147,12 +189,47 @@ fn resolve_out(
     }
 }
 
-fn create_private_dir(dir: &Path) -> Result<(), Failure> {
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
-        .map_err(|e| fail(1, format!("cannot create {}: {e}", dir.display())))
+/// Makes `dir` usable for frames: the leaf is 0700, parents get default
+/// modes. An existing leaf must be a real directory (not a symlink) owned by
+/// us; if it is looser than 0700 it is tightened. Parents are never touched.
+fn ensure_private_dir(dir: &Path) -> Result<(), Failure> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let io = |e: std::io::Error| fail(1, format!("cannot prepare {}: {e}", dir.display()));
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(fail(
+                    2,
+                    format!(
+                        "{} is not a plain directory (symlink or file)",
+                        dir.display()
+                    ),
+                ));
+            }
+            let me = std::fs::metadata("/proc/self").map_err(io)?.uid();
+            if meta.uid() != me {
+                return Err(fail(
+                    2,
+                    format!("{} is not owned by the current user", dir.display()),
+                ));
+            }
+            if meta.permissions().mode() & 0o077 != 0 {
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+                    .map_err(io)?;
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent).map_err(io)?;
+            }
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(dir)
+                .map_err(io)
+        }
+        Err(e) => Err(io(e)),
+    }
 }
 
 fn error_kind(err: &CaptureError) -> &'static str {
@@ -213,7 +290,7 @@ fn until(deadline: Option<Instant>) -> Pin<Box<dyn Future<Output = ()> + Send>> 
 
 /// The probe loop: a capture `focus_delay` after the last focus change and
 /// one every `interval`, until `duration` has passed.
-pub async fn run_loop(platform: &dyn Platform, cfg: &ProbeConfig) -> Result<Stats, Failure> {
+pub async fn run_loop(platform: &dyn Platform, cfg: &ProbeConfig) -> Stats {
     let mut stats = Stats::default();
     let mut events = platform.events();
     let mut events_open = true;
@@ -222,7 +299,8 @@ pub async fn run_loop(platform: &dyn Platform, cfg: &ProbeConfig) -> Result<Stat
     let mut periodic = tokio::time::interval_at(start + cfg.interval, cfg.interval);
     periodic.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut pending: Option<Instant> = None;
-    let mut written = 0u64;
+    let mut attempts = 0u64;
+    let mut write_failures = 0u32;
     loop {
         let capture = tokio::select! {
             () = tokio::time::sleep_until(end) => break,
@@ -251,19 +329,25 @@ pub async fn run_loop(platform: &dyn Platform, cfg: &ProbeConfig) -> Result<Stat
         match platform.capture_focused(CaptureRequest::default()).await {
             Ok(frame) => {
                 let ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
-                written += 1;
+                attempts += 1;
                 // Counter and time only: titles can name clients.
                 let path = cfg
                     .out
-                    .join(format!("frame-{written:05}-{}.jpg", frame.captured_at_ms));
-                write_private(&path, &frame.jpeg)
-                    .map_err(|e| fail(1, format!("cannot write {}: {e}", path.display())))?;
-                stats.capture_ms.push(ms);
+                    .join(format!("frame-{attempts:05}-{}.jpg", frame.captured_at_ms));
+                let written = write_private(&path, &frame.jpeg);
+                let ok = written.is_ok();
+                let stop = record_write(&mut stats, &mut write_failures, written, &path);
+                if ok {
+                    stats.capture_ms.push(ms);
+                }
+                if stop {
+                    break;
+                }
             }
             Err(err) => *stats.errors.entry(error_kind(&err)).or_default() += 1,
         }
     }
-    Ok(stats)
+    stats
 }
 
 fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -323,5 +407,67 @@ mod tests {
         );
         assert_eq!(resolve_out(None, None).unwrap_err().code, 2);
         assert_eq!(resolve_out(None, Some("".into())).unwrap_err().code, 2);
+    }
+
+    #[test]
+    fn write_failures_are_counted_and_only_the_third_in_a_row_stops() {
+        let mut stats = Stats::default();
+        let mut n = 0;
+        let p = Path::new("/x/frame.jpg");
+        let bad = || Err(std::io::Error::other("disk full"));
+        assert!(!record_write(&mut stats, &mut n, bad(), p));
+        assert!(!record_write(&mut stats, &mut n, bad(), p));
+        // A success resets the streak.
+        assert!(!record_write(&mut stats, &mut n, Ok(()), p));
+        assert!(!record_write(&mut stats, &mut n, bad(), p));
+        assert!(!record_write(&mut stats, &mut n, bad(), p));
+        assert!(stats.aborted.is_none());
+        assert!(record_write(&mut stats, &mut n, bad(), p));
+        assert_eq!(stats.errors["Write"], 5);
+        assert!(stats.aborted.unwrap().contains("disk full"));
+    }
+
+    #[test]
+    fn private_dir_is_created_0700_with_default_parents() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("a/b/frames");
+        ensure_private_dir(&dir).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dir), 0o700);
+        assert_ne!(
+            mode(&t.path().join("a")),
+            0o700,
+            "parents keep default modes"
+        );
+    }
+
+    #[test]
+    fn a_loose_existing_dir_is_tightened_but_its_parent_is_not() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let set =
+            |p: &Path, m| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let dir = t.path().join("frames");
+        std::fs::create_dir(&dir).unwrap();
+        set(t.path(), 0o755);
+        set(&dir, 0o755);
+        ensure_private_dir(&dir).unwrap();
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(t.path()), 0o755);
+    }
+
+    #[test]
+    fn a_symlink_or_file_in_place_of_the_dir_is_refused_with_exit_2() {
+        let t = tempfile::tempdir().unwrap();
+        let real = t.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = t.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(ensure_private_dir(&link).unwrap_err().code, 2);
+        let file = t.path().join("file");
+        std::fs::write(&file, b"x").unwrap();
+        assert_eq!(ensure_private_dir(&file).unwrap_err().code, 2);
     }
 }

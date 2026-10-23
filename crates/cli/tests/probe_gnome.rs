@@ -23,7 +23,14 @@ struct Env {
 
 impl Env {
     async fn start() -> Option<Self> {
-        let bus = PrivateBus::start()?;
+        let Some(bus) = PrivateBus::start() else {
+            eprintln!("SKIPPED: dbus-daemon is not installed, so this probe test did not run");
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "dbus-daemon is required in CI"
+            );
+            return None;
+        };
         let dir = tempfile::tempdir().unwrap();
         let pair = dir.path().join("share/gnome-shell/worklens/pair");
         let fake = FakeExtension::start(bus.address(), FakeOptions::new(pair))
@@ -135,6 +142,10 @@ async fn focus_changes_are_captured_after_the_delay_and_summarised() {
     assert_eq!(stdout.lines().count(), 1, "no error lines: {stdout}");
     assert_eq!(env.fake.count("CaptureFocused"), 2);
 
+    assert_eq!(
+        std::fs::metadata(env.out()).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
     let files = frame_files(&env.out());
     assert_eq!(files.len(), 2);
     for f in &files {
@@ -268,4 +279,59 @@ fn without_xdg_runtime_dir_and_out_it_exits_2() {
         err.contains("XDG_RUNTIME_DIR") && err.contains("--out"),
         "{err}"
     );
+}
+
+#[test]
+fn zero_run_times_are_rejected_with_exit_2() {
+    for args in [["--minutes", "0"], ["--duration-ms", "0"]] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_worklens"))
+            .args(["probe", "gnome", "--out", "/nonexistent-worklens-probe"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(!Path::new("/nonexistent-worklens-probe").exists());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_frame_writes_are_counted_and_the_summary_is_still_printed() {
+    let Some(env) = Env::start().await else {
+        return;
+    };
+    // A read-only (0500) output directory: every write fails. Skipped when
+    // running as root, which ignores directory modes.
+    std::fs::create_dir(env.out()).unwrap();
+    std::fs::set_permissions(env.out(), std::fs::Permissions::from_mode(0o500)).unwrap();
+    if std::fs::File::create(env.out().join("probe")).is_ok() {
+        return;
+    }
+    let child = env
+        .command(&[
+            "--duration-ms",
+            "4000",
+            "--focus-delay-ms",
+            "50",
+            "--interval-ms",
+            "30000",
+        ])
+        .spawn()
+        .unwrap();
+    env.paired().await;
+    for focus in [FOCUS_A, FOCUS_B, FOCUS_A, FOCUS_B] {
+        env.fake.emit("FocusChanged", Some(focus)).await.unwrap();
+        sleep(300).await;
+    }
+    let out = child.wait_with_output().await.unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(
+        stdout.lines().collect::<Vec<_>>(),
+        [
+            "frames=0 capture_ms_p50=0 capture_ms_p95=0 errors=3 gone=0",
+            "error.Write=3"
+        ],
+        "stopped after the third failure: {stdout}"
+    );
+    std::fs::set_permissions(env.out(), std::fs::Permissions::from_mode(0o700)).unwrap();
 }
