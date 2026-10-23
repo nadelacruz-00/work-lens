@@ -9,8 +9,20 @@ struct Cli {
 }
 
 #[derive(Debug, clap::Subcommand)]
-enum Command {}
+enum Command {
+    /// Print the fixtures denylist line for a phrase (`sha256:<hex>`).
+    DenylistHash {
+        /// The phrase to hash; several words may be given unquoted.
+        #[arg(required = true, num_args = 1..)]
+        phrase: Vec<String>,
+    },
+}
 
 fn main() {
-    let _cli = Cli::parse();
+    match Cli::parse().command {
+        Some(Command::DenylistHash { phrase }) => {
+            println!("{}", worklens_core::leak::entry_for(&phrase.join(" ")));
+        }
+        None => {}
+    }
 }
