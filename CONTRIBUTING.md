@@ -17,5 +17,10 @@ model reacts to new wording.
 
 The eval costs real money and needs network, so it never runs in default CI.
 
+The eval covers pass 2 only (`prompts/pass2.md`). The fixture days have no frame images, so it never sends pass 1.
+Until image fixtures exist, a change to `prompts/pass1.md` also needs a manual recorded-batch check: send a real
+recorded batch through pass 1 with the new prompt, review the resulting timeline, and say in the PR how you checked
+it.
+
 To try a day by hand: `worklens eod --fixture fixtures/days/day-a.json --recorded fixtures/days/day-a.pass2.json`,
 or `--live --model <id>` with `WORKLENS_OPENROUTER_KEY` set.

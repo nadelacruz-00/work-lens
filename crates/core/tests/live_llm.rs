@@ -3,6 +3,8 @@
 //! Run with `WORKLENS_OPENROUTER_KEY=... cargo test -p worklens-core --features live-llm`.
 //! `WORKLENS_EVAL_MODEL` overrides the model (default `google/gemini-2.5-flash`).
 //! Required for any change under `crates/core/src/llm/prompts/**`; never run in default CI.
+//! Covers pass 2 only: the fixtures have no frame images, so pass-1 prompt changes also
+//! need a manual recorded-batch check (see CONTRIBUTING.md).
 
 #![cfg(feature = "live-llm")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]

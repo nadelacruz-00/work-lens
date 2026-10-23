@@ -30,3 +30,6 @@ items addressed):
 - Run `WORKLENS_OPENROUTER_KEY=... cargo test -p worklens-core --features live-llm` and attach the output to the PR.
 - Review changed snapshots with `cargo insta review`.
 - The eval is opt-in and never runs in default CI.
+- The eval covers pass 2 only (`prompts/pass2.md`). The fixtures have no frame images, so it never sends pass 1:
+  a change to `prompts/pass1.md` also needs a manual recorded-batch check (send a real recorded batch through
+  pass 1 and review the timeline) until image fixtures exist. Say in the PR how you checked it.
