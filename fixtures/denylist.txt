@@ -1,0 +1,7 @@
+# Leak guard for committed fixtures (design doc D10).
+# One entry per line: sha256 of the lowercased, whitespace-collapsed phrase.
+# Never write a real client name, host or person here in plain text.
+# Add entries with:  worklens denylist-hash "Client Name"   (prints the line)
+#
+# Canary: keeps the guard provably able to fire. Do not remove.
+sha256:feb95760acff6ca734294c26b43b41f83f66f41be8b2e4d926aa8344c3b57c77

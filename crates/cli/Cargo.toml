@@ -1,0 +1,18 @@
+[package]
+name = "worklens-cli"
+description = "The `worklens` command: EOD tools, V1 import, browser native host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "worklens"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+worklens-core.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,26 @@
+[package]
+name = "worklens-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "worklens_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2.7.4", features = [] }
+
+[dependencies]
+tauri = { version = "2.12.5", features = [] }
+serde.workspace = true
+serde_json.workspace = true
+worklens-core.workspace = true
+worklens-platform.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+worklens-platform-linux-gnome.workspace = true
+
+[lints]
+workspace = true

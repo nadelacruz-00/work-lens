@@ -1,0 +1,41 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/core",
+    "crates/cli",
+    "crates/platform",
+    "crates/platform-linux-gnome",
+    "apps/desktop/src-tauri",
+]
+# The Tauri crate links WebKitGTK; CI installs its system libraries and runs
+# `cargo test --workspace`. A plain `cargo test` covers the pure-Rust crates.
+default-members = [
+    "crates/core",
+    "crates/cli",
+    "crates/platform",
+    "crates/platform-linux-gnome",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+repository = "https://github.com/nadelacruz-00/work-lens"
+
+[workspace.dependencies]
+worklens-core = { path = "crates/core" }
+worklens-platform = { path = "crates/platform" }
+worklens-platform-linux-gnome = { path = "crates/platform-linux-gnome" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.10"
+thiserror = "2.0.21"
+tempfile = "3.27.0"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "warn"
