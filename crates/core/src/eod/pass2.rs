@@ -15,7 +15,7 @@ use crate::llm::error::LlmError;
 use crate::llm::parse::{extract_json_object, sanitize};
 use crate::llm::timeline::TimelineEntry;
 use crate::llm::types::{LlmCompletion, LlmRequest};
-use crate::rules::browser_title::sanitize_title_pattern;
+use crate::rules::browser_title::{is_browser, sanitize_title_pattern};
 use crate::rules::project::{CompiledRule, EventFacts, Source, list_rules, resolve_project};
 use crate::store::{Store, StoreError};
 use crate::time::{DayRange, Millis};
@@ -167,6 +167,9 @@ struct EventRow {
 }
 
 const MS_PER_MIN: i64 = 60_000;
+/// Smallest overlap with a browser-extension event for a browser window to
+/// inherit its project: ten times the 100 ms clock skew spec D9 allows.
+const MIN_INHERIT_OVERLAP_MS: i64 = 1_000;
 const UNASSIGNED: &str = "Unassigned";
 const MAX_TITLE_CHARS: usize = 80;
 const MAX_MANUAL_CHARS: usize = 200;
@@ -276,14 +279,23 @@ fn assemble(
                 .find(|(j, _)| *j == i)
                 .and_then(|b| b.1);
         }
-        // A window with no stored project takes the project of the browser
-        // event it overlaps most, before rules are tried.
+        // A browser window with no stored project takes the project of the
+        // browser-extension event it overlaps most (at least
+        // MIN_INHERIT_OVERLAP_MS; ties go to the earliest start) before rules
+        // are tried. Every other event goes straight to the rules.
+        let browser_window = src == Source::Shell && e.app_id.as_deref().is_some_and(is_browser);
+        if !browser_window {
+            return by_rules(e, src);
+        }
         browser_projects
             .iter()
-            .filter_map(|(j, pid)| Some((overlap(span, visible[*j].2), (*pid)?)))
-            .filter(|(ov, _)| *ov > 0)
-            .max_by_key(|(ov, pid)| (*ov, Reverse(*pid)))
-            .map(|(_, pid)| pid)
+            .filter_map(|(j, pid)| {
+                let b = visible[*j].2;
+                Some((overlap(span, b), b.0, *j, (*pid)?))
+            })
+            .filter(|(ov, ..)| *ov >= MIN_INHERIT_OVERLAP_MS)
+            .max_by_key(|(ov, start, j, _)| (*ov, Reverse(*start), Reverse(*j)))
+            .map(|(.., pid)| pid)
             .or_else(|| by_rules(e, src))
     };
 
@@ -1153,6 +1165,206 @@ mod tests {
             .map(|p| (p.project_id, p.minutes))
             .collect();
         assert_eq!(m, vec![(Some(1), 0), (Some(2), 60)]);
+    }
+
+    fn project_minutes(i: &Pass2Input) -> Vec<(Option<i64>, i64)> {
+        i.project_summaries
+            .iter()
+            .map(|p| (p.project_id, p.minutes))
+            .collect()
+    }
+
+    #[test]
+    fn editor_window_keeps_its_rule_project_despite_a_skewed_browser_event() {
+        let s = store_with_projects();
+        insert_rule(&s, "main.rs", RuleKind::Title, RuleMode::Substring, 1).unwrap();
+        // A browser event (project 2) ends 80 ms after a 2-hour editor window starts.
+        ev(
+            &s,
+            "browser",
+            Some("firefox"),
+            Some("Docs"),
+            Some(2),
+            T0 - 30 * MIN,
+            Some(T0 + 80),
+            false,
+            false,
+        );
+        ev(
+            &s,
+            "shell",
+            Some("code"),
+            Some("main.rs - editor"),
+            None,
+            T0,
+            Some(T0 + 120 * MIN),
+            false,
+            false,
+        );
+        assert_eq!(
+            project_minutes(&build(&s)),
+            vec![(Some(1), 120), (Some(2), 0)]
+        );
+    }
+
+    #[test]
+    fn only_browser_shell_windows_inherit_a_browser_project() {
+        let s = store_with_projects();
+        // Fully overlapped by a project-2 browser event, but neither a manual
+        // entry nor a non-browser window inherits it.
+        ev(
+            &s,
+            "browser",
+            Some("firefox"),
+            Some("Docs"),
+            Some(2),
+            T0,
+            Some(T0 + 60 * MIN),
+            false,
+            false,
+        );
+        ev(
+            &s,
+            "shell",
+            Some("code"),
+            Some("a.rs"),
+            None,
+            T0,
+            Some(T0 + 30 * MIN),
+            false,
+            false,
+        );
+        ev(
+            &s,
+            "manual",
+            None,
+            Some("Call"),
+            None,
+            T0 + 30 * MIN,
+            Some(T0 + 40 * MIN),
+            false,
+            false,
+        );
+        assert_eq!(project_minutes(&build(&s)), vec![(Some(2), 0), (None, 40)]);
+    }
+
+    #[test]
+    fn browser_window_inherits_with_at_least_one_second_of_overlap() {
+        let s = store_with_projects();
+        ev(
+            &s,
+            "browser",
+            Some("firefox"),
+            Some("Docs"),
+            Some(2),
+            T0 - 10 * MIN,
+            Some(T0 + 1_000),
+            false,
+            false,
+        );
+        ev(
+            &s,
+            "shell",
+            Some("firefox"),
+            Some("Docs - Mozilla Firefox"),
+            None,
+            T0,
+            Some(T0 + 30 * MIN),
+            false,
+            false,
+        );
+        assert_eq!(project_minutes(&build(&s)), vec![(Some(2), 30)]);
+    }
+
+    #[test]
+    fn browser_window_with_under_a_second_of_overlap_falls_back_to_rules() {
+        let s = store_with_projects();
+        insert_rule(&s, "spec", RuleKind::Title, RuleMode::Substring, 1).unwrap();
+        ev(
+            &s,
+            "browser",
+            Some("firefox"),
+            Some("Docs"),
+            Some(2),
+            T0 - 10 * MIN,
+            Some(T0 + 500),
+            false,
+            false,
+        );
+        ev(
+            &s,
+            "shell",
+            Some("firefox"),
+            Some("Spec - Mozilla Firefox"),
+            None,
+            T0,
+            Some(T0 + 30 * MIN),
+            false,
+            false,
+        );
+        assert_eq!(
+            project_minutes(&build(&s)),
+            vec![(Some(1), 30), (Some(2), 0)]
+        );
+    }
+
+    #[test]
+    fn equal_overlaps_go_to_the_earliest_browser_event() {
+        let s = store_with_projects();
+        for (pid, start) in [(1, T0 + 20 * MIN), (2, T0 - 10 * MIN)] {
+            ev(
+                &s,
+                "browser",
+                Some("firefox"),
+                Some("Docs"),
+                Some(pid),
+                start,
+                Some(start + 20 * MIN),
+                false,
+                false,
+            );
+        }
+        // Overlaps both browser events by 10 minutes.
+        ev(
+            &s,
+            "shell",
+            Some("firefox"),
+            Some("w"),
+            None,
+            T0,
+            Some(T0 + 30 * MIN),
+            false,
+            false,
+        );
+        assert_eq!(
+            project_minutes(&build(&s)),
+            vec![(Some(1), 0), (Some(2), 30)]
+        );
+    }
+
+    #[test]
+    fn fixture_path_does_not_move_editor_time_to_a_skewed_browser_project() {
+        let day: FixtureDay = serde_json::from_value(serde_json::json!({
+            "day": "2026-03-02",
+            "tzOffsetMinutes": 0,
+            "sessions": [], "frames": [], "tasks": [],
+            "projects": [{"id": 1, "name": "Alpha"}, {"id": 2, "name": "Beta"}],
+            "events": [
+                {"source": "browser", "appId": "firefox", "title": "Docs", "url": null,
+                 "profile": null, "projectId": 2,
+                 "startedAtMs": 1_772_409_600_000_i64 + 3_600_000,
+                 "endedAtMs": 1_772_409_600_000_i64 + 7_200_080,
+                 "hidden": false, "hiddenReason": null, "afk": false},
+                {"source": "shell", "appId": "code", "title": "main.rs", "url": null,
+                 "profile": null, "projectId": null,
+                 "startedAtMs": 1_772_409_600_000_i64 + 7_200_000,
+                 "endedAtMs": 1_772_409_600_000_i64 + 14_400_000,
+                 "hidden": false, "hiddenReason": null, "afk": false}
+            ]
+        }))
+        .unwrap();
+        let i = Pass2Input::from_fixture(&day).unwrap();
+        assert_eq!(project_minutes(&i), vec![(Some(2), 0), (None, 120)]);
     }
 
     #[test]
