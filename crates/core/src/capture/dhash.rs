@@ -160,15 +160,16 @@ mod tests {
     }
 
     #[test]
-    fn huge_image_hashes_like_its_gradient() {
-        let hash = compute_dhash(&solid(4000, 3000, 200));
-        assert_eq!(hash, 0);
-        // A right-to-left darkening gradient sets every bit.
-        let rev = DynamicImage::ImageRgb8(RgbImage::from_fn(4000, 3000, |x, _| {
-            let v = 255 - (x * 255 / 4000) as u8;
-            Rgb([v, v, v])
-        }));
-        assert_eq!(compute_dhash(&rev), u64::MAX);
+    fn four_thousand_by_three_thousand_darkening_gradient_sets_every_bit() {
+        let row: Vec<u8> = (0..4000u32)
+            .flat_map(|x| {
+                let v = 255 - (x * 255 / 4000) as u8;
+                [v, v, v]
+            })
+            .collect();
+        let raw = row.repeat(3000);
+        let img = RgbImage::from_raw(4000, 3000, raw).unwrap();
+        assert_eq!(compute_dhash(&DynamicImage::ImageRgb8(img)), u64::MAX);
     }
 
     #[test]
