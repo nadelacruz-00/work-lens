@@ -3,7 +3,9 @@
 use std::future::Future;
 use std::pin::Pin;
 
+pub mod format;
 pub mod leak;
+pub mod rules;
 pub mod secret;
 pub mod store;
 pub mod time;
