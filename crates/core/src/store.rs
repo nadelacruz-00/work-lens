@@ -14,7 +14,7 @@ const BUSY_TIMEOUT_MS: u64 = 5000;
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     #[error(
-        "database schema {found} is newer than this WorkLens ({supported}); update WorkLens or restore worklens.db.bak-{{n}}"
+        "database schema {found} is newer than this WorkLens ({supported}); update WorkLens or restore a worklens.db.bak-* backup"
     )]
     SchemaTooNew { found: i64, supported: i64 },
     #[error("migration failed: {0}")]
@@ -297,7 +297,7 @@ mod tests {
         ));
         assert_eq!(
             err.to_string(),
-            "database schema 99 is newer than this WorkLens (1); update WorkLens or restore worklens.db.bak-{n}"
+            "database schema 99 is newer than this WorkLens (1); update WorkLens or restore a worklens.db.bak-* backup"
         );
         assert_eq!(std::fs::read(&path).unwrap(), before);
         assert!(!bak(&path, 99).exists());
