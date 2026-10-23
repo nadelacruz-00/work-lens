@@ -14,6 +14,16 @@ fn repo_fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures")
 }
 
+/// `path` relative to `root`, joined with `/` on every platform.
+fn relative(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap()
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 /// Every (file, line, phrase) under `dir`, skipping `private/` and the denylist itself.
 fn scan_tree(dir: &Path, denylist: &Denylist) -> Vec<String> {
     let mut found = Vec::new();
@@ -34,7 +44,12 @@ fn scan_tree(dir: &Path, denylist: &Denylist) -> Vec<String> {
             let bytes = fs::read(&path).unwrap();
             let text = String::from_utf8_lossy(&bytes);
             for hit in denylist.scan(&text) {
-                found.push(format!("{}:{}: {}", path.display(), hit.line, hit.phrase));
+                found.push(format!(
+                    "{}:{}: {}",
+                    relative(dir, &path),
+                    hit.line,
+                    hit.phrase
+                ));
             }
         }
     }
@@ -49,12 +64,12 @@ fn committed_denylist() -> Denylist {
 
 #[test]
 fn denylist_contains_the_canary() {
-    let canary_only = Denylist::parse(&entry_for(CANARY)).unwrap();
+    let canary_only = Denylist::parse(&entry_for(CANARY).unwrap()).unwrap();
     let committed = committed_denylist();
     assert!(
         !canary_only.scan(CANARY).is_empty() && !committed.scan(CANARY).is_empty(),
         "fixtures/denylist.txt must keep the canary entry {}",
-        entry_for(CANARY)
+        entry_for(CANARY).unwrap()
     );
 }
 
@@ -72,7 +87,7 @@ fn guard_fires_on_a_planted_canary_and_skips_private() {
 
     let hits = scan_tree(tmp.path(), &committed_denylist());
     assert_eq!(hits.len(), 1, "{hits:?}");
-    assert!(hits[0].contains("day1/events.json:1"), "{hits:?}");
+    assert!(hits[0].starts_with("day1/events.json:1"), "{hits:?}");
 }
 
 #[test]

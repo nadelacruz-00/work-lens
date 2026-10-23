@@ -1,7 +1,9 @@
 //! Leak guard for committed fixtures (plan D10).
 //!
-//! `fixtures/denylist.txt` must not itself reveal client names, so it stores
-//! `sha256:<hex>` digests of normalised strings. [`Denylist::scan`] hashes every
+//! `fixtures/denylist.txt` stores `sha256:<hex>` digests of normalised strings
+//! instead of names. This stops casual reading only: a name that someone
+//! already guesses can be confirmed by hashing it, so the digests are not
+//! secret. [`Denylist::scan`] hashes every
 //! word n-gram (up to [`MAX_WORDS`] words) and every host suffix found in a text
 //! and reports the ones that match.
 
@@ -34,14 +36,6 @@ pub struct Denylist {
     digests: HashSet<[u8; 32]>,
 }
 
-/// Lowercase, trim and collapse internal whitespace to single spaces.
-pub fn normalise(s: &str) -> String {
-    s.split_whitespace()
-        .map(str::to_lowercase)
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 fn digest(normalised: &str) -> [u8; 32] {
     Sha256::digest(normalised.as_bytes()).into()
 }
@@ -50,9 +44,30 @@ fn to_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Why a phrase cannot become a denylist entry.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum EntryError {
+    /// The phrase has no word characters.
+    #[error("phrase has no words to hash")]
+    Empty,
+    /// The phrase is longer than the scanner can match.
+    #[error(
+        "phrase has {words} words; shorten it to at most {MAX_WORDS} words or add several shorter entries"
+    )]
+    TooLong { words: usize },
+}
+
 /// The `sha256:<hex>` line for a phrase, as stored in `denylist.txt`.
-pub fn entry_for(phrase: &str) -> String {
-    format!("sha256:{}", to_hex(&digest(&normalise(phrase))))
+///
+/// The phrase goes through the same tokeniser as scanned text, so an entry
+/// matches exactly the text that yields the same words.
+pub fn entry_for(phrase: &str) -> Result<String, EntryError> {
+    let toks = tokens(phrase);
+    match toks.len() {
+        0 => Err(EntryError::Empty),
+        n if n > MAX_WORDS => Err(EntryError::TooLong { words: n }),
+        _ => Ok(format!("sha256:{}", to_hex(&digest(&toks.join(" "))))),
+    }
 }
 
 fn parse_hex32(hex: &str) -> Option<[u8; 32]> {
@@ -66,19 +81,49 @@ fn parse_hex32(hex: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-/// Split a line into lowercase word tokens. Dots, hyphens and underscores stay
-/// inside a token so hosts survive (`jira.acme.example`); they are trimmed from
-/// token ends so sentence punctuation does not stick.
+/// Decode `%XX` escapes; malformed sequences are left as they are.
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let decoded = (bytes[i] == b'%')
+            .then(|| bytes.get(i + 1..i + 3))
+            .flatten()
+            .and_then(|h| std::str::from_utf8(h).ok())
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        match decoded {
+            Some(b) => {
+                out.push(b);
+                i += 3;
+            }
+            None => {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+const JOINERS: [char; 3] = ['.', '-', '_'];
+
+/// Split a line into lowercase word tokens after percent-decoding. Dots,
+/// hyphens and underscores stay inside a token so hosts survive
+/// (`jira.acme.example`); they are trimmed from token ends so sentence
+/// punctuation does not stick. `@` separates tokens (`jane@acme.com`).
 fn tokens(line: &str) -> Vec<String> {
-    line.split(|c: char| !(c.is_alphanumeric() || matches!(c, '.' | '-' | '_')))
-        .map(|t| t.trim_matches(|c| matches!(c, '.' | '-' | '_')))
+    percent_decode(line)
+        .split(|c: char| !(c.is_alphanumeric() || JOINERS.contains(&c)))
+        .map(|t| t.trim_matches(|c| JOINERS.contains(&c)))
         .filter(|t| !t.is_empty())
         .map(str::to_lowercase)
         .collect()
 }
 
-/// Every phrase worth checking in one line: word n-grams up to [`MAX_WORDS`]
-/// and, for dotted tokens, each parent domain (`a.b.c` → `b.c`).
+/// Every phrase worth checking in one line: word n-grams up to [`MAX_WORDS`],
+/// each parent domain of a dotted token (`a.b.c` → `b.c`), and, for tokens
+/// joined by `.`, `-` or `_`, n-grams over their parts (`acme-corp` → `acme corp`).
 fn candidates(line: &str) -> Vec<String> {
     let toks = tokens(line);
     let mut out = Vec::new();
@@ -93,6 +138,17 @@ fn candidates(line: &str) -> Vec<String> {
                 out.push(parent.to_string());
             }
             rest = parent;
+        }
+        let parts: Vec<&str> = toks[start]
+            .split(|c| JOINERS.contains(&c))
+            .filter(|p| !p.is_empty())
+            .collect();
+        if parts.len() > 1 {
+            for from in 0..parts.len() {
+                for len in 1..=MAX_WORDS.min(parts.len() - from) {
+                    out.push(parts[from..from + len].join(" "));
+                }
+            }
         }
     }
     out
@@ -152,19 +208,17 @@ mod tests {
     use super::*;
 
     fn list(phrases: &[&str]) -> Denylist {
-        let text: String = phrases.iter().map(|p| entry_for(p) + "\n").collect();
+        let text: String = phrases
+            .iter()
+            .map(|p| entry_for(p).unwrap() + "\n")
+            .collect();
         Denylist::parse(&text).unwrap()
-    }
-
-    #[test]
-    fn normalise_lowercases_trims_and_collapses_whitespace() {
-        assert_eq!(normalise("  Acme \t  CORP\n"), "acme corp");
     }
 
     #[test]
     fn entry_is_sha256_of_the_normalised_phrase() {
         assert_eq!(
-            entry_for(" Acme  Corp "),
+            entry_for(" Acme  Corp ").unwrap(),
             format!("sha256:{}", hex_sha256("acme corp"))
         );
     }
@@ -178,13 +232,17 @@ mod tests {
 
     #[test]
     fn parse_skips_comments_and_blank_lines() {
-        let text = format!("# clients\n\n{}\n  {}  \n", entry_for("a"), entry_for("b"));
+        let text = format!(
+            "# clients\n\n{}\n  {}  \n",
+            entry_for("a").unwrap(),
+            entry_for("b").unwrap()
+        );
         assert_eq!(Denylist::parse(&text).unwrap().len(), 2);
     }
 
     #[test]
     fn parse_rejects_a_plaintext_line_with_its_line_number() {
-        let text = format!("{}\nAcme Corp\n", entry_for("a"));
+        let text = format!("{}\nAcme Corp\n", entry_for("a").unwrap());
         let err = Denylist::parse(&text).unwrap_err();
         assert_eq!(err.line, 2);
     }
@@ -224,6 +282,49 @@ mod tests {
     #[test]
     fn scan_ignores_partial_word_matches() {
         assert!(list(&["acme"]).scan("Acmeville and acmes").is_empty());
+    }
+
+    #[test]
+    fn scan_finds_names_next_to_punctuation() {
+        assert_eq!(
+            list(&["Mel & Irene"])
+                .scan("Weekly call with Mel & Irene")
+                .len(),
+            1
+        );
+        assert_eq!(
+            list(&["Acme Inc."])
+                .scan("Invoice for Acme Inc. sent")
+                .len(),
+            1
+        );
+        assert_eq!(list(&["O'Brien"]).scan("Notes from O'Brien").len(), 1);
+    }
+
+    #[test]
+    fn scan_finds_names_inside_hosts_emails_and_identifiers() {
+        let acme = list(&["acme"]);
+        assert_eq!(acme.scan("https://acme.atlassian.net/x").len(), 1);
+        assert_eq!(acme.scan("jane@acme.com").len(), 1);
+        assert_eq!(acme.scan("acme-prod deploy").len(), 1);
+        assert_eq!(list(&["acme corp"]).scan("acme-corp repo").len(), 1);
+        assert_eq!(list(&["jane doe"]).scan("jane.doe@example.org").len(), 1);
+    }
+
+    #[test]
+    fn scan_percent_decodes_before_matching() {
+        let hits = list(&["hola mexico"]).scan("https://x.example/?q=Hola%20Mexico");
+        assert_eq!(hits.len(), 1);
+        assert!(list(&["acme"]).scan("100%zz and %2").is_empty());
+    }
+
+    #[test]
+    fn entry_for_rejects_empty_and_too_long_phrases() {
+        assert!(entry_for("   ").is_err());
+        assert!(entry_for("&").is_err());
+        let err = entry_for("one two three four five").unwrap_err();
+        assert!(err.to_string().contains("at most 4 words"), "{err}");
+        assert!(entry_for("one two three four").is_ok());
     }
 
     #[test]

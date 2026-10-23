@@ -2,7 +2,7 @@ use clap::Parser;
 
 /// WorkLens command-line tools.
 #[derive(Debug, Parser)]
-#[command(name = "worklens", version, about)]
+#[command(name = "worklens", version, about, arg_required_else_help = true)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
@@ -21,7 +21,13 @@ enum Command {
 fn main() {
     match Cli::parse().command {
         Some(Command::DenylistHash { phrase }) => {
-            println!("{}", worklens_core::leak::entry_for(&phrase.join(" ")));
+            match worklens_core::leak::entry_for(&phrase.join(" ")) {
+                Ok(line) => println!("{line}"),
+                Err(err) => {
+                    eprintln!("worklens: {err}");
+                    std::process::exit(2);
+                }
+            }
         }
         None => {}
     }

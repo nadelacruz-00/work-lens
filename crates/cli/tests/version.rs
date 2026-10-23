@@ -23,3 +23,14 @@ fn unknown_command_exits_with_usage_error() {
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert!(stderr.contains("no-such-command"), "stderr: {stderr}");
 }
+
+#[test]
+fn bare_invocation_prints_help_and_exits_2() {
+    let out = Command::new(env!("CARGO_BIN_EXE_worklens"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let text =
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    assert!(text.contains("Usage"), "output: {text}");
+}
