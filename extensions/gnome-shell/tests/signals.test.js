@@ -1,5 +1,7 @@
 import {describe, it, assert} from './harness.js';
-import {focusPayload, idleTransition} from '../lib/signals.js';
+import {
+    focusPayload, idleTransition, idleThresholdMs, infoJson, lockState, lockTransition, shouldEmitFocus,
+} from '../lib/signals.js';
 
 describe('focusPayload', () => {
     const base = {wmClass: 'firefox', title: 'Docs', pid: 42, windowId: 7, hiddenApps: [], now: 1700000000000};
@@ -17,9 +19,15 @@ describe('focusPayload', () => {
         assert.equal(o.hidden, true);
         assert.equal(o.wmClass, null);
     });
-    it('no focused window yields nulls and hidden false', () => {
+    it('no focused window fails closed: nulls and hidden true', () => {
         const o = JSON.parse(focusPayload({...base, wmClass: null, title: null, pid: null, windowId: null}));
-        assert.deepEqual(o, {wmClass: null, title: null, pid: null, windowId: null, hidden: false, ts: 1700000000000});
+        assert.deepEqual(o, {wmClass: null, title: null, pid: null, windowId: null, hidden: true, ts: 1700000000000});
+    });
+    it('a window without a class fails closed even when it has a title', () => {
+        for (const wmClass of [null, undefined, '']) {
+            const o = JSON.parse(focusPayload({...base, wmClass}));
+            assert.deepEqual(o, {wmClass: null, title: null, pid: null, windowId: null, hidden: true, ts: 1700000000000});
+        }
     });
 });
 
@@ -37,5 +45,67 @@ describe('idleTransition', () => {
     it('activity after idle -> Active', () => {
         assert.equal(idleTransition(true, 0, T), 'Active');
         assert.equal(idleTransition(true, 299999, T), 'Active');
+    });
+});
+
+describe('idleThresholdMs', () => {
+    it('converts minutes to milliseconds', () => {
+        assert.equal(idleThresholdMs(5), 300000);
+        assert.equal(idleThresholdMs(1), 60000);
+        assert.equal(idleThresholdMs(30), 1800000);
+    });
+    it('clamps to 1..=30 minutes', () => {
+        assert.equal(idleThresholdMs(0), 60000);
+        assert.equal(idleThresholdMs(31), 1800000);
+    });
+    it('falls back to 5 minutes for non-integers', () => {
+        assert.equal(idleThresholdMs(NaN), 300000);
+        assert.equal(idleThresholdMs(undefined), 300000);
+        assert.equal(idleThresholdMs(2.5), 300000);
+    });
+});
+
+describe('infoJson', () => {
+    it('reports version-name and interface 1', () => {
+        assert.equal(infoJson('0.1.0'), '{"version":"0.1.0","interface":1}');
+    });
+});
+
+describe('lockState / lockTransition', () => {
+    it('locked when either the session mode or the shield says so', () => {
+        assert.equal(lockState({sessionLocked: false, shieldLocked: false}), false);
+        assert.equal(lockState({sessionLocked: true, shieldLocked: false}), true);
+        assert.equal(lockState({sessionLocked: false, shieldLocked: true}), true);
+        assert.equal(lockState({sessionLocked: false, shieldLocked: undefined}), false);
+    });
+    it('emits only on edges', () => {
+        assert.equal(lockTransition(false, true), 'Locked');
+        assert.equal(lockTransition(true, false), 'Unlocked');
+        assert.equal(lockTransition(true, true), null);
+        assert.equal(lockTransition(false, false), null);
+    });
+});
+
+describe('shouldEmitFocus', () => {
+    const a = focusPayload({wmClass: 'firefox', title: 'A', pid: 1, windowId: 2, hiddenApps: [], now: 1});
+    const aLater = focusPayload({wmClass: 'firefox', title: 'A', pid: 1, windowId: 2, hiddenApps: [], now: 99});
+    const b = focusPayload({wmClass: 'firefox', title: 'B', pid: 1, windowId: 2, hiddenApps: [], now: 99});
+    it('emits the first payload', () => {
+        assert.equal(shouldEmitFocus(null, a, false), true);
+    });
+    it('suppresses a payload that differs only in ts', () => {
+        assert.equal(shouldEmitFocus(a, aLater, false), false);
+    });
+    it('emits when any identity field changes', () => {
+        assert.equal(shouldEmitFocus(a, b, false), true);
+    });
+    it('never emits while locked', () => {
+        assert.equal(shouldEmitFocus(null, a, true), false);
+        assert.equal(shouldEmitFocus(a, b, true), false);
+    });
+    it('two hidden payloads are the same focus', () => {
+        const h1 = focusPayload({wmClass: 'x', title: 'one', pid: 1, windowId: 1, hiddenApps: ['x'], now: 1});
+        const h2 = focusPayload({wmClass: 'y', title: 'two', pid: 2, windowId: 2, hiddenApps: ['y'], now: 2});
+        assert.equal(shouldEmitFocus(h1, h2, false), false);
     });
 });

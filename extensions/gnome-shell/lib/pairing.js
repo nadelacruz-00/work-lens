@@ -10,8 +10,21 @@ export function constantTimeEqual(a, b) {
     return diff === 0;
 }
 
+/** The pair file, `~/.local/share/gnome-shell/worklens/pair`, for a home directory. */
+export function pairFilePath(homeDir) {
+    return `${homeDir.replace(/\/+$/, '')}/.local/share/gnome-shell/worklens/pair`;
+}
+
+/** Pair file contents as compared against tokens: trailing whitespace trimmed. */
+export function normalizePairFile(text) {
+    if (text === null || text === undefined)
+        return null;
+    return text.replace(/\s+$/, '');
+}
+
 export class PairingState {
     #bound = null;
+    #token = null;
 
     /**
      * @param {string} token token supplied by the caller
@@ -32,6 +45,7 @@ export class PairingState {
         if (!token || !constantTimeEqual(token, expected))
             return {ok: false, error: 'AccessDenied'};
         this.#bound = senderUniqueName;
+        this.#token = token;
         return {ok: true};
     }
 
@@ -39,9 +53,23 @@ export class PairingState {
         return this.#bound !== null && sender === this.#bound;
     }
 
-    /** Call when a bus name vanishes. */
+    /** The bound sender, presenting the token it paired with. */
+    isAuthorized(token, sender) {
+        if (!this.isAllowed(sender) || typeof token !== 'string' || token === '')
+            return false;
+        return constantTimeEqual(token, this.#token);
+    }
+
+    /**
+     * Call when a bus name vanishes.
+     *
+     * @returns {boolean} true when the bound caller was released.
+     */
     release(sender) {
-        if (sender === this.#bound)
-            this.#bound = null;
+        if (this.#bound === null || sender !== this.#bound)
+            return false;
+        this.#bound = null;
+        this.#token = null;
+        return true;
     }
 }

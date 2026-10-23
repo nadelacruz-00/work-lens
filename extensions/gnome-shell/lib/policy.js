@@ -4,13 +4,35 @@ export const OWN_APP_ID = 'com.nadelacruz.worklens';
 export const TRAY_STATES = ['idle', 'recording', 'paused', 'degraded'];
 export const MENU_ACTIONS = ['pause_resume', 'stop_summarize', 'open', 'quit'];
 
+export const BUS_NAME = 'org.gnome.Shell.Extensions.WorkLens';
+export const OBJECT_PATH = '/org/gnome/Shell/Extensions/WorkLens';
+export const INTERFACE_NAME = 'org.gnome.Shell.Extensions.WorkLens';
+export const INTERFACE_VERSION = 1;
+
 export const SCALE_MIN = 10;
 export const SCALE_MAX = 100;
 export const QUALITY_MIN = 30;
 export const QUALITY_MAX = 95;
 
-/** True when the app must never be captured or reported (own app is always hidden). */
+export const PICK_TIMEOUT_SECONDS = 30;
+
+/** Panel state before the app has called SetStatus (or after it left the bus). */
+export const DEFAULT_STATUS = Object.freeze({state: 'idle', label: 'WorkLens is not running'});
+
+const STATE_LABELS = {idle: 'Idle', recording: 'Recording', paused: 'Paused', degraded: 'Degraded'};
+
+/** @returns {string} the D-Bus error name for an error such as 'NoFocus'. */
+export function dbusErrorName(name) {
+    return `${INTERFACE_NAME}.Error.${name}`;
+}
+
+/**
+ * True when the app must never be captured or reported. Fails closed: a window
+ * without a class is hidden, and the own app is always hidden.
+ */
 export function isHidden(wmClass, hiddenApps) {
+    if (typeof wmClass !== 'string' || wmClass === '')
+        return true;
     return wmClass === OWN_APP_ID || (hiddenApps ?? []).includes(wmClass);
 }
 
@@ -34,4 +56,77 @@ export function validateCaptureArgs(scale, quality) {
     if (!Number.isInteger(quality) || quality < QUALITY_MIN || quality > QUALITY_MAX)
         return `jpeg_quality must be ${QUALITY_MIN}..=${QUALITY_MAX}`;
     return null;
+}
+
+/**
+ * Full CaptureFocused gate, in order: caller, arguments, focus/hidden/lock.
+ *
+ * @returns {{ok: true}|{ok: false, error: string, message: string}}
+ */
+export function capturePlan({authorized, scale, quality, focusWindow, wmClass, hiddenApps, locked}) {
+    if (!authorized)
+        return {ok: false, error: 'AccessDenied', message: 'caller is not paired'};
+    const bad = validateCaptureArgs(scale, quality);
+    if (bad !== null)
+        return {ok: false, error: 'BadArgs', message: bad};
+    const decision = captureDecision({focusWindow, wmClass, hiddenApps, locked});
+    if (decision === 'NoFocus')
+        return {ok: false, error: 'NoFocus', message: 'no focused window'};
+    if (decision === 'NoCapture')
+        return {ok: false, error: 'NoCapture', message: 'focused window may not be captured'};
+    return {ok: true};
+}
+
+/** SetStatus gate. @returns {{ok: true}|{ok: false, error: string, message: string}} */
+export function statusDecision({authorized, state}) {
+    if (!authorized)
+        return {ok: false, error: 'AccessDenied', message: 'caller is not paired'};
+    if (!TRAY_STATES.includes(state))
+        return {ok: false, error: 'BadArgs', message: `state must be one of ${TRAY_STATES.join(', ')}`};
+    return {ok: true};
+}
+
+/**
+ * PickWindow: whether a newly focused window ends the pick.
+ *
+ * @returns {string|null} the class to return, or null to keep waiting.
+ */
+export function pickCandidate(wmClass) {
+    if (typeof wmClass !== 'string' || wmClass === '' || wmClass === OWN_APP_ID)
+        return null;
+    return wmClass;
+}
+
+/** Output size for a capture scaled to `scalePercent` of the source pixels. */
+export function scaledSize(width, height, scalePercent) {
+    return {
+        width: Math.max(1, Math.round(width * scalePercent / 100)),
+        height: Math.max(1, Math.round(height * scalePercent / 100)),
+    };
+}
+
+/**
+ * Cursor position in window-texture pixels, or null when the pointer is not
+ * over the window. Pointer and rect are in logical (stage) pixels; the hotspot
+ * is in sprite pixels.
+ */
+export function cursorOffset({pointerX, pointerY, hotX, hotY, rectX, rectY, rectWidth, rectHeight, bufferScale}) {
+    const dx = pointerX - rectX;
+    const dy = pointerY - rectY;
+    if (dx < 0 || dy < 0 || dx >= rectWidth || dy >= rectHeight)
+        return null;
+    return {
+        x: Math.round(dx * bufferScale - hotX),
+        y: Math.round(dy * bufferScale - hotY),
+    };
+}
+
+/** What the panel button shows for a SetStatus state and label. */
+export function trayModel(state, label) {
+    const s = TRAY_STATES.includes(state) ? state : 'degraded';
+    return {
+        iconName: `worklens-${s}-symbolic`,
+        label: label ? label : STATE_LABELS[s],
+        pauseLabel: s === 'paused' ? 'Resume' : 'Pause',
+    };
 }

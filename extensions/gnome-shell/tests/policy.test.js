@@ -1,5 +1,9 @@
 import {describe, it, assert} from './harness.js';
-import {captureDecision, validateCaptureArgs, TRAY_STATES, MENU_ACTIONS, OWN_APP_ID} from '../lib/policy.js';
+import {
+    captureDecision, validateCaptureArgs, TRAY_STATES, MENU_ACTIONS, OWN_APP_ID, isHidden,
+    BUS_NAME, OBJECT_PATH, INTERFACE_NAME, INTERFACE_VERSION, dbusErrorName, capturePlan, statusDecision,
+    pickCandidate, PICK_TIMEOUT_SECONDS, scaledSize, cursorOffset, trayModel, DEFAULT_STATUS,
+} from '../lib/policy.js';
 
 const win = {};
 const base = {focusWindow: win, wmClass: 'firefox', hiddenApps: [], locked: false};
@@ -23,6 +27,24 @@ describe('captureDecision', () => {
     });
     it('locked is NoCapture', () => {
         assert.equal(captureDecision({...base, locked: true}), 'NoCapture');
+    });
+    it('a focused window without a class fails closed', () => {
+        assert.equal(captureDecision({...base, wmClass: null}), 'NoCapture');
+        assert.equal(captureDecision({...base, wmClass: undefined}), 'NoCapture');
+        assert.equal(captureDecision({...base, wmClass: ''}), 'NoCapture');
+    });
+});
+
+describe('isHidden', () => {
+    it('missing class is hidden', () => {
+        assert.equal(isHidden(null, []), true);
+        assert.equal(isHidden(undefined, []), true);
+        assert.equal(isHidden('', []), true);
+    });
+    it('normal class is visible unless listed', () => {
+        assert.equal(isHidden('firefox', []), false);
+        assert.equal(isHidden('firefox', null), false);
+        assert.equal(isHidden('firefox', ['firefox']), true);
     });
 });
 
@@ -49,5 +71,120 @@ describe('constants', () => {
     it('tray states and menu actions', () => {
         assert.deepEqual(TRAY_STATES, ['idle', 'recording', 'paused', 'degraded']);
         assert.deepEqual(MENU_ACTIONS, ['pause_resume', 'stop_summarize', 'open', 'quit']);
+    });
+});
+
+describe('D-Bus names', () => {
+    it('match the global constraints', () => {
+        assert.equal(BUS_NAME, 'org.gnome.Shell.Extensions.WorkLens');
+        assert.equal(OBJECT_PATH, '/org/gnome/Shell/Extensions/WorkLens');
+        assert.equal(INTERFACE_NAME, 'org.gnome.Shell.Extensions.WorkLens');
+        assert.equal(INTERFACE_VERSION, 1);
+    });
+    it('maps error names onto the interface error namespace', () => {
+        for (const n of ['NoFocus', 'NoCapture', 'AccessDenied', 'BadArgs', 'Timeout'])
+            assert.equal(dbusErrorName(n), `org.gnome.Shell.Extensions.WorkLens.Error.${n}`);
+    });
+});
+
+describe('capturePlan', () => {
+    const ok = {authorized: true, scale: 60, quality: 70, focusWindow: win, wmClass: 'firefox', hiddenApps: [], locked: false};
+    it('ok when everything checks out', () => {
+        assert.deepEqual(capturePlan(ok), {ok: true});
+    });
+    it('AccessDenied comes before every other check', () => {
+        const r = capturePlan({...ok, authorized: false, scale: 1, focusWindow: null, locked: true});
+        assert.equal(r.ok, false);
+        assert.equal(r.error, 'AccessDenied');
+    });
+    it('BadArgs comes before focus and hidden checks', () => {
+        const r = capturePlan({...ok, quality: 99, focusWindow: null});
+        assert.equal(r.error, 'BadArgs');
+        assert.ok(r.message.includes('jpeg_quality'));
+    });
+    it('passes captureDecision errors through', () => {
+        assert.equal(capturePlan({...ok, focusWindow: null}).error, 'NoFocus');
+        assert.equal(capturePlan({...ok, locked: true}).error, 'NoCapture');
+        assert.equal(capturePlan({...ok, wmClass: ''}).error, 'NoCapture');
+        assert.equal(capturePlan({...ok, hiddenApps: ['firefox']}).error, 'NoCapture');
+    });
+});
+
+describe('statusDecision', () => {
+    it('AccessDenied for an unauthorised caller, even with a valid state', () => {
+        assert.equal(statusDecision({authorized: false, state: 'idle'}).error, 'AccessDenied');
+    });
+    it('BadArgs for an unknown state', () => {
+        assert.equal(statusDecision({authorized: true, state: 'sleeping'}).error, 'BadArgs');
+    });
+    it('ok for every tray state', () => {
+        for (const state of TRAY_STATES)
+            assert.deepEqual(statusDecision({authorized: true, state}), {ok: true});
+    });
+});
+
+describe('pickCandidate', () => {
+    it('returns the class of an ordinary window', () => {
+        assert.equal(pickCandidate('firefox'), 'firefox');
+    });
+    it('ignores windows without a class and WorkLens itself', () => {
+        assert.equal(pickCandidate(null), null);
+        assert.equal(pickCandidate(undefined), null);
+        assert.equal(pickCandidate(''), null);
+        assert.equal(pickCandidate(OWN_APP_ID), null);
+    });
+    it('times out after 30 s', () => {
+        assert.equal(PICK_TIMEOUT_SECONDS, 30);
+    });
+});
+
+describe('scaledSize', () => {
+    it('scales by percent, rounding', () => {
+        assert.deepEqual(scaledSize(1920, 1080, 60), {width: 1152, height: 648});
+        assert.deepEqual(scaledSize(1001, 333, 50), {width: 501, height: 167});
+    });
+    it('100 percent is the identity', () => {
+        assert.deepEqual(scaledSize(800, 600, 100), {width: 800, height: 600});
+    });
+    it('never returns a zero dimension', () => {
+        assert.deepEqual(scaledSize(3, 1, 10), {width: 1, height: 1});
+    });
+});
+
+describe('cursorOffset', () => {
+    const r = {rectX: 100, rectY: 50, rectWidth: 400, rectHeight: 300, hotX: 2, hotY: 3, bufferScale: 1};
+    it('null when the pointer is outside the window', () => {
+        assert.equal(cursorOffset({...r, pointerX: 99, pointerY: 60}), null);
+        assert.equal(cursorOffset({...r, pointerX: 500, pointerY: 60}), null);
+        assert.equal(cursorOffset({...r, pointerX: 150, pointerY: 350}), null);
+    });
+    it('window-relative texture pixels minus the hotspot', () => {
+        assert.deepEqual(cursorOffset({...r, pointerX: 150, pointerY: 60}), {x: 48, y: 7});
+    });
+    it('applies the buffer scale to the window-relative position', () => {
+        assert.deepEqual(cursorOffset({...r, bufferScale: 2, pointerX: 150, pointerY: 60}), {x: 98, y: 17});
+    });
+});
+
+describe('trayModel', () => {
+    it('one symbolic icon per state', () => {
+        for (const state of TRAY_STATES)
+            assert.equal(trayModel(state, 'x').iconName, `worklens-${state}-symbolic`);
+    });
+    it('Pause unless paused', () => {
+        assert.equal(trayModel('recording', '').pauseLabel, 'Pause');
+        assert.equal(trayModel('idle', '').pauseLabel, 'Pause');
+        assert.equal(trayModel('paused', '').pauseLabel, 'Resume');
+    });
+    it('uses the label when given, a per-state default otherwise', () => {
+        assert.equal(trayModel('recording', 'Recording - 2h 10m').label, 'Recording - 2h 10m');
+        assert.equal(trayModel('paused', '').label, 'Paused');
+        assert.equal(trayModel('degraded', null).label, 'Degraded');
+    });
+    it('an unknown state renders as degraded', () => {
+        assert.equal(trayModel('bogus', '').iconName, 'worklens-degraded-symbolic');
+    });
+    it('default status before the app connects', () => {
+        assert.deepEqual(DEFAULT_STATUS, {state: 'idle', label: 'WorkLens is not running'});
     });
 });

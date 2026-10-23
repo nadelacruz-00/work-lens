@@ -1,5 +1,5 @@
 import {describe, it, assert} from './harness.js';
-import {PairingState} from '../lib/pairing.js';
+import {PairingState, pairFilePath, normalizePairFile} from '../lib/pairing.js';
 
 const TOKEN = 'a'.repeat(64);
 const file = content => () => content;
@@ -68,5 +68,59 @@ describe('PairingState', () => {
     it('nothing is allowed before pairing', () => {
         assert.ok(!new PairingState().isAllowed(':1.5'));
         assert.ok(!new PairingState().isAllowed(null));
+    });
+});
+
+describe('PairingState.isAuthorized', () => {
+    it('requires the bound sender and the paired token', () => {
+        const p = new PairingState();
+        p.pair(TOKEN, ':1.5', file(TOKEN));
+        assert.equal(p.isAuthorized(TOKEN, ':1.5'), true);
+        assert.equal(p.isAuthorized(TOKEN, ':1.6'), false);
+        assert.equal(p.isAuthorized('b'.repeat(64), ':1.5'), false);
+        assert.equal(p.isAuthorized('', ':1.5'), false);
+        assert.equal(p.isAuthorized(undefined, ':1.5'), false);
+    });
+    it('nothing is authorised before pairing', () => {
+        assert.equal(new PairingState().isAuthorized(TOKEN, ':1.5'), false);
+    });
+    it('follows a re-pair to the new sender', () => {
+        const p = new PairingState();
+        p.pair(TOKEN, ':1.5', file(TOKEN));
+        p.pair(TOKEN, ':1.9', file(TOKEN));
+        assert.equal(p.isAuthorized(TOKEN, ':1.5'), false);
+        assert.equal(p.isAuthorized(TOKEN, ':1.9'), true);
+    });
+    it('is revoked by release', () => {
+        const p = new PairingState();
+        p.pair(TOKEN, ':1.5', file(TOKEN));
+        p.release(':1.5');
+        assert.equal(p.isAuthorized(TOKEN, ':1.5'), false);
+    });
+});
+
+describe('PairingState.release return value', () => {
+    it('true only when the bound sender was released', () => {
+        const p = new PairingState();
+        p.pair(TOKEN, ':1.5', file(TOKEN));
+        assert.equal(p.release(':1.6'), false);
+        assert.equal(p.release(':1.5'), true);
+        assert.equal(p.release(':1.5'), false);
+    });
+});
+
+describe('pair file', () => {
+    it('lives under ~/.local/share/gnome-shell/worklens/pair', () => {
+        assert.equal(pairFilePath('/home/u'), '/home/u/.local/share/gnome-shell/worklens/pair');
+        assert.equal(pairFilePath('/home/u/'), '/home/u/.local/share/gnome-shell/worklens/pair');
+    });
+    it('trims trailing whitespace only', () => {
+        assert.equal(normalizePairFile(`${TOKEN}\n`), TOKEN);
+        assert.equal(normalizePairFile(`${TOKEN} \r\n\t`), TOKEN);
+        assert.equal(normalizePairFile(TOKEN), TOKEN);
+        assert.equal(normalizePairFile(` ${TOKEN}`), ` ${TOKEN}`);
+    });
+    it('null stays null', () => {
+        assert.equal(normalizePairFile(null), null);
     });
 });
