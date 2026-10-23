@@ -31,8 +31,8 @@
 //! (`test-util`), whose sleeps complete only when the test advances the
 //! shared `FakeClock`. The gate reads the same clock, so one call moves timer
 //! and gate time together and no test sleeps for real. Timers are tasks
-//! spawned with `tokio::spawn`, so `on_focus` must run inside a tokio
-//! runtime.
+//! spawned on the current tokio runtime; called outside one, `on_focus` logs
+//! an error and schedules nothing (it never panics).
 //!
 //! # Locking protocol (spec 4b)
 //!
@@ -251,7 +251,7 @@ impl CapturePolicy {
     /// A focus was decided and its row written (`event_id`). Cancels any
     /// pending capture of the previous event; schedules the settle capture
     /// only on Allow. Call with the session mutex held; `shared` is that
-    /// mutex.
+    /// mutex. Outside a tokio runtime nothing is scheduled (logged at error).
     pub fn on_focus<H: CaptureHost>(
         &mut self,
         shared: &Arc<Mutex<H>>,
@@ -268,8 +268,12 @@ impl CapturePolicy {
         if !allow || self.session_full() {
             return;
         }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            tracing::error!(event_id, "no tokio runtime: capture not scheduled");
+            return;
+        };
         let token = self.new_token();
-        let timer = tokio::spawn(run_timer(
+        let timer = runtime.spawn(run_timer(
             Arc::downgrade(shared),
             self.sleeper.clone(),
             self.capturer.clone(),

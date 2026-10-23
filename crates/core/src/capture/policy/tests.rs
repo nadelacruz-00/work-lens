@@ -818,3 +818,17 @@ async fn tick_reaching_the_lock_after_its_event_closed_stops_before_capturing() 
         Begin::Capture
     );
 }
+
+/// Without a tokio runtime `on_focus` cannot spawn its timer: it logs an
+/// error and schedules nothing instead of panicking.
+#[test]
+fn on_focus_outside_a_runtime_schedules_nothing_and_does_not_panic() {
+    let h = harness();
+    let mut guard = h.shared.try_lock().unwrap();
+    let st = &mut *guard;
+    let d = st.gate.decide(&win("code", "a.rs", 1, T0), true);
+    assert!(matches!(d, GateDecision::Allow { .. }));
+    st.policy.on_focus(&h.shared, 1, d);
+    assert_eq!(st.policy.open_event(), None);
+    assert_eq!(h.timer.armed(), 0);
+}
