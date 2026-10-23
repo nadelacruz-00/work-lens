@@ -745,7 +745,7 @@ impl Platform for GnomePlatform {
         Box::pin(async move {
             validate(&req)?;
             let shared = &self.shared;
-            let jpeg = shared
+            let (jpeg, captured_at_ms) = shared
                 .authorized(true, |s| async move {
                     let args: wire::CaptureArgs<'_> = (
                         s.token.expose().as_str(),
@@ -753,9 +753,14 @@ impl Platform for GnomePlatform {
                         req.scale_percent,
                         req.jpeg_quality,
                     );
+                    // The request time: the extension grabs the pixels as
+                    // soon as the call arrives, then encodes, so the reply
+                    // can come well after the frame was taken.
+                    let requested_at = now_ms();
                     shared
                         .call::<wire::CaptureReply>(&s.owner, method::CAPTURE_FOCUSED, &args)
                         .await
+                        .map(|jpeg| (jpeg, requested_at))
                 })
                 .await?;
             if jpeg.is_empty() {
@@ -765,7 +770,7 @@ impl Platform for GnomePlatform {
             }
             Ok(CapturedFrame {
                 jpeg,
-                captured_at_ms: now_ms(),
+                captured_at_ms,
             })
         })
     }

@@ -144,6 +144,34 @@ async fn pair_then_capture_returns_the_fakes_jpeg() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn captured_at_is_the_request_time_not_the_reply_time() {
+    let env = env_or_skip!();
+    let mut opts = env.opts();
+    opts.capture_delay = Some(Duration::from_millis(600));
+    let _fake = FakeExtension::start(env.bus.address(), opts).await.unwrap();
+    let p = env.connect().await;
+
+    let now = || {
+        i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap()
+    };
+    let before = now();
+    let frame = p.capture_focused(CaptureRequest::default()).await.unwrap();
+    let after = now();
+    assert!(after - before >= 600, "the fake held the reply");
+    assert!(
+        frame.captured_at_ms >= before && frame.captured_at_ms < before + 300,
+        "stamped {} ms after the request",
+        frame.captured_at_ms - before
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_second_connection_is_denied_capture() {
     let env = env_or_skip!();
     let fake = env.fake().await;

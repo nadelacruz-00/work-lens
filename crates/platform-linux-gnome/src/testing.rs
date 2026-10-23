@@ -184,6 +184,8 @@ pub struct FakeOptions {
     pub focus_json: Option<String>,
     /// Hold every `Pair` reply this long.
     pub pair_delay: Option<Duration>,
+    /// Hold every successful `CaptureFocused` reply this long.
+    pub capture_delay: Option<Duration>,
     /// Let a later `replace_existing` fake take the WorkLens name over (this
     /// fake then waits in the name's queue and gets it back on release).
     pub allow_replacement: bool,
@@ -214,6 +216,7 @@ impl FakeOptions {
             locked: false,
             focus_json: None,
             pair_delay: None,
+            capture_delay: None,
             allow_replacement: false,
             replace_existing: false,
         }
@@ -359,21 +362,27 @@ impl FakeIface {
         #[zbus(header)] hdr: Header<'_>,
     ) -> Result<Vec<u8>, FakeError> {
         let sender = sender_of(&hdr);
-        let mut st = lock(&self.state);
-        st.calls.push(FakeCall {
-            method: "CaptureFocused",
-            sender: sender.clone(),
-        });
-        if !st.authorized(&sender, &token) {
-            return Err(FakeError::AccessDenied("caller is not paired".into()));
+        let (jpeg, delay) = {
+            let mut st = lock(&self.state);
+            st.calls.push(FakeCall {
+                method: "CaptureFocused",
+                sender: sender.clone(),
+            });
+            if !st.authorized(&sender, &token) {
+                return Err(FakeError::AccessDenied("caller is not paired".into()));
+            }
+            if !(10..=100).contains(&scale_percent) || !(30..=95).contains(&jpeg_quality) {
+                return Err(FakeError::BadArgs("out of range".into()));
+            }
+            if let Some(f) = st.take_failure("CaptureFocused") {
+                return Err(f.error());
+            }
+            (st.opts.jpeg.clone(), st.opts.capture_delay)
+        };
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
         }
-        if !(10..=100).contains(&scale_percent) || !(30..=95).contains(&jpeg_quality) {
-            return Err(FakeError::BadArgs("out of range".into()));
-        }
-        if let Some(f) = st.take_failure("CaptureFocused") {
-            return Err(f.error());
-        }
-        Ok(st.opts.jpeg.clone())
+        Ok(jpeg)
     }
 
     async fn pick_window(

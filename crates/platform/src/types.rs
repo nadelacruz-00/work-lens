@@ -108,6 +108,8 @@ impl Default for CaptureRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapturedFrame {
     pub jpeg: Vec<u8>,
+    /// Milliseconds since the Unix epoch at which the capture was requested
+    /// (just before the call to the backend), not when the reply arrived.
     pub captured_at_ms: i64,
 }
 
