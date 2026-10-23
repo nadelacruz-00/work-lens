@@ -453,14 +453,15 @@ impl FrameStore {
             )
         };
         let mut deadline = sleeper.sleep_ms(ceiling_ms);
+        let mut failed_tasks = Vec::new();
         loop {
             tokio::select! {
                 biased;
-                joined = uploads.join_next() => {
-                    if joined.is_none() {
-                        break;
-                    }
-                }
+                joined = uploads.join_next() => match joined {
+                    None => break,
+                    Some(Err(e)) => failed_tasks.push(e),
+                    Some(Ok(())) => {}
+                },
                 () = &mut deadline => break,
             }
         }
@@ -470,6 +471,9 @@ impl FrameStore {
         drop(uploads);
         let mut guard = shared.lock().await;
         let parts = guard.frame_parts();
+        for e in failed_tasks {
+            parts.frames.on_task_error(parts.store, e);
+        }
         let stragglers = parts.frames.fail_stragglers(parts.store)?;
         Ok(StopReport { stragglers })
     }
@@ -657,6 +661,42 @@ impl FrameStore {
         self.in_flight.len()
     }
 
+    /// Collects finished upload tasks so the set holds only running ones;
+    /// a task that panicked fails its batch (see [`Self::on_task_error`]).
+    fn reap(&mut self, store: &Store) {
+        while let Some(joined) = self.uploads.try_join_next() {
+            if let Err(e) = joined {
+                self.on_task_error(store, e);
+            }
+        }
+    }
+
+    /// An upload task ended without applying its result. A panic (in the
+    /// sender) is logged and its batch failed and spilled; a cancellation
+    /// is ours (Stop, drop) and needs nothing.
+    fn on_task_error(&mut self, store: &Store, error: tokio::task::JoinError) {
+        if !error.is_panic() {
+            return;
+        }
+        let task = error.id();
+        let found = self
+            .in_flight
+            .iter()
+            .find(|(_, f)| f.abort.id() == task)
+            .map(|(id, _)| *id);
+        let Some((batch_id, entry)) =
+            found.and_then(|id| self.in_flight.remove(&id).map(|e| (id, e)))
+        else {
+            tracing::error!(error = %error, "an upload task panicked");
+            return;
+        };
+        tracing::error!(batch_id, error = %error, "upload task panicked; spilling the batch");
+        self.fail_and_spill(store, batch_id, entry.frames, "upload panicked");
+        if let Err(e) = self.sync_pending_since(store) {
+            tracing::error!(error = %e, "pending_since not updated");
+        }
+    }
+
     /// After the Stop ceiling: every upload still in flight is failed and
     /// its frames spilled. Returns how many there were.
     fn fail_stragglers(&mut self, store: &Store) -> Result<usize, StoreError> {
@@ -816,8 +856,7 @@ impl FrameStore {
             self.fail_and_spill(store, batch_id, frames, "not sent: no runtime");
             return;
         };
-        // Reap finished uploads so the set holds only running ones.
-        while self.uploads.try_join_next().is_some() {}
+        self.reap(store);
         let sender = self.sender.clone();
         let task = async move {
             let report = sender.send(outgoing).await;

@@ -268,6 +268,8 @@ struct FakeSender {
     script: StdMutex<VecDeque<Result<BatchOutcome, BatchFailure>>>,
     received: StdMutex<Vec<Received>>,
     hold: Option<Arc<Semaphore>>,
+    /// The send of this batch panics.
+    panic_on: Option<i64>,
 }
 
 impl FakeSender {
@@ -299,6 +301,9 @@ impl BatchSender for FakeSender {
             batch.frames.iter().map(|f| f.jpeg.clone()).collect(),
         ));
         Box::pin(async move {
+            if self.panic_on == Some(batch.batch_id) {
+                panic!("fake sender panicked on batch {}", batch.batch_id);
+            }
             if let Some(hold) = &self.hold {
                 hold.acquire().await.unwrap().forget();
             }
@@ -1383,4 +1388,45 @@ async fn a_retry_that_cannot_be_marked_sending_is_reported_and_kept_spilled() {
     assert_eq!(sender.received().len(), 1);
     assert_eq!(h.batches().await, vec!["failed"]);
     assert_eq!(states(&h.frames().await), vec!["spilled"; 6]);
+}
+
+fn panicking_on(batch_id: i64) -> Arc<FakeSender> {
+    Arc::new(FakeSender {
+        panic_on: Some(batch_id),
+        ..FakeSender::default()
+    })
+}
+
+#[tokio::test]
+async fn a_panicked_upload_is_reaped_at_the_next_send_and_its_batch_spilled() {
+    let sender = panicking_on(1);
+    sender.push(ok("Second"));
+    let h = harness(sender.clone()).await;
+    h.accept(6).await; // batch 1's upload panics
+    assert_eq!(h.batches().await, vec!["sending"]);
+    h.accept(6).await; // dispatching batch 2 reaps batch 1
+    assert_eq!(h.batches().await, vec!["failed", "done"]);
+    let mut want = vec!["spilled"; 6];
+    want.extend(["uploaded"; 6]);
+    assert_eq!(states(&h.frames().await), want);
+    let mut guard = h.lock().await;
+    assert_eq!(guard.frames.in_flight(), 0);
+    assert_eq!(Harness::batch_errors(&guard.frames.take_notices()), vec![1]);
+}
+
+#[tokio::test]
+async fn stop_reaps_a_panicked_upload_as_failed_not_as_a_straggler() {
+    let h = harness(panicking_on(1)).await;
+    h.accept(6).await;
+    h.close_queue().await;
+    let stop = h.await_in_flight();
+    run_ready().await;
+    assert!(stop.is_finished(), "a panicked upload does not hold Stop");
+    assert_eq!(stop.await.unwrap().unwrap(), StopReport { stragglers: 0 });
+    assert_eq!(h.batches().await, vec!["failed"]);
+    assert_eq!(states(&h.frames().await), vec!["spilled"; 6]);
+    assert_eq!(
+        Harness::batch_errors(&h.lock().await.frames.take_notices()),
+        vec![1]
+    );
 }
