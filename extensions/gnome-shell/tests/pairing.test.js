@@ -124,3 +124,27 @@ describe('pair file', () => {
         assert.equal(normalizePairFile(null), null);
     });
 });
+
+describe('PairingState.signalDestination', () => {
+    it('null while unbound: emit nothing', () => {
+        assert.equal(new PairingState().signalDestination(), null);
+    });
+    it('a failed pair does not create a destination', () => {
+        const p = new PairingState();
+        p.pair('x'.repeat(64), ':1.5', file(TOKEN));
+        assert.equal(p.signalDestination(), null);
+    });
+    it('the bound unique name once paired, following re-pairs', () => {
+        const p = new PairingState();
+        p.pair(TOKEN, ':1.5', file(TOKEN));
+        assert.equal(p.signalDestination(), ':1.5');
+        p.pair(TOKEN, ':1.9', file(TOKEN));
+        assert.equal(p.signalDestination(), ':1.9');
+    });
+    it('null again after the bound caller is released', () => {
+        const p = new PairingState();
+        p.pair(TOKEN, ':1.5', file(TOKEN));
+        p.release(':1.5');
+        assert.equal(p.signalDestination(), null);
+    });
+});

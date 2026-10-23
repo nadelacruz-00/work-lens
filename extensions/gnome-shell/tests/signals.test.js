@@ -1,6 +1,7 @@
 import {describe, it, assert} from './harness.js';
 import {
     focusPayload, idleTransition, idleThresholdMs, infoJson, lockState, lockTransition, shouldEmitFocus,
+    TITLE_DEBOUNCE_MS, pairAnnouncements,
 } from '../lib/signals.js';
 
 describe('focusPayload', () => {
@@ -19,9 +20,17 @@ describe('focusPayload', () => {
         assert.equal(o.hidden, true);
         assert.equal(o.wmClass, null);
     });
-    it('no focused window fails closed: nulls and hidden true', () => {
-        const o = JSON.parse(focusPayload({...base, wmClass: null, title: null, pid: null, windowId: null}));
-        assert.deepEqual(o, {wmClass: null, title: null, pid: null, windowId: null, hidden: true, ts: 1700000000000});
+    it('no focused window: all null and hidden false', () => {
+        const o = JSON.parse(focusPayload({hasFocus: false, hiddenApps: [], now: 1700000000000}));
+        assert.deepEqual(o, {wmClass: null, title: null, pid: null, windowId: null, hidden: false, ts: 1700000000000});
+    });
+    it('no focus ignores any stray window fields', () => {
+        const o = JSON.parse(focusPayload({...base, hasFocus: false}));
+        assert.deepEqual(o, {wmClass: null, title: null, pid: null, windowId: null, hidden: false, ts: 1700000000000});
+    });
+    it('hasFocus omitted means focused (fails closed for a missing class)', () => {
+        assert.equal(JSON.parse(focusPayload({...base, wmClass: null})).hidden, true);
+        assert.equal(JSON.parse(focusPayload({...base, hasFocus: true, wmClass: null})).hidden, true);
     });
     it('an unknown pid (0 or -1 from Meta) is null', () => {
         assert.equal(JSON.parse(focusPayload({...base, pid: 0})).pid, null);
@@ -111,5 +120,26 @@ describe('shouldEmitFocus', () => {
         const h1 = focusPayload({wmClass: 'x', title: 'one', pid: 1, windowId: 1, hiddenApps: ['x'], now: 1});
         const h2 = focusPayload({wmClass: 'y', title: 'two', pid: 2, windowId: 2, hiddenApps: ['y'], now: 2});
         assert.equal(shouldEmitFocus(h1, h2, false), false);
+    });
+});
+
+describe('title debounce', () => {
+    it('is a trailing 1000 ms', () => {
+        assert.equal(TITLE_DEBOUNCE_MS, 1000);
+    });
+});
+
+describe('pairAnnouncements', () => {
+    it('unlocked and active: only the current focus', () => {
+        assert.deepEqual(pairAnnouncements({locked: false, idle: false}), {signals: [], focus: true});
+    });
+    it('locked: Locked, and no focus', () => {
+        assert.deepEqual(pairAnnouncements({locked: true, idle: false}), {signals: ['Locked'], focus: false});
+    });
+    it('idle: Idle, then focus', () => {
+        assert.deepEqual(pairAnnouncements({locked: false, idle: true}), {signals: ['Idle'], focus: true});
+    });
+    it('locked and idle: Locked then Idle, no focus', () => {
+        assert.deepEqual(pairAnnouncements({locked: true, idle: true}), {signals: ['Locked', 'Idle'], focus: false});
     });
 });

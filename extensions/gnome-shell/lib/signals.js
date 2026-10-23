@@ -5,12 +5,19 @@ const IDLE_MIN_MINUTES = 1;
 const IDLE_MAX_MINUTES = 30;
 const IDLE_DEFAULT_MINUTES = 5;
 
+/** Trailing debounce for title changes of the focused window. */
+export const TITLE_DEBOUNCE_MS = 1000;
+
 /**
- * @returns {string} FocusChanged JSON; identity fields are null when the app is
- *   hidden, and a missing class (or no focused window) counts as hidden. A
- *   non-positive pid (Meta's "unknown") is null.
+ * @returns {string} FocusChanged JSON. With `hasFocus: false` (no focused
+ *   window) every identity field is null and `hidden` is false. A focused
+ *   window is hidden when its app is hidden or it has no class (fail closed;
+ *   `hasFocus` omitted counts as focused); hidden nulls the identity fields.
+ *   A non-positive pid (Meta's "unknown") is null.
  */
-export function focusPayload({wmClass, title, pid, windowId, hiddenApps, now}) {
+export function focusPayload({hasFocus = true, wmClass, title, pid, windowId, hiddenApps, now}) {
+    if (hasFocus === false)
+        return JSON.stringify({wmClass: null, title: null, pid: null, windowId: null, hidden: false, ts: now});
     const hidden = isHidden(wmClass, hiddenApps);
     return JSON.stringify({
         wmClass: hidden ? null : wmClass,
@@ -71,4 +78,17 @@ export function lockTransition(prevLocked, locked) {
     if (!locked && prevLocked)
         return 'Unlocked';
     return null;
+}
+
+/**
+ * What to re-announce to a caller that has just paired, in order: Locked/Idle
+ * as applicable, then the current focus unless locked.
+ */
+export function pairAnnouncements({locked, idle}) {
+    const signals = [];
+    if (locked)
+        signals.push('Locked');
+    if (idle)
+        signals.push('Idle');
+    return {signals, focus: !locked};
 }

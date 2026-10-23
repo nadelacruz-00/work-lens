@@ -53,6 +53,14 @@ export class PairingState {
         return this.#bound !== null && sender === this.#bound;
     }
 
+    /**
+     * Unicast target for every extension signal: the bound unique name, or
+     * null while unbound (emit nothing).
+     */
+    signalDestination() {
+        return this.#bound;
+    }
+
     /** The bound sender, presenting the token it paired with. */
     isAuthorized(token, sender) {
         if (!this.isAllowed(sender) || typeof token !== 'string' || token === '')

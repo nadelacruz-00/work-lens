@@ -130,3 +130,44 @@ export function trayModel(state, label) {
         pauseLabel: s === 'paused' ? 'Resume' : 'Pause',
     };
 }
+
+/** PickWindow gate: caller first, then no picking on the lock screen. */
+export function pickDecision({authorized, locked}) {
+    if (!authorized)
+        return {ok: false, error: 'AccessDenied', message: 'caller is not paired'};
+    if (locked)
+        return {ok: false, error: 'NoCapture', message: 'session is locked'};
+    return {ok: true};
+}
+
+/**
+ * hidden-apps after a pick: append once, never remove or reorder, and skip
+ * anything pickCandidate would not return.
+ *
+ * @returns {{list: string[], changed: boolean}} a new list; the input is not mutated
+ */
+export function addHiddenApp(hiddenApps, wmClass) {
+    const list = [...(hiddenApps ?? [])];
+    if (pickCandidate(wmClass) === null || list.includes(wmClass))
+        return {list, changed: false};
+    list.push(wmClass);
+    return {list, changed: true};
+}
+
+const HANDLER_FAILURE = {
+    CaptureFocused: 'NoCapture',
+    PickWindow: 'NoCapture',
+    Pair: 'AccessDenied',
+    SetStatus: 'BadArgs',
+    GetInfo: 'BadArgs',
+};
+
+/**
+ * Error name for a D-Bus call that failed unexpectedly. `phase` is 'handler'
+ * (the handler threw) or 'reply' (its result could not be packed).
+ */
+export function failureError(method, phase) {
+    if (phase === 'reply')
+        return 'BadArgs';
+    return HANDLER_FAILURE[method] ?? 'AccessDenied';
+}

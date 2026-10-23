@@ -3,6 +3,7 @@ import {
     captureDecision, validateCaptureArgs, TRAY_STATES, MENU_ACTIONS, OWN_APP_ID, isHidden,
     BUS_NAME, OBJECT_PATH, INTERFACE_NAME, INTERFACE_VERSION, dbusErrorName, capturePlan, statusDecision,
     pickCandidate, PICK_TIMEOUT_SECONDS, scaledSize, cursorOffset, trayModel, DEFAULT_STATUS,
+    pickDecision, addHiddenApp, failureError,
 } from '../lib/policy.js';
 
 const win = {};
@@ -186,5 +187,61 @@ describe('trayModel', () => {
     });
     it('default status before the app connects', () => {
         assert.deepEqual(DEFAULT_STATUS, {state: 'idle', label: 'WorkLens is not running'});
+    });
+});
+
+describe('pickDecision', () => {
+    it('AccessDenied first', () => {
+        assert.equal(pickDecision({authorized: false, locked: true}).error, 'AccessDenied');
+    });
+    it('NoCapture while locked', () => {
+        assert.equal(pickDecision({authorized: true, locked: true}).error, 'NoCapture');
+    });
+    it('ok otherwise', () => {
+        assert.deepEqual(pickDecision({authorized: true, locked: false}), {ok: true});
+    });
+});
+
+describe('addHiddenApp', () => {
+    it('appends a new class', () => {
+        assert.deepEqual(addHiddenApp(['a'], 'firefox'), {list: ['a', 'firefox'], changed: true});
+        assert.deepEqual(addHiddenApp([], 'firefox'), {list: ['firefox'], changed: true});
+    });
+    it('no duplicates', () => {
+        assert.deepEqual(addHiddenApp(['firefox', 'b'], 'firefox'), {list: ['firefox', 'b'], changed: false});
+    });
+    it('never removes or reorders', () => {
+        const r = addHiddenApp(['z', 'y', 'x'], 'w');
+        assert.deepEqual(r.list, ['z', 'y', 'x', 'w']);
+    });
+    it('ignores what pickCandidate would ignore', () => {
+        assert.deepEqual(addHiddenApp(['a'], ''), {list: ['a'], changed: false});
+        assert.deepEqual(addHiddenApp(['a'], null), {list: ['a'], changed: false});
+        assert.deepEqual(addHiddenApp(['a'], OWN_APP_ID), {list: ['a'], changed: false});
+    });
+    it('does not mutate its input', () => {
+        const input = ['a'];
+        addHiddenApp(input, 'b');
+        assert.deepEqual(input, ['a']);
+    });
+    it('treats a null list as empty', () => {
+        assert.deepEqual(addHiddenApp(null, 'b'), {list: ['b'], changed: true});
+    });
+});
+
+describe('failureError', () => {
+    it('handler exceptions fail closed per method', () => {
+        assert.equal(failureError('CaptureFocused', 'handler'), 'NoCapture');
+        assert.equal(failureError('PickWindow', 'handler'), 'NoCapture');
+        assert.equal(failureError('Pair', 'handler'), 'AccessDenied');
+        assert.equal(failureError('SetStatus', 'handler'), 'BadArgs');
+        assert.equal(failureError('GetInfo', 'handler'), 'BadArgs');
+    });
+    it('reply packing failures are BadArgs for every method', () => {
+        for (const m of ['Pair', 'GetInfo', 'CaptureFocused', 'PickWindow', 'SetStatus'])
+            assert.equal(failureError(m, 'reply'), 'BadArgs');
+    });
+    it('unknown methods fail closed', () => {
+        assert.equal(failureError('Bogus', 'handler'), 'AccessDenied');
     });
 });
