@@ -290,6 +290,11 @@ status mapping, refusal, usage with and without `cost`, the response_format reje
 
 Spec: Section 2 rescue rows (lines 1396-1402), batch state machine (lines 1265-1268), V1
 `WorkSummaryService.cs` + its tests in `SessionControllerTests.cs` where they cover summarising.
+Amended after review: the async function never touches the database (a `&Store` held across `.await` makes the future
+`!Send`, and wave S4 spawns it from a multi-threaded `JoinSet`). It returns `SummariseReport { result:
+Result<BatchOutcome, BatchFailure>, calls: Vec<LlmCallRecord> }`, and a synchronous `record_calls(&Store,
+&[LlmCallRecord]) -> Result<(), StoreError>` persists the rows after the await; there is no `BatchFailure::Store`; a
+compile-time test asserts the future is `Send`. Original signature, for reference:
 `core::llm::summarise_batch(client: &dyn LlmClient, store: &Store, clock: &dyn Clock, sleeper: &dyn Sleeper, input:
 &BatchInput, policy: &RetryPolicy) -> Result<BatchOutcome, BatchFailure>` where `BatchInput { batch_id: i64,
 frames: Vec<Pass1Frame>, context: BatchContext, batch_end_ms: Millis, model: String, fallback_models: Vec<String>,
