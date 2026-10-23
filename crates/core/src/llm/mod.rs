@@ -6,9 +6,17 @@ pub mod error;
 pub mod fake;
 pub mod parse;
 pub mod pass1_prompt;
+pub mod summarise;
 pub mod timeline;
 pub mod types;
 
 pub use client::{KeyInfo, LlmClient, OpenRouterClient};
 #[cfg(any(test, feature = "test-util"))]
 pub use fake::FakeLlmClient;
+#[cfg(any(test, feature = "test-util"))]
+pub use summarise::RecordingSleeper;
+#[cfg(feature = "tokio")]
+pub use summarise::TokioSleeper;
+pub use summarise::{
+    BatchFailure, BatchInput, BatchOutcome, RetryPolicy, Sleeper, summarise_batch,
+};
