@@ -10,6 +10,8 @@ use rusqlite::{OptionalExtension, params};
 use crate::store::{Store, StoreError};
 use crate::time::{Clock, DayRange, Millis};
 
+pub mod browser;
+
 /// WorkLens's own application id; always hidden with reason `self`.
 pub const OWN_APP_ID: &str = "com.nadelacruz.worklens";
 /// Stored titles are cut to this many bytes (on a char boundary).
@@ -532,8 +534,10 @@ fn timeline_line(
 }
 
 /// Render `day` (local to `tz_offset_minutes` east of UTC; today when `None`)
-/// as `HH:MM–HH:MM  <app|Hidden|Away|Manual>  <title>` lines, one per event
-/// overlapping the day, oldest first. Hidden and away rows never show a title.
+/// as `HH:MM–HH:MM  <app|Hidden|Away|Manual>  <title>` lines, one per shell or
+/// manual event overlapping the day, oldest first (browser-extension rows only
+/// annotate browser windows and are not listed). Hidden and away rows never
+/// show a title.
 pub fn render_day(
     store: &Store,
     date: Option<NaiveDate>,
@@ -554,7 +558,7 @@ pub fn render_day(
     let day = DayRange::in_zone(date, &offset);
     let mut stmt = store.conn().prepare(
         "SELECT started_at, ended_at, hidden, afk, source, app_id, title FROM events
-         WHERE started_at < ?2 AND coalesce(ended_at, ?3) > ?1
+         WHERE source != 'browser' AND started_at < ?2 AND coalesce(ended_at, ?3) > ?1
          ORDER BY started_at, id",
     )?;
     let rows = stmt.query_map(
@@ -1659,6 +1663,31 @@ mod tests {
         assert_eq!(
             render_day(&store, d22(), 840, &clock).unwrap(),
             "13:00\u{2013}15:00  a  x\n20:00\u{2013}21:00  b  y\n"
+        );
+    }
+
+    #[test]
+    fn render_day_lists_shell_rows_but_not_browser_extension_rows() {
+        let (store, _, clock) = log_at(D + 20 * H);
+        raw(
+            &store,
+            "shell",
+            Some("firefox"),
+            Some("Gmail"),
+            D + H,
+            Some(D + 2 * H),
+        );
+        raw(
+            &store,
+            "browser",
+            None,
+            Some("Gmail"),
+            D + H,
+            Some(D + 2 * H),
+        );
+        assert_eq!(
+            render_day(&store, d22(), 0, &clock).unwrap(),
+            "01:00\u{2013}02:00  firefox  Gmail\n"
         );
     }
 
