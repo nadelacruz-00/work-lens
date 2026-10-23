@@ -789,3 +789,32 @@ async fn capturer_failure_is_reported_and_the_cadence_continues() {
     assert!(h.frames().await.is_empty());
     assert_eq!(h.timer.armed(), 1);
 }
+
+/// Begin-side twin of the test above: a tick whose event closed (or was
+/// replaced) before it got the lock stops without capturing.
+#[tokio::test]
+async fn tick_reaching_the_lock_after_its_event_closed_stops_before_capturing() {
+    let h = harness();
+    h.focus(1).await;
+    let mut guard = h.shared.lock().await;
+    let st = &mut *guard;
+    let token = st.policy.open.as_ref().unwrap().token;
+    st.policy.on_event_closed(1);
+    assert_eq!(
+        st.policy.begin_capture(token, Tick::Settle, &st.gate),
+        Begin::Stop
+    );
+    drop(guard);
+    // Another event is open and allowed now; the old token still stops.
+    h.focus(2).await;
+    let st = h.shared.lock().await;
+    assert_eq!(
+        st.policy.begin_capture(token, Tick::Settle, &st.gate),
+        Begin::Stop
+    );
+    let current = st.policy.open.as_ref().unwrap().token;
+    assert_eq!(
+        st.policy.begin_capture(current, Tick::Settle, &st.gate),
+        Begin::Capture
+    );
+}
