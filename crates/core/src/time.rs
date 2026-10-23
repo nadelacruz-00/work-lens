@@ -73,13 +73,24 @@ impl DayRange {
         ms >= self.start_ms && ms < self.end_ms
     }
 
+    /// Longest DST gap searched for the first valid local instant of a day.
+    const MAX_GAP_MINUTES: i64 = 180;
+
+    /// Start of `day` in `tz`. Ambiguous midnight: the earlier instant.
+    /// Nonexistent midnight (a DST gap at 00:00, as in Chile or Egypt): the
+    /// first valid local minute of that date, searched up to 3 hours. Only if
+    /// none is found is midnight read as UTC.
     fn local_midnight_ms<Tz: TimeZone>(day: NaiveDate, tz: &Tz) -> Millis {
         let naive = day.and_time(chrono::NaiveTime::MIN);
-        // Ambiguous midnight: take the earlier. Nonexistent (DST gap): fall back to UTC reading.
-        tz.from_local_datetime(&naive).earliest().map_or_else(
-            || naive.and_utc().timestamp_millis(),
-            |t| t.timestamp_millis(),
-        )
+        (0..=Self::MAX_GAP_MINUTES)
+            .find_map(|m| {
+                tz.from_local_datetime(&(naive + chrono::Duration::minutes(m)))
+                    .earliest()
+            })
+            .map_or_else(
+                || naive.and_utc().timestamp_millis(),
+                |t| t.timestamp_millis(),
+            )
     }
 }
 
@@ -120,6 +131,75 @@ mod tests {
         assert!(r.contains(r.end_ms - 1));
         assert!(!r.contains(r.end_ms));
         assert!(!r.contains(r.start_ms - 1));
+    }
+
+    /// A Chile-like zone: UTC-4 until local midnight of 2026-09-06, when
+    /// clocks jump to 01:00 (UTC-3), so that midnight does not exist.
+    #[derive(Debug, Clone, Copy)]
+    struct MidnightDst;
+
+    const STD: i32 = -4 * 3600;
+    const DST: i32 = -3 * 3600;
+
+    fn switch_utc() -> chrono::NaiveDateTime {
+        // 2026-09-06T00:00-04:00
+        NaiveDate::from_ymd_opt(2026, 9, 6)
+            .unwrap()
+            .and_hms_opt(4, 0, 0)
+            .unwrap()
+    }
+
+    fn fixed(secs: i32) -> FixedOffset {
+        FixedOffset::east_opt(secs).unwrap()
+    }
+
+    impl TimeZone for MidnightDst {
+        type Offset = FixedOffset;
+
+        fn from_offset(_: &FixedOffset) -> Self {
+            MidnightDst
+        }
+
+        fn offset_from_local_date(&self, local: &NaiveDate) -> chrono::LocalResult<FixedOffset> {
+            self.offset_from_local_datetime(&local.and_time(chrono::NaiveTime::MIN))
+        }
+
+        fn offset_from_local_datetime(
+            &self,
+            local: &chrono::NaiveDateTime,
+        ) -> chrono::LocalResult<FixedOffset> {
+            let as_std = *local - chrono::Duration::seconds(i64::from(STD));
+            let as_dst = *local - chrono::Duration::seconds(i64::from(DST));
+            match (as_std < switch_utc(), as_dst >= switch_utc()) {
+                (true, true) => chrono::LocalResult::Ambiguous(fixed(STD), fixed(DST)),
+                (true, false) => chrono::LocalResult::Single(fixed(STD)),
+                (false, true) => chrono::LocalResult::Single(fixed(DST)),
+                (false, false) => chrono::LocalResult::None,
+            }
+        }
+
+        fn offset_from_utc_date(&self, utc: &NaiveDate) -> FixedOffset {
+            self.offset_from_utc_datetime(&utc.and_time(chrono::NaiveTime::MIN))
+        }
+
+        fn offset_from_utc_datetime(&self, utc: &chrono::NaiveDateTime) -> FixedOffset {
+            fixed(if *utc < switch_utc() { STD } else { DST })
+        }
+    }
+
+    #[test]
+    fn missing_midnight_starts_the_day_at_the_first_valid_local_instant() {
+        let d = NaiveDate::from_ymd_opt(2026, 9, 6).unwrap();
+        let switch_ms = switch_utc().and_utc().timestamp_millis();
+        let r = DayRange::in_zone(d, &MidnightDst);
+        // 01:00 local (UTC-3) is the first valid instant: the switch itself.
+        assert_eq!(r.start_ms, switch_ms);
+        // Next midnight is 2026-09-07T00:00-03:00; the day is 23 hours long.
+        assert_eq!(r.end_ms, switch_ms + 23 * 3_600_000);
+        // The previous day ends where this one starts and keeps its 24 hours.
+        let prev = DayRange::in_zone(d.pred_opt().unwrap(), &MidnightDst);
+        assert_eq!(prev.end_ms, r.start_ms);
+        assert_eq!(prev.end_ms - prev.start_ms, 24 * 3_600_000);
     }
 
     #[test]
