@@ -11,18 +11,25 @@ use sha2::{Digest, Sha256};
 
 const WORDS: &str = include_str!("words.txt");
 
-/// Categories kept verbatim; anything else becomes `Other`.
-const CATEGORIES: [&str; 10] = [
-    "Work",
-    "Meeting",
+/// Categories kept verbatim; anything else becomes `Other`. Covers the V1 /
+/// pass-1 vocabulary (Development, Meetings, Communication, Research, Writing,
+/// Design, Admin, Support, Learning, Other) plus the generic names synthetic
+/// fixtures use.
+const CATEGORIES: [&str; 14] = [
+    "Development",
+    "Meetings",
     "Communication",
     "Research",
     "Writing",
     "Design",
-    "Coding",
     "Admin",
-    "Break",
+    "Support",
+    "Learning",
     "Other",
+    "Work",
+    "Meeting",
+    "Coding",
+    "Break",
 ];
 
 /// Model-id prefixes of public providers; other model names are replaced.
@@ -307,6 +314,11 @@ mod tests {
             "Admin",
             "Break",
             "Other",
+            // V1 / pass-1 vocabulary
+            "Development",
+            "Meetings",
+            "Support",
+            "Learning",
         ] {
             assert_eq!(a.category(c), c);
         }
