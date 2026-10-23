@@ -60,7 +60,7 @@ fn remap_keys(value: &mut Value, known: &[&str]) {
 
 /// Remove `//` and `/* */` comments and trailing commas outside strings
 /// (V1 `ReadCommentHandling.Skip` + `AllowTrailingCommas`).
-fn sanitize(json: &str) -> String {
+pub(crate) fn sanitize(json: &str) -> String {
     let chars: Vec<char> = json.chars().collect();
     let mut out = String::with_capacity(json.len());
     let (mut i, mut in_string, mut escaped) = (0, false, false);
