@@ -19,6 +19,8 @@ worklens-core = { workspace = true, features = ["tokio"] }
 # The GNOME probe is Linux-only; other targets build the CLI without it.
 [target.'cfg(target_os = "linux")'.dependencies]
 futures-core.workspace = true
+# The probe prints its summary on Ctrl-C.
+tokio = { version = "1.54.1", features = ["signal"] }
 worklens-platform.workspace = true
 worklens-platform-linux-gnome.workspace = true
 

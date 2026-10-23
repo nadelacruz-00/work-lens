@@ -2,7 +2,10 @@
 //!
 //! Connects with `GnomePlatform`, captures the focused window 1.5 s after
 //! each focus change and every 60 s, writes the JPEGs to a private directory
-//! and prints one summary line. Linux-only (see `main.rs`).
+//! and prints one summary line, also on Ctrl-C (then exit 130). Hidden flags
+//! drive the rest of the manual checklist: capture options, one window pick,
+//! one tray status, and a line per event (kinds only). Linux-only (see
+//! `main.rs`).
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -13,9 +16,13 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::time::Duration;
 
-use clap::{Args, Subcommand};
+use clap::{Args, Subcommand, ValueEnum};
 use tokio::time::{Instant, MissedTickBehavior};
-use worklens_platform::{CaptureError, CaptureRequest, Platform, PlatformEvent};
+use worklens_core::BoxFuture;
+use worklens_platform::{
+    BoxStream, CaptureError, CaptureRequest, HiddenReason, LinkStatus, Platform, PlatformEvent,
+    SessionSignal, TrayAction, TrayState,
+};
 use worklens_platform_linux_gnome::{BusTarget, GnomeConfig, GnomePlatform};
 
 use crate::import_v1::Failure;
@@ -57,6 +64,54 @@ pub struct Gnome {
     /// Pair file to use instead of the default one.
     #[arg(long, hide = true)]
     pair_file: Option<PathBuf>,
+    // The flags below drive the manual checklist (docs/probes/gnome-capture.md).
+    /// Draw the cursor into every frame.
+    #[arg(long, hide = true)]
+    include_cursor: bool,
+    /// Frame size in percent of the window (10..=100).
+    #[arg(long, hide = true, default_value_t = 60,
+          value_parser = clap::value_parser!(u32).range(10..=100))]
+    scale: u32,
+    /// JPEG quality (30..=95).
+    #[arg(long, hide = true, default_value_t = 70,
+          value_parser = clap::value_parser!(u32).range(30..=95))]
+    quality: u32,
+    /// Ask for one window pick at the start and print `pick <class>` (or
+    /// `pick error <Kind>`); captures go on meanwhile and the run continues.
+    #[arg(long, hide = true)]
+    pick: bool,
+    /// Set the panel status once at the start.
+    #[arg(long, hide = true, value_enum)]
+    status: Option<StatusArg>,
+    /// Label for `--status recording` or `--status paused`.
+    #[arg(long, hide = true, requires = "status")]
+    label: Option<String>,
+    /// Print one line per event and tray action: kinds only, never titles,
+    /// classes or pids.
+    #[arg(long, hide = true)]
+    print_events: bool,
+}
+
+/// `--status` values; the panel states of `SetStatus`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum StatusArg {
+    Idle,
+    Recording,
+    Paused,
+    Degraded,
+}
+
+impl StatusArg {
+    /// The tray state; the label applies to recording and paused only.
+    fn tray(self, label: Option<String>) -> TrayState {
+        let label = label.unwrap_or_default();
+        match self {
+            Self::Idle => TrayState::Idle,
+            Self::Recording => TrayState::Recording { label },
+            Self::Paused => TrayState::Paused { label },
+            Self::Degraded => TrayState::Degraded,
+        }
+    }
 }
 
 fn fail(code: i32, message: impl std::fmt::Display) -> Failure {
@@ -83,6 +138,12 @@ pub fn run(args: Probe) -> Result<(), Failure> {
     if args.interval_ms == 0 {
         return Err(fail(2, "the interval must be positive"));
     }
+    let request = CaptureRequest::new(args.include_cursor, args.scale, args.quality)
+        .map_err(|e| fail(2, e))?;
+    let bus_name = match &args.bus_address {
+        Some(address) => format!("the D-Bus bus at {address}"),
+        None => "the session bus".to_owned(),
+    };
     let config = GnomeConfig::new(
         match args.pair_file {
             Some(p) => p,
@@ -98,22 +159,103 @@ pub fn run(args: Probe) -> Result<(), Failure> {
         focus_delay: Duration::from_millis(args.focus_delay_ms),
         interval: Duration::from_millis(args.interval_ms),
         out,
+        request,
+        pick: args.pick,
+        print_events: args.print_events,
     };
+    let tray = args.status.map(|s| s.tray(args.label));
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(|e| fail(1, format!("cannot start the async runtime: {e}")))?;
     let stats = runtime.block_on(async {
+        // Installed before connecting: from here on Ctrl-C ends the run
+        // with the summary instead of killing the process.
+        let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+            .map_err(|e| fail(1, format!("cannot handle Ctrl-C: {e}")))?;
+        let interrupt = Box::pin(async move {
+            sigint.recv().await;
+        });
         let platform = GnomePlatform::connect(config)
             .await
-            .map_err(|e| fail(1, format!("cannot connect to the session bus: {e}")))?;
+            .map_err(|e| fail(1, format!("cannot connect to {bus_name}: {e}")))?;
         eprintln!("worklens: link status {:?}", platform.status());
-        Ok::<_, Failure>(run_loop(&platform, &cfg).await)
+        if let Some(tray) = &tray {
+            platform.set_tray(tray).await;
+            eprintln!("worklens: panel status {} requested", tray_name(tray));
+        }
+        Ok::<_, Failure>(run_loop(&platform, &cfg, interrupt).await)
     })?;
     print!("{}", summary(&stats));
+    if stats.interrupted {
+        return Err(fail(130, "interrupted"));
+    }
     match stats.aborted {
         Some(message) => Err(fail(1, message)),
         None => Ok(()),
+    }
+}
+
+fn tray_name(state: &TrayState) -> &'static str {
+    match state {
+        TrayState::Idle => "idle",
+        TrayState::Recording { .. } => "recording",
+        TrayState::Paused { .. } => "paused",
+        TrayState::Degraded => "degraded",
+    }
+}
+
+/// One `--print-events` line: the kind of event, never a title, class or pid.
+fn event_line(event: &PlatformEvent) -> String {
+    match event {
+        PlatformEvent::Focus(f) if f.hidden => {
+            let reason = match f.hidden_reason {
+                Some(HiddenReason::OwnApp) => "self",
+                Some(HiddenReason::HiddenApp) => "app",
+                Some(HiddenReason::NoClass) => "no_class",
+                None => "unknown",
+            };
+            format!("event Focus hidden=true reason={reason}")
+        }
+        PlatformEvent::Focus(f) if f.wm_class.is_none() => "event Focus none".to_owned(),
+        PlatformEvent::Focus(_) => "event Focus hidden=false".to_owned(),
+        PlatformEvent::Session(s) => format!(
+            "event Session {}",
+            match s {
+                SessionSignal::Locked => "Locked",
+                SessionSignal::Unlocked => "Unlocked",
+                SessionSignal::Idle => "Idle",
+                SessionSignal::Active => "Active",
+            }
+        ),
+        PlatformEvent::ExtensionGone => "event ExtensionGone".to_owned(),
+        PlatformEvent::ExtensionBack => "event ExtensionBack".to_owned(),
+        PlatformEvent::Link(LinkStatus::Paired) => "event Link Paired".to_owned(),
+        PlatformEvent::Link(LinkStatus::NotPaired) => "event Link NotPaired".to_owned(),
+        PlatformEvent::Link(LinkStatus::TooOld { need, found }) => {
+            format!("event Link TooOld need={need} found={found}")
+        }
+    }
+}
+
+/// One `--print-events` line for a tray action.
+fn tray_line(action: TrayAction) -> String {
+    format!(
+        "tray {}",
+        match action {
+            TrayAction::PauseResume => "PauseResume",
+            TrayAction::StopSummarize => "StopSummarize",
+            TrayAction::Open => "Open",
+            TrayAction::Quit => "Quit",
+        }
+    )
+}
+
+/// The `--pick` line; the class is what the user picked.
+fn pick_line(result: &Result<String, CaptureError>) -> String {
+    match result {
+        Ok(class) => format!("pick {class}"),
+        Err(e) => format!("pick error {}", error_kind(e)),
     }
 }
 
@@ -126,6 +268,12 @@ pub struct ProbeConfig {
     /// Periodic capture interval.
     pub interval: Duration,
     pub out: PathBuf,
+    /// Cursor, scale and quality of every capture.
+    pub request: CaptureRequest,
+    /// One window pick at the start, alongside the captures.
+    pub pick: bool,
+    /// Print a line per event and tray action.
+    pub print_events: bool,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -138,6 +286,8 @@ pub struct Stats {
     pub gone: u64,
     /// Set when the run stopped early; the summary is still printed.
     pub aborted: Option<String>,
+    /// Ctrl-C ended the run; the summary is still printed.
+    pub interrupted: bool,
 }
 
 /// Consecutive frame-write failures after which the run stops.
@@ -273,10 +423,8 @@ pub fn summary(stats: &Stats) -> String {
     out
 }
 
-async fn next_event(
-    events: &mut worklens_platform::BoxStream<'static, PlatformEvent>,
-) -> Option<PlatformEvent> {
-    std::future::poll_fn(|cx| futures_core::Stream::poll_next(Pin::new(&mut *events), cx)).await
+async fn next_item<T>(stream: &mut BoxStream<'static, T>) -> Option<T> {
+    std::future::poll_fn(|cx| futures_core::Stream::poll_next(Pin::new(&mut *stream), cx)).await
 }
 
 /// Waits for the deadline, or forever when there is none.
@@ -287,12 +435,31 @@ fn until(deadline: Option<Instant>) -> Pin<Box<dyn Future<Output = ()> + Send>> 
     }
 }
 
+/// The pending `--pick`, or a future that never completes.
+async fn pick_result(
+    pick: &mut Option<BoxFuture<'_, Result<String, CaptureError>>>,
+) -> Result<String, CaptureError> {
+    match pick.as_mut() {
+        Some(fut) => fut.await,
+        None => std::future::pending().await,
+    }
+}
+
 /// The probe loop: a capture `focus_delay` after the last focus change and
-/// one every `interval`, until `duration` has passed.
-pub async fn run_loop(platform: &dyn Platform, cfg: &ProbeConfig) -> Stats {
+/// one every `interval`, until `duration` has passed or `interrupt`
+/// completes. With `cfg.pick`, one window pick runs alongside.
+pub async fn run_loop(
+    platform: &dyn Platform,
+    cfg: &ProbeConfig,
+    interrupt: Pin<Box<dyn Future<Output = ()> + Send>>,
+) -> Stats {
     let mut stats = Stats::default();
+    let mut interrupt = interrupt;
     let mut events = platform.events();
     let mut events_open = true;
+    let mut tray = platform.tray_actions();
+    let mut tray_open = cfg.print_events;
+    let mut pick = cfg.pick.then(|| platform.pick_window());
     let start = Instant::now();
     let end = start + cfg.duration;
     let mut periodic = tokio::time::interval_at(start + cfg.interval, cfg.interval);
@@ -303,7 +470,26 @@ pub async fn run_loop(platform: &dyn Platform, cfg: &ProbeConfig) -> Stats {
     loop {
         let capture = tokio::select! {
             () = tokio::time::sleep_until(end) => break,
-            event = next_event(&mut events), if events_open => {
+            () = &mut interrupt => {
+                stats.interrupted = true;
+                break;
+            }
+            result = pick_result(&mut pick), if pick.is_some() => {
+                pick = None;
+                println!("{}", pick_line(&result));
+                false
+            }
+            action = next_item(&mut tray), if tray_open => {
+                match action {
+                    Some(a) => println!("{}", tray_line(a)),
+                    None => tray_open = false,
+                }
+                false
+            }
+            event = next_item(&mut events), if events_open => {
+                if cfg.print_events && let Some(e) = &event {
+                    println!("{}", event_line(e));
+                }
                 match event {
                     Some(PlatformEvent::Focus(_)) => pending = Some(Instant::now() + cfg.focus_delay),
                     Some(PlatformEvent::ExtensionGone) => {
@@ -325,7 +511,7 @@ pub async fn run_loop(platform: &dyn Platform, cfg: &ProbeConfig) -> Stats {
             continue;
         }
         let began = std::time::Instant::now();
-        match platform.capture_focused(CaptureRequest::default()).await {
+        match platform.capture_focused(cfg.request).await {
             Ok(frame) => {
                 let ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
                 attempts += 1;
@@ -361,6 +547,51 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn event_lines_carry_kinds_never_identity() {
+        use worklens_platform::FocusEvent;
+        let focus = |wm_class: Option<&str>, hidden, hidden_reason| {
+            PlatformEvent::Focus(FocusEvent {
+                wm_class: wm_class.map(str::to_owned),
+                title: Some("Client Merger Plan".into()),
+                pid: Some(4242),
+                window_id: Some(17),
+                hidden,
+                hidden_reason,
+                ts_ms: 1,
+            })
+        };
+        let cases = [
+            (
+                focus(Some("org.example.Secret"), false, None),
+                "event Focus hidden=false",
+            ),
+            (focus(None, false, None), "event Focus none"),
+            (
+                focus(None, true, Some(HiddenReason::NoClass)),
+                "event Focus hidden=true reason=no_class",
+            ),
+            (
+                focus(None, true, None),
+                "event Focus hidden=true reason=unknown",
+            ),
+            (
+                PlatformEvent::Session(SessionSignal::Idle),
+                "event Session Idle",
+            ),
+            (PlatformEvent::ExtensionGone, "event ExtensionGone"),
+            (
+                PlatformEvent::Link(LinkStatus::TooOld { need: 1, found: 0 }),
+                "event Link TooOld need=1 found=0",
+            ),
+        ];
+        for (event, line) in cases {
+            assert_eq!(event_line(&event), line);
+        }
+        assert_eq!(tray_line(TrayAction::StopSummarize), "tray StopSummarize");
+        assert_eq!(pick_line(&Err(CaptureError::Timeout)), "pick error Timeout");
+    }
 
     #[test]
     fn percentiles_are_nearest_rank() {

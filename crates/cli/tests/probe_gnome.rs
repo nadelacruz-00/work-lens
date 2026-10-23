@@ -14,6 +14,9 @@ use worklens_platform_linux_gnome::testing::{FakeExtension, FakeFailure, FakeOpt
 const FOCUS_A: &str = r#"{"wmClass":"org.example.Secret","title":"Client Merger Plan","pid":4242,"windowId":17,"hidden":false,"ts":1761200000000}"#;
 const FOCUS_B: &str = r#"{"wmClass":"firefox","title":"Docs","pid":77,"windowId":18,"hidden":false,"ts":1761200001000}"#;
 const FAKE_JPEG: &[u8] = b"\xff\xd8\xff\xe0fake-jpeg\xff\xd9";
+const FOCUS_HIDDEN_APP: &str = r#"{"wmClass":null,"title":null,"pid":null,"windowId":null,"hidden":true,"hiddenReason":"app","ts":1761200002000}"#;
+const FOCUS_NONE: &str =
+    r#"{"wmClass":null,"title":null,"pid":null,"windowId":null,"hidden":false,"ts":1761200003000}"#;
 
 struct Env {
     bus: PrivateBus,
@@ -76,9 +79,12 @@ fn sleep(ms: u64) -> tokio::time::Sleep {
     tokio::time::sleep(Duration::from_millis(ms))
 }
 
-/// `key=value` pairs of the summary line.
+/// `key=value` pairs of the summary line (the first line starting `frames=`).
 fn summary(stdout: &str) -> Vec<(String, String)> {
-    let line = stdout.lines().next().expect("a summary line");
+    let line = stdout
+        .lines()
+        .find(|l| l.starts_with("frames="))
+        .expect("a summary line");
     line.split(' ')
         .map(|kv| {
             let (k, v) = kv.split_once('=').expect("key=value");
@@ -334,4 +340,247 @@ async fn failed_frame_writes_are_counted_and_the_summary_is_still_printed() {
         "stopped after the third failure: {stdout}"
     );
     std::fs::set_permissions(env.out(), std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+/// A run of `ms` milliseconds with focus captures after 50 ms.
+fn quick(ms: &str) -> Vec<&str> {
+    vec![
+        "--duration-ms",
+        ms,
+        "--focus-delay-ms",
+        "50",
+        "--interval-ms",
+        "30000",
+    ]
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn capture_flags_reach_the_extension() {
+    let Some(env) = Env::start().await else {
+        return;
+    };
+    let mut args = quick("1500");
+    args.extend(["--include-cursor", "--scale", "100", "--quality", "95"]);
+    let child = env.command(&args).spawn().unwrap();
+    env.paired().await;
+    env.fake.emit("FocusChanged", Some(FOCUS_A)).await.unwrap();
+    let out = child.wait_with_output().await.unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(env.fake.last_capture_args(), Some((true, 100, 95)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_capture_flags_the_defaults_are_used() {
+    let Some(env) = Env::start().await else {
+        return;
+    };
+    let child = env.command(&quick("1000")).spawn().unwrap();
+    env.paired().await;
+    env.fake.emit("FocusChanged", Some(FOCUS_A)).await.unwrap();
+    let out = child.wait_with_output().await.unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(env.fake.last_capture_args(), Some((false, 60, 70)));
+}
+
+#[test]
+fn out_of_range_scale_or_quality_is_rejected_with_exit_2() {
+    for (flag, value) in [
+        ("--scale", "9"),
+        ("--scale", "101"),
+        ("--quality", "29"),
+        ("--quality", "96"),
+    ] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_worklens"))
+            .args(["probe", "gnome", "--out", "/nonexistent-worklens-probe"])
+            .args(["--minutes", "1", flag, value])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{flag} {value}");
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            err.contains(&format!("invalid value '{value}' for '{flag}")),
+            "{err}"
+        );
+        assert!(!Path::new("/nonexistent-worklens-probe").exists());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pick_prints_the_picked_class_and_the_run_goes_on() {
+    let Some(env) = Env::start().await else {
+        return;
+    };
+    let mut args = quick("1500");
+    args.push("--pick");
+    let child = env.command(&args).spawn().unwrap();
+    env.paired().await;
+    env.fake.emit("FocusChanged", Some(FOCUS_A)).await.unwrap();
+    let out = child.wait_with_output().await.unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        stdout.lines().any(|l| l == "pick org.example.Picked"),
+        "{stdout}"
+    );
+    assert_eq!(env.fake.count("PickWindow"), 1);
+    assert_eq!(get(&summary(&stdout), "frames"), "1", "{stdout}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_pick_prints_its_error_kind() {
+    let Some(env) = Env::start().await else {
+        return;
+    };
+    env.fake.fail_next("PickWindow", FakeFailure::Timeout);
+    let mut args = quick("800");
+    args.push("--pick");
+    let out = env
+        .command(&args)
+        .spawn()
+        .unwrap()
+        .wait_with_output()
+        .await
+        .unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        stdout.lines().any(|l| l == "pick error Timeout"),
+        "{stdout}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn status_sets_the_tray_once_at_start() {
+    let Some(env) = Env::start().await else {
+        return;
+    };
+    let mut args = quick("800");
+    args.extend(["--status", "paused", "--label", "Deep work"]);
+    let out = env
+        .command(&args)
+        .spawn()
+        .unwrap()
+        .wait_with_output()
+        .await
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        env.fake.last_status(),
+        Some(("paused".to_owned(), "Deep work".to_owned()))
+    );
+    assert_eq!(env.fake.count("SetStatus"), 1);
+
+    let mut args = quick("500");
+    args.extend(["--status", "degraded"]);
+    let out = env
+        .command(&args)
+        .spawn()
+        .unwrap()
+        .wait_with_output()
+        .await
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        env.fake.last_status(),
+        Some(("degraded".to_owned(), String::new()))
+    );
+}
+
+#[test]
+fn an_unknown_status_is_rejected_with_exit_2() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_worklens"))
+        .args(["probe", "gnome", "--out", "/nonexistent-worklens-probe"])
+        .args(["--minutes", "1", "--status", "busy"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(err.contains("invalid value 'busy' for '--status"), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn print_events_prints_kinds_only() {
+    let Some(env) = Env::start().await else {
+        return;
+    };
+    let mut args = quick("1500");
+    args.push("--print-events");
+    let child = env.command(&args).spawn().unwrap();
+    env.paired().await;
+    for focus in [FOCUS_A, FOCUS_HIDDEN_APP, FOCUS_NONE] {
+        env.fake.emit("FocusChanged", Some(focus)).await.unwrap();
+    }
+    env.fake.emit("Locked", None).await.unwrap();
+    env.fake.emit("MenuAction", Some("quit")).await.unwrap();
+    let out = child.wait_with_output().await.unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    let lines: Vec<_> = stdout
+        .lines()
+        .filter(|l| !l.starts_with("frames="))
+        .collect();
+    for expected in [
+        "event Link Paired",
+        "event Session Unlocked",
+        "event Session Active",
+        "event Focus hidden=false",
+        "event Focus hidden=true reason=app",
+        "event Focus none",
+        "event Session Locked",
+        "tray Quit",
+    ] {
+        assert!(
+            lines.contains(&expected),
+            "missing {expected:?} in {stdout}"
+        );
+    }
+    for output in [&stdout, &stderr] {
+        for secret in ["Secret", "Merger", "Client", "4242", "org.example"] {
+            assert!(
+                !output.contains(secret),
+                "identity leaked ({secret}): {output}"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sigint_prints_the_summary_and_exits_130() {
+    let Some(env) = Env::start().await else {
+        return;
+    };
+    let child = env.command(&quick("30000")).spawn().unwrap();
+    env.paired().await;
+    env.fake.emit("FocusChanged", Some(FOCUS_A)).await.unwrap();
+    sleep(400).await;
+    let pid = child.id().unwrap().to_string();
+    let killed = std::process::Command::new("kill")
+        .args(["-INT", &pid])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    let out = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
+        .await
+        .expect("the probe stops on SIGINT")
+        .unwrap();
+    assert_eq!(out.status.code(), Some(130), "{out:?}");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(get(&summary(&stdout), "frames"), "1", "{stdout}");
+}
+
+#[test]
+fn a_bad_bus_address_names_that_bus_not_the_session_bus() {
+    let t = tempfile::tempdir().unwrap();
+    let address = format!("unix:path={}", t.path().join("no-bus").display());
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_worklens"))
+        .args(["probe", "gnome", "--duration-ms", "500", "--out"])
+        .arg(t.path().join("frames"))
+        .args(["--bus-address", &address, "--pair-file"])
+        .arg(t.path().join("pair"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(!err.contains("session bus"), "{err}");
+    assert!(err.contains(&address), "{err}");
 }

@@ -247,6 +247,7 @@ struct FakeState {
     failures: VecDeque<(&'static str, FakeFailure)>,
     pick_result: String,
     last_status: Option<(String, String)>,
+    last_capture: Option<(bool, u32, u32)>,
 }
 
 impl FakeState {
@@ -372,7 +373,7 @@ impl FakeIface {
     async fn capture_focused(
         &self,
         token: String,
-        _include_cursor: bool,
+        include_cursor: bool,
         scale_percent: u32,
         jpeg_quality: u32,
         #[zbus(header)] hdr: Header<'_>,
@@ -390,6 +391,7 @@ impl FakeIface {
             if !(10..=100).contains(&scale_percent) || !(30..=95).contains(&jpeg_quality) {
                 return Err(FakeError::BadArgs("out of range".into()));
             }
+            st.last_capture = Some((include_cursor, scale_percent, jpeg_quality));
             if let Some(f) = st.take_failure("CaptureFocused") {
                 return Err(f.error());
             }
@@ -507,6 +509,7 @@ impl FakeExtension {
             failures: VecDeque::new(),
             pick_result: "org.example.Picked".into(),
             last_status: None,
+            last_capture: None,
         }));
         let conn = zbus::connection::Builder::address(address)?
             .serve_at(
@@ -592,6 +595,12 @@ impl FakeExtension {
     /// What `PickWindow` returns.
     pub fn set_pick_result(&self, wm_class: &str) {
         lock(&self.state).pick_result = wm_class.to_owned();
+    }
+
+    /// `(include_cursor, scale_percent, jpeg_quality)` of the last
+    /// authorized, in-range `CaptureFocused`.
+    pub fn last_capture_args(&self) -> Option<(bool, u32, u32)> {
+        lock(&self.state).last_capture
     }
 
     /// The last accepted `SetStatus` `(state, label)`.
