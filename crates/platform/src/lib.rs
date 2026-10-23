@@ -12,7 +12,7 @@ pub mod types;
 pub use keystore::MemoryKeystore;
 pub use keystore::{Keystore, KeystoreError, SecretItem, UnavailableKeystore, ensure_frame_key};
 pub use types::{
-    BoxStream, CaptureError, CaptureRequest, CapturedFrame, FocusEvent, PlatformEvent,
+    BoxStream, CaptureError, CaptureRequest, CapturedFrame, FocusEvent, LinkStatus, PlatformEvent,
     SessionSignal, TrayAction, TrayState,
 };
 use worklens_core::BoxFuture;
@@ -30,7 +30,9 @@ pub struct Capabilities {
 
 /// An OS backend: events, capture, keystore, tray.
 pub trait Platform: Send + Sync {
-    /// Focus and session events, plus extension liveness.
+    /// Focus and session events, plus helper liveness and link status
+    /// (`ExtensionGone`, `ExtensionBack`, `Link`). A backend without a
+    /// helper never sends the last three.
     ///
     /// Single consumer: the first call returns the stream; every later call
     /// returns a stream that ends immediately.

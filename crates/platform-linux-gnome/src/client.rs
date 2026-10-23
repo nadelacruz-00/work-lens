@@ -79,7 +79,8 @@ impl GnomeConfig {
     }
 }
 
-/// Link to the extension as last observed.
+/// Link to the extension as last observed. Once settled it is also reported
+/// as [`PlatformEvent::Link`] (gone as `ExtensionGone`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkStatus {
     /// Not on the bus, or its owner is not gnome-shell.
@@ -90,6 +91,22 @@ pub enum LinkStatus {
     NotPaired,
     /// Paired: capture, picker and signals work.
     Paired,
+}
+
+impl LinkStatus {
+    /// The platform-level link, or `None` when the extension is gone.
+    fn settled(self) -> Option<worklens_platform::LinkStatus> {
+        use worklens_platform::LinkStatus as Link;
+        match self {
+            Self::ExtensionGone => None,
+            Self::ExtensionTooOld { found } => Some(Link::TooOld {
+                need: INTERFACE_VERSION,
+                found,
+            }),
+            Self::NotPaired => Some(Link::NotPaired),
+            Self::Paired => Some(Link::Paired),
+        }
+    }
 }
 
 struct State {
@@ -104,6 +121,10 @@ struct State {
     transient: bool,
     /// Last on-demand relink, for the rate limit.
     last_retry: Option<Instant>,
+    /// Link last reported through `PlatformEvent::Link`; `None` while gone.
+    reported: Option<worklens_platform::LinkStatus>,
+    /// The extension came back; `ExtensionBack` waits for the link to settle.
+    back_pending: bool,
 }
 
 /// What a token-bearing call needs.
@@ -208,6 +229,8 @@ impl GnomePlatform {
                 present: None,
                 transient: false,
                 last_retry: None,
+                reported: None,
+                back_pending: false,
             }),
             relink: tokio::sync::Mutex::new(()),
             events: events_tx,
@@ -424,6 +447,8 @@ impl Shared {
         st.owner = None;
         st.token = None;
         st.transient = false;
+        st.reported = None;
+        st.back_pending = false;
         let was = st.present.replace(false);
         drop(st);
         if was != Some(false) {
@@ -431,17 +456,34 @@ impl Shared {
         }
     }
 
-    /// A verified owner is on the bus; not yet paired.
+    /// A verified owner is on the bus; not yet paired. `ExtensionBack`, if
+    /// due, waits for [`Self::settle`].
     fn set_present(&self, owner: OwnedUniqueName) {
         let mut st = lock(&self.state);
         st.status = LinkStatus::NotPaired;
         st.owner = Some(owner);
         st.token = None;
         st.transient = false;
-        let was = st.present.replace(true);
+        if st.present.replace(true) == Some(false) {
+            st.back_pending = true;
+        }
+    }
+
+    /// The link has settled: sends a pending `ExtensionBack`, then `Link`
+    /// when the settled status differs from the last one reported.
+    fn settle(&self) {
+        let mut st = lock(&self.state);
+        let back = std::mem::take(&mut st.back_pending);
+        let link = st.status.settled().filter(|l| st.reported != Some(*l));
+        if link.is_some() {
+            st.reported = link;
+        }
         drop(st);
-        if was == Some(false) {
+        if back {
             self.emit(PlatformEvent::ExtensionBack);
+        }
+        if let Some(link) = link {
+            self.emit(PlatformEvent::Link(link));
         }
     }
 
@@ -531,7 +573,7 @@ impl Shared {
     /// the future is dropped before the link settles, the link is left
     /// NotPaired and transient so a later capture or pick relinks again.
     async fn relink_locked(&self) {
-        let guard = Unsettled(Some(self));
+        let guard = Unsettled::new(self);
         self.relink_steps().await;
         guard.disarm();
     }
@@ -633,10 +675,10 @@ impl Shared {
     /// After `AccessDenied`: re-verify the owner and pair again.
     async fn repair(&self) -> Result<Session, CaptureError> {
         let _lock = self.relink.lock().await;
-        let guard = Unsettled(Some(self));
+        let guard = Unsettled::new(self);
         let Some(owner) = self.verified_owner().await else {
-            guard.disarm();
             self.set_gone();
+            guard.disarm();
             return Err(CaptureError::ExtensionGone);
         };
         if lock(&self.state).owner.as_ref() == Some(&owner) {
@@ -682,25 +724,37 @@ impl Shared {
     }
 }
 
-/// Armed while a relink or re-pair awaits the bus. Dropped armed (the
-/// caller's future was cancelled mid-call), it marks the link transient so
-/// `take_retry` fires again instead of leaving it NotPaired for good.
-struct Unsettled<'a>(Option<&'a Shared>);
+/// Held while a relink or re-pair awaits the bus; reports the settled link
+/// when dropped. Dropped armed (the caller's future was cancelled mid-call),
+/// it first marks the link transient so `take_retry` fires again instead of
+/// leaving it NotPaired for good.
+struct Unsettled<'a> {
+    shared: &'a Shared,
+    armed: bool,
+}
 
-impl Unsettled<'_> {
+impl<'a> Unsettled<'a> {
+    fn new(shared: &'a Shared) -> Self {
+        Self {
+            shared,
+            armed: true,
+        }
+    }
+
     /// The link settled (Paired, too old, refused, gone or a transient
     /// failure already recorded): nothing to undo.
     fn disarm(mut self) {
-        self.0 = None;
+        self.armed = false;
     }
 }
 
 impl Drop for Unsettled<'_> {
     fn drop(&mut self) {
-        if let Some(shared) = self.0.take() {
+        if self.armed {
             tracing::warn!("WorkLens link check cancelled; it will be retried");
-            shared.set_unsettled();
+            self.shared.set_unsettled();
         }
+        self.shared.settle();
     }
 }
 

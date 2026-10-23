@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use futures_core::Stream;
 use worklens_platform::{
-    BoxStream, Capabilities, CaptureError, CaptureRequest, FocusEvent, Platform, PlatformEvent,
-    SessionSignal, TrayAction, TrayState,
+    BoxStream, Capabilities, CaptureError, CaptureRequest, FocusEvent, LinkStatus as Link,
+    Platform, PlatformEvent, SessionSignal, TrayAction, TrayState,
 };
 use worklens_platform_linux_gnome::introspect::interface_members;
 use worklens_platform_linux_gnome::protocol::{
@@ -70,6 +70,19 @@ impl Env {
     async fn connect(&self) -> GnomePlatform {
         GnomePlatform::connect(self.config()).await.unwrap()
     }
+
+    /// Connects, takes the event stream and drains what pairing sends (the
+    /// settled link and the extension's re-announced state).
+    async fn connect_paired(&self) -> (GnomePlatform, BoxStream<'static, PlatformEvent>) {
+        let p = self.connect().await;
+        let mut events = p.events();
+        let initial = drain(&mut events).await;
+        assert!(
+            initial.contains(&PlatformEvent::Link(Link::Paired)),
+            "{initial:?}"
+        );
+        (p, events)
+    }
 }
 
 async fn next_item<T>(s: &mut BoxStream<'static, T>) -> Option<T> {
@@ -81,6 +94,15 @@ async fn next<T: std::fmt::Debug>(s: &mut BoxStream<'static, T>) -> T {
         .await
         .expect("timed out waiting for a stream item")
         .expect("stream ended")
+}
+
+/// Every item until the stream has been quiet for [`QUIET`].
+async fn drain<T>(s: &mut BoxStream<'static, T>) -> Vec<T> {
+    let mut items = Vec::new();
+    while let Ok(Some(item)) = tokio::time::timeout(QUIET, next_item(s)).await {
+        items.push(item);
+    }
+    items
 }
 
 async fn assert_quiet<T: std::fmt::Debug>(s: &mut BoxStream<'static, T>) {
@@ -206,21 +228,29 @@ async fn a_second_connection_is_denied_capture() {
 async fn restart_emits_gone_then_back_and_repairs() {
     let env = env_or_skip!();
     let fake = env.fake().await;
-    let p = env.connect().await;
-    let mut events = p.events();
+    let (p, mut events) = env.connect_paired().await;
     assert_eq!(fake.count("Pair"), 1);
 
     fake.restart().await.unwrap();
     assert_eq!(next(&mut events).await, PlatformEvent::ExtensionGone);
     assert_eq!(next(&mut events).await, PlatformEvent::ExtensionBack);
+    // Back is sent once the link has settled.
+    assert_eq!(p.capabilities(), ALL);
+    assert_eq!(next(&mut events).await, PlatformEvent::Link(Link::Paired));
     wait_until("re-paired", || {
         fake.count("Pair") == 2 && fake.bound_sender() == p.unique_name()
     })
     .await;
     wait_until("status paired", || p.status() == LinkStatus::Paired).await;
     assert!(p.capture_focused(CaptureRequest::default()).await.is_ok());
-    // Exactly one Gone/Back pair, and no further Pair.
-    assert_quiet(&mut events).await;
+    // Exactly one Gone/Back pair, then the re-pair's re-announced state; no
+    // further Pair.
+    let rest = drain(&mut events).await;
+    assert!(
+        rest.iter()
+            .all(|e| matches!(e, PlatformEvent::Session(_) | PlatformEvent::Focus(_))),
+        "{rest:?}"
+    );
     assert_eq!(fake.count("Pair"), 2);
 }
 
@@ -266,8 +296,7 @@ async fn interface_zero_is_too_old_and_never_paired() {
 async fn malformed_focus_is_dropped_and_the_next_valid_one_delivered() {
     let env = env_or_skip!();
     let fake = env.fake().await;
-    let p = env.connect().await;
-    let mut events = p.events();
+    let (p, mut events) = env.connect_paired().await;
 
     fake.emit(signal::FOCUS_CHANGED, Some("{not json"))
         .await
@@ -303,8 +332,7 @@ async fn malformed_focus_is_dropped_and_the_next_valid_one_delivered() {
 async fn session_signals_become_session_events() {
     let env = env_or_skip!();
     let fake = env.fake().await;
-    let p = env.connect().await;
-    let mut events = p.events();
+    let (_p, mut events) = env.connect_paired().await;
 
     for (name, expected) in [
         (signal::LOCKED, SessionSignal::Locked),
@@ -367,8 +395,7 @@ async fn squatter_taking_over_never_receives_pair() {
     let mut opts = env.opts();
     opts.allow_replacement = true;
     let fake = FakeExtension::start(env.bus.address(), opts).await.unwrap();
-    let p = env.connect().await;
-    let mut events = p.events();
+    let (p, mut events) = env.connect_paired().await;
     assert_eq!(p.status(), LinkStatus::Paired);
 
     // The squatter replaces the fake as owner of the WorkLens name (one owner
@@ -388,11 +415,11 @@ async fn squatter_taking_over_never_receives_pair() {
     // The squatter leaves; the queued real extension owns the name again.
     squatter.release_name().await.unwrap();
     assert_eq!(next(&mut events).await, PlatformEvent::ExtensionBack);
+    assert_eq!(next(&mut events).await, PlatformEvent::Link(Link::Paired));
     wait_until("re-paired with the real extension", || {
         p.status() == LinkStatus::Paired && fake.bound_sender() == p.unique_name()
     })
     .await;
-    assert_quiet(&mut events).await;
     assert!(squatter.calls().is_empty(), "{:?}", squatter.calls());
 }
 
@@ -400,8 +427,7 @@ async fn squatter_taking_over_never_receives_pair() {
 async fn signals_are_unicast_to_the_paired_client_only() {
     let env = env_or_skip!();
     let fake = env.fake().await;
-    let p = env.connect().await;
-    let mut events = p.events();
+    let (_p, mut events) = env.connect_paired().await;
 
     // An unpaired observer subscribed to every WorkLens signal.
     let observer = env.bus.connect().await.unwrap();
@@ -461,11 +487,22 @@ async fn state_announced_right_after_pair_is_received() {
     let p = env.connect().await;
     let mut events = p.events();
 
+    // The settled link and the announced state race; the announced state
+    // keeps its order.
+    let got = drain(&mut events).await;
+    let announced: Vec<_> = got
+        .iter()
+        .filter(|e| !matches!(e, PlatformEvent::Link(_)))
+        .cloned()
+        .collect();
+    assert!(got.contains(&PlatformEvent::Link(Link::Paired)), "{got:?}");
     assert_eq!(
-        next(&mut events).await,
-        PlatformEvent::Session(SessionSignal::Locked)
+        announced,
+        [
+            PlatformEvent::Session(SessionSignal::Locked),
+            focus(FOCUS_A)
+        ]
     );
-    assert_eq!(next(&mut events).await, focus(FOCUS_A));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -594,11 +631,21 @@ async fn absent_at_start_then_appearing_pairs() {
 
     let fake = env.fake().await;
     assert_eq!(next(&mut events).await, PlatformEvent::ExtensionBack);
+    // Back is sent once the link has settled.
+    assert_eq!(p.capabilities(), ALL);
+    assert_eq!(next(&mut events).await, PlatformEvent::Link(Link::Paired));
     wait_until("status paired", || p.status() == LinkStatus::Paired).await;
     assert_eq!(fake.bound_sender(), p.unique_name());
     assert!(p.capture_focused(CaptureRequest::default()).await.is_ok());
-    // org.gnome.Shell and the WorkLens name appear back to back: one Pair.
-    assert_quiet(&mut events).await;
+    // org.gnome.Shell and the WorkLens name appear back to back: one Pair,
+    // and no second Back or Link.
+    let rest = drain(&mut events).await;
+    assert!(
+        !rest
+            .iter()
+            .any(|e| matches!(e, PlatformEvent::ExtensionBack | PlatformEvent::Link(_))),
+        "{rest:?}"
+    );
     assert_eq!(fake.count("Pair"), 1, "{:?}", fake.calls());
 }
 
@@ -625,8 +672,7 @@ async fn fake_introspection_matches_dbus_xml() {
 async fn signals_from_anyone_but_the_extension_are_ignored() {
     let env = env_or_skip!();
     let fake = env.fake().await;
-    let p = env.connect().await;
-    let mut events = p.events();
+    let (p, mut events) = env.connect_paired().await;
     let mut actions = p.tray_actions();
 
     // Another client forges unicast signals straight to us.
@@ -723,8 +769,7 @@ async fn dropping_connect_mid_pair_leaves_no_tasks_or_connection() {
 async fn forged_name_owner_changed_is_ignored() {
     let env = env_or_skip!();
     let _fake = env.fake().await;
-    let p = env.connect().await;
-    let mut events = p.events();
+    let (p, mut events) = env.connect_paired().await;
 
     // Another client claims, unicast to us, that the extension vanished.
     let forger = env.bus.connect().await.unwrap();
@@ -823,4 +868,76 @@ async fn a_capture_cancelled_mid_relink_leaves_the_link_retryable() {
     assert!(p.capture_focused(CaptureRequest::default()).await.is_ok());
     assert_eq!(fake.count("Pair"), 2);
     assert_eq!(p.status(), LinkStatus::Paired);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connecting_reports_the_settled_link() {
+    let env = env_or_skip!();
+    // Too old.
+    let mut opts = env.opts();
+    opts.interface_version = 0;
+    let old = FakeExtension::start(env.bus.address(), opts).await.unwrap();
+    let p = env.connect().await;
+    let mut events = p.events();
+    assert_eq!(
+        next(&mut events).await,
+        PlatformEvent::Link(Link::TooOld { need: 1, found: 0 })
+    );
+    assert_quiet(&mut events).await;
+    drop((p, events, old));
+
+    // Refused (the fake compares against a file the client never writes).
+    let env = env_or_skip!();
+    let mut opts = env.opts();
+    opts.pair_file = env.pair.with_file_name("other-pair");
+    let _refusing = FakeExtension::start(env.bus.address(), opts).await.unwrap();
+    let p = env.connect().await;
+    let mut events = p.events();
+    assert_eq!(
+        next(&mut events).await,
+        PlatformEvent::Link(Link::NotPaired)
+    );
+    assert_quiet(&mut events).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_on_demand_relink_reports_the_link_it_settles_on() {
+    let env = env_or_skip!();
+    let fake = env.fake().await;
+    fake.fail_next("GetInfo", FakeFailure::BadArgs);
+    let p = env.connect().await;
+    let mut events = p.events();
+    assert_eq!(
+        next(&mut events).await,
+        PlatformEvent::Link(Link::NotPaired)
+    );
+
+    assert!(p.capture_focused(CaptureRequest::default()).await.is_ok());
+    let got = drain(&mut events).await;
+    assert_eq!(
+        got.iter()
+            .filter(|e| matches!(e, PlatformEvent::Link(_)))
+            .collect::<Vec<_>>(),
+        [&PlatformEvent::Link(Link::Paired)],
+        "{got:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_re_pair_after_access_denied_reports_not_paired() {
+    let env = env_or_skip!();
+    let fake = env.fake().await;
+    let (p, mut events) = env.connect_paired().await;
+
+    fake.unbind();
+    fake.fail_next("Pair", FakeFailure::AccessDenied);
+    assert_eq!(
+        p.capture_focused(CaptureRequest::default()).await,
+        Err(CaptureError::NotPaired)
+    );
+    assert_eq!(
+        next(&mut events).await,
+        PlatformEvent::Link(Link::NotPaired)
+    );
+    assert_quiet(&mut events).await;
 }

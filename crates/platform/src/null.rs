@@ -7,8 +7,9 @@ use crate::{
 use worklens_core::BoxFuture;
 
 /// A platform that can do nothing. The UI shows the Degraded state. It never
-/// has events or tray actions, so its streams end immediately on every call,
-/// the first included, which satisfies the single-consumer contract.
+/// has events (no focus, session, liveness or `Link` events) or tray actions,
+/// so its streams end immediately on every call, the first included, which
+/// satisfies the single-consumer contract.
 #[derive(Debug, Default)]
 pub struct NullPlatform;
 

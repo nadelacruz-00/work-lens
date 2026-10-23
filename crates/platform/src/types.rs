@@ -26,13 +26,31 @@ pub enum SessionSignal {
     Active,
 }
 
+/// The settled link to a present backend helper (the GNOME Shell extension).
+/// Its absence is reported by [`PlatformEvent::ExtensionGone`] instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkStatus {
+    /// Capture, picker and signals work.
+    Paired,
+    /// Present, but pairing was refused or failed; capture is unavailable.
+    NotPaired,
+    /// Present with an interface older than the client needs.
+    TooOld { need: u32, found: u32 },
+}
+
 /// Events a platform backend emits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlatformEvent {
     Focus(FocusEvent),
     Session(SessionSignal),
+    /// The helper left the bus (or is no longer trusted).
     ExtensionGone,
+    /// The helper is back; sent once its link has settled, so capabilities
+    /// read on receipt are current. A [`PlatformEvent::Link`] follows.
     ExtensionBack,
+    /// The settled link changed: on connect, after the helper comes back,
+    /// and whenever a relink or re-pair ends in a different state.
+    Link(LinkStatus),
 }
 
 /// Capture failures.
