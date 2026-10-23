@@ -4,6 +4,8 @@
 pub mod dhash;
 pub mod envelope;
 #[cfg(feature = "tokio")]
+pub mod frames;
+#[cfg(feature = "tokio")]
 pub mod policy;
 
 /// Which capture cap was reached.

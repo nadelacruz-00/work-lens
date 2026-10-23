@@ -1,0 +1,870 @@
+//! Memory-first frame lifecycle (spec "Frame lifecycle", FRAME and BATCH
+//! state machines, 4c, 4d).
+//!
+//! Skeleton: behaviour arrives test by test.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Weak};
+
+use chrono::FixedOffset;
+use tokio::sync::Mutex;
+use tokio::task::{AbortHandle, JoinHandle, JoinSet};
+
+use super::CaptureError;
+use super::envelope::{self, FrameKey};
+use super::policy::{Frame, FrameSink};
+use crate::BoxFuture;
+use crate::llm::client::LlmClient;
+use crate::llm::error::LlmError;
+use crate::llm::pass1_prompt::{BatchContext, Pass1Frame};
+use crate::llm::timeline::merge_incremental;
+use crate::llm::{
+    BatchFailure, BatchInput, RetryPolicy, Sleeper, SummariseReport, record_calls, summarise_batch,
+};
+use crate::store::{Store, StoreError};
+use crate::tasks::{replace_session_tasks, session_tasks};
+use crate::time::{Clock, Millis};
+
+/// A batch is sent once it holds this many frames ...
+pub const BATCH_FRAMES: usize = 6;
+/// ... or this long after its first frame, whichever comes first.
+pub const BATCH_WINDOW_MS: u64 = 10 * 60_000;
+/// Frames held in memory before the oldest unsent batch is spilled.
+pub const MEMORY_CAP_FRAMES: usize = 300;
+/// Bytes held in memory before the oldest unsent batch is spilled.
+pub const MEMORY_CAP_BYTES: usize = 96 * 1024 * 1024;
+/// Spilled bytes are purged this long after the spill.
+pub const SPILL_RETENTION_MS: Millis = 24 * 3_600_000;
+/// Stop waits at most this long for in-flight uploads (4c).
+pub const STOP_CEILING_MS: u64 = 60_000;
+/// Settings key: capture time of the oldest frame held only in memory.
+pub const PENDING_SINCE_KEY: &str = "frames.pending_since";
+
+/// Batching, memory cap and retention; [`Default`] holds the spec's values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameConfig {
+    pub batch_frames: usize,
+    pub batch_window_ms: u64,
+    pub memory_cap_frames: usize,
+    pub memory_cap_bytes: usize,
+    pub spill_retention_ms: Millis,
+}
+
+impl Default for FrameConfig {
+    fn default() -> Self {
+        Self {
+            batch_frames: BATCH_FRAMES,
+            batch_window_ms: BATCH_WINDOW_MS,
+            memory_cap_frames: MEMORY_CAP_FRAMES,
+            memory_cap_bytes: MEMORY_CAP_BYTES,
+            spill_retention_ms: SPILL_RETENTION_MS,
+        }
+    }
+}
+
+/// One batch ready for pass 1: what [`summarise_batch`] needs besides the
+/// model settings the sender holds.
+pub struct OutgoingBatch {
+    pub batch_id: i64,
+    pub frames: Vec<Pass1Frame>,
+    pub context: BatchContext,
+    pub batch_end_ms: Millis,
+}
+
+impl std::fmt::Debug for OutgoingBatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OutgoingBatch")
+            .field("batch_id", &self.batch_id)
+            .field("frames", &self.frames)
+            .field("context", &self.context)
+            .field("batch_end_ms", &self.batch_end_ms)
+            .finish()
+    }
+}
+
+/// Sends one batch through pass 1. Production: [`SummariseSender`]; tests
+/// pass a fake. Called without the session mutex held.
+pub trait BatchSender: Send + Sync {
+    fn send(&self, batch: OutgoingBatch) -> BoxFuture<'_, SummariseReport>;
+}
+
+/// [`BatchSender`] over S2's [`summarise_batch`].
+pub struct SummariseSender {
+    pub client: Arc<dyn LlmClient>,
+    pub clock: Arc<dyn Clock>,
+    pub sleeper: Arc<dyn Sleeper>,
+    pub policy: RetryPolicy,
+    pub model: String,
+    pub fallback_models: Vec<String>,
+    pub never_include: Vec<String>,
+}
+
+impl BatchSender for SummariseSender {
+    fn send(&self, batch: OutgoingBatch) -> BoxFuture<'_, SummariseReport> {
+        Box::pin(async move {
+            let input = BatchInput {
+                batch_id: batch.batch_id,
+                frames: batch.frames,
+                context: batch.context,
+                batch_end_ms: batch.batch_end_ms,
+                model: self.model.clone(),
+                fallback_models: self.fallback_models.clone(),
+                never_include: self.never_include.clone(),
+            };
+            summarise_batch(
+                self.client.as_ref(),
+                self.clock.as_ref(),
+                self.sleeper.as_ref(),
+                &input,
+                &self.policy,
+            )
+            .await
+        })
+    }
+}
+
+/// The parts of the session state the frame store's tasks need, borrowed
+/// together under the session mutex.
+pub struct FrameParts<'a> {
+    pub frames: &'a mut FrameStore,
+    pub store: &'a Store,
+}
+
+/// Implemented by the session state that holds the frame store and the
+/// `Store` behind one `tokio::sync::Mutex`.
+pub trait FrameHost: Send + 'static {
+    fn frame_parts(&mut self) -> FrameParts<'_>;
+}
+
+/// What the frame store reports to the session (drained by
+/// [`FrameStore::take_notices`]).
+#[derive(Debug, Clone, PartialEq)]
+pub enum FrameNotice {
+    /// Frames of `batch_id` were spilled encrypted.
+    Spilled { batch_id: i64, frames: usize },
+    /// The frame key was unavailable: the frames were dropped, nothing was
+    /// written.
+    FramesLost { batch_id: i64, frames: usize },
+    /// Unauthorized or out of credits: the session should stop summarising.
+    SummarisingStopped { batch_id: i64, error: LlmError },
+    /// A capture failed or reached a cap (forwarded from the capture policy).
+    Capture { event_id: i64, error: CaptureError },
+}
+
+/// Which failed batches [`FrameStore::retry_spilled`] sends again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetryScope {
+    /// Batches in `failed` (transient failures, cap, exit, Stop).
+    Failed,
+    /// Also `failed_permanent` (the user's explicit Retry).
+    FailedAndPermanent,
+}
+
+/// What [`FrameStore::await_in_flight`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StopReport {
+    /// Uploads still running at the ceiling: marked failed and spilled.
+    pub stragglers: usize,
+}
+
+/// Frames lost in a crash, reported once at the next launch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LostFrames {
+    pub from_ms: Millis,
+    pub to_ms: Millis,
+    pub frames: usize,
+}
+
+impl LostFrames {
+    /// `HH:MM - HH:MM` in `offset`.
+    pub fn label(&self, offset: FixedOffset) -> String {
+        crate::format::format_range(self.from_ms, self.to_ms, offset)
+    }
+}
+
+/// A frame held in memory, with its `frames` row id.
+struct MemFrame {
+    id: i64,
+    event_id: i64,
+    captured_at_ms: Millis,
+    jpeg: Vec<u8>,
+}
+
+/// The batch collecting frames.
+struct OpenBatch {
+    id: i64,
+    frames: Vec<MemFrame>,
+    timer: Option<JoinHandle<()>>,
+}
+
+/// A batch whose upload task is running.
+struct InFlight {
+    /// The plaintext frames still held in memory (empty for a retry from
+    /// spilled blobs, or once spilled meanwhile).
+    frames: Vec<MemFrame>,
+    #[allow(dead_code)]
+    abort: AbortHandle,
+}
+
+/// The memory-first frame store of one session; see the module docs.
+pub struct FrameStore {
+    session_id: i64,
+    config: FrameConfig,
+    sender: Arc<dyn BatchSender>,
+    clock: Arc<dyn Clock>,
+    sleeper: Arc<dyn Sleeper>,
+    key: Option<FrameKey>,
+    shared: Option<Weak<Mutex<dyn FrameHost>>>,
+    open: Option<OpenBatch>,
+    in_flight: BTreeMap<i64, InFlight>,
+    uploads: JoinSet<()>,
+    closed: bool,
+    notices: Vec<FrameNotice>,
+}
+
+impl FrameStore {
+    pub fn new(
+        session_id: i64,
+        config: FrameConfig,
+        sender: Arc<dyn BatchSender>,
+        clock: Arc<dyn Clock>,
+        sleeper: Arc<dyn Sleeper>,
+    ) -> Self {
+        Self {
+            session_id,
+            config,
+            sender,
+            clock,
+            sleeper,
+            key: None,
+            shared: None,
+            open: None,
+            in_flight: BTreeMap::new(),
+            uploads: JoinSet::new(),
+            closed: false,
+            notices: Vec::new(),
+        }
+    }
+
+    /// Hands in the session mutex this store lives behind.
+    pub fn attach<H: FrameHost>(&mut self, shared: &Arc<Mutex<H>>) {
+        let erased: Arc<Mutex<dyn FrameHost>> = shared.clone();
+        self.shared = Some(Arc::downgrade(&erased));
+    }
+
+    /// Sets (or clears) the frame key.
+    pub fn set_frame_key(&mut self, key: Option<FrameKey>) {
+        self.key = key;
+    }
+
+    /// A kept frame from the capture policy: written as a `captured` row
+    /// (no bytes) and held in memory in the open batch, which is sent at
+    /// [`FrameConfig::batch_frames`] frames.
+    pub fn accept(&mut self, store: &Store, frame: Frame) -> Result<(), StoreError> {
+        let now = self.clock.now_ms();
+        let batch_id = match &self.open {
+            Some(open) => open.id,
+            None => {
+                store.conn().execute(
+                    "INSERT INTO batches(session_id, state, opened_at) VALUES (?1, 'open', ?2)",
+                    rusqlite::params![self.session_id, now],
+                )?;
+                let id = store.conn().last_insert_rowid();
+                let timer = self.arm_window(id);
+                self.open = Some(OpenBatch {
+                    id,
+                    frames: Vec::new(),
+                    timer,
+                });
+                id
+            }
+        };
+        store.conn().execute(
+            "INSERT INTO frames(event_id, batch_id, captured_at, dhash, state)
+             VALUES (?1, ?2, ?3, ?4, 'captured')",
+            rusqlite::params![
+                frame.event_id,
+                batch_id,
+                frame.captured_at_ms,
+                dhash_to_sql(frame.dhash)
+            ],
+        )?;
+        let id = store.conn().last_insert_rowid();
+        let full = self.open.as_mut().is_some_and(|open| {
+            open.frames.push(MemFrame {
+                id,
+                event_id: frame.event_id,
+                captured_at_ms: frame.captured_at_ms,
+                jpeg: frame.jpeg,
+            });
+            open.frames.len() >= self.config.batch_frames
+        });
+        if full {
+            self.seal_open(store)?;
+        }
+        self.enforce_memory_cap(store)?;
+        self.sync_pending_since(store)
+    }
+
+    /// A capture failure or cap, forwarded as a notice.
+    pub fn capture_error(&mut self, event_id: i64, error: &CaptureError) {
+        self.notices.push(FrameNotice::Capture {
+            event_id,
+            error: error.clone(),
+        });
+    }
+
+    /// Sends the open batch now, whatever its size.
+    pub fn flush(&mut self, _store: &Store) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    /// Stop (4c): sends the open batch, then refuses every later send.
+    pub fn close_queue(&mut self, _store: &Store) -> Result<(), StoreError> {
+        self.closed = true;
+        Ok(())
+    }
+
+    /// Stop (4c): waits for every in-flight upload, at most `ceiling_ms`;
+    /// stragglers are marked failed and spilled.
+    pub async fn await_in_flight<H: FrameHost>(
+        _shared: &Arc<Mutex<H>>,
+        _ceiling_ms: u64,
+    ) -> Result<StopReport, StoreError> {
+        Ok(StopReport::default())
+    }
+
+    /// Sends the spilled frames of failed batches again, from their blobs.
+    pub fn retry_spilled(
+        &mut self,
+        _store: &Store,
+        _scope: RetryScope,
+    ) -> Result<usize, StoreError> {
+        Ok(0)
+    }
+
+    /// Purges spilled bytes older than the retention (24 h): the rows become
+    /// `purged` with no bytes. Returns the frames purged.
+    pub fn purge_expired(&mut self, store: &Store) -> Result<usize, StoreError> {
+        let cutoff = self.clock.now_ms() - self.config.spill_retention_ms;
+        let n = store.conn().execute(
+            "UPDATE frames SET state = 'purged', bytes_encrypted = NULL
+             WHERE state = 'spilled' AND spilled_at <= ?1",
+            [cutoff],
+        )?;
+        if n > 0 {
+            tracing::info!(frames = n, "spilled frames purged after 24 h");
+        }
+        Ok(n)
+    }
+
+    /// Purges every spilled frame now (the user's Discard). Idempotent.
+    pub fn discard_spilled(&mut self, store: &Store) -> Result<usize, StoreError> {
+        let n = store.conn().execute(
+            "UPDATE frames SET state = 'purged', bytes_encrypted = NULL WHERE state = 'spilled'",
+            [],
+        )?;
+        tracing::info!(frames = n, "spilled frames discarded");
+        Ok(n)
+    }
+
+    /// App exit: closes the queue and spills every frame held in memory
+    /// (open batch and in-flight uploads), marking their batches failed. An
+    /// upload that still succeeds afterwards marks its frames uploaded and
+    /// deletes their blobs (spec 4d). Returns the frames spilled.
+    pub fn spill_all_on_exit(&mut self, store: &Store) -> Result<usize, StoreError> {
+        self.closed = true;
+        let mut spilled = 0;
+        let in_flight: Vec<(i64, Vec<MemFrame>)> = self
+            .in_flight
+            .iter_mut()
+            .map(|(id, f)| (*id, std::mem::take(&mut f.frames)))
+            .collect();
+        for (batch_id, frames) in in_flight {
+            self.fail_batch(store, batch_id, "app exit before the upload finished")?;
+            spilled += self.spill(store, batch_id, frames)?;
+        }
+        if let Some(open) = self.open.take() {
+            if let Some(timer) = open.timer {
+                timer.abort();
+            }
+            self.fail_batch(store, open.id, "app exit")?;
+            spilled += self.spill(store, open.id, open.frames)?;
+        }
+        self.sync_pending_since(store)?;
+        Ok(spilled)
+    }
+
+    /// Notices since the last call.
+    pub fn take_notices(&mut self) -> Vec<FrameNotice> {
+        std::mem::take(&mut self.notices)
+    }
+
+    /// Frames held in memory (open batch and in-flight uploads).
+    pub fn memory_frames(&self) -> usize {
+        self.open.as_ref().map_or(0, |o| o.frames.len())
+            + self
+                .in_flight
+                .values()
+                .map(|f| f.frames.len())
+                .sum::<usize>()
+    }
+
+    /// Uploads running.
+    pub fn in_flight(&self) -> usize {
+        self.in_flight.len()
+    }
+
+    #[allow(dead_code)]
+    fn unused(&self) -> (i64, FrameConfig, bool, usize) {
+        let _ = (
+            &self.sender,
+            &self.clock,
+            &self.sleeper,
+            &self.shared,
+            &self.uploads,
+        );
+        (self.session_id, self.config, self.closed, 0)
+    }
+
+    /// Memory cap (300 frames or 96 MB): reaching it is a failure. Spills
+    /// the oldest batch still holding frames in memory until below the cap:
+    /// an in-flight batch keeps `sending` (its upload decides, spec 4d), the
+    /// open batch becomes `failed`.
+    fn enforce_memory_cap(&mut self, store: &Store) -> Result<(), StoreError> {
+        loop {
+            let held = self
+                .open
+                .iter()
+                .flat_map(|o| o.frames.iter())
+                .chain(self.in_flight.values().flat_map(|f| f.frames.iter()));
+            let (frames, bytes) =
+                held.fold((0usize, 0usize), |(n, b), f| (n + 1, b + f.jpeg.len()));
+            if frames < self.config.memory_cap_frames && bytes < self.config.memory_cap_bytes {
+                return Ok(());
+            }
+            tracing::warn!(
+                frames,
+                bytes,
+                "frame memory cap reached; spilling the oldest batch"
+            );
+            let oldest_in_flight = self
+                .in_flight
+                .iter_mut()
+                .find(|(_, f)| !f.frames.is_empty())
+                .map(|(id, f)| (*id, std::mem::take(&mut f.frames)));
+            if let Some((batch_id, frames)) = oldest_in_flight {
+                self.spill(store, batch_id, frames)?;
+            } else if let Some(open) = self.open.take() {
+                if let Some(timer) = open.timer {
+                    timer.abort();
+                }
+                self.fail_batch(store, open.id, "memory cap reached")?;
+                self.spill(store, open.id, open.frames)?;
+            } else {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Marks `batch_id` failed with `reason`.
+    fn fail_batch(&self, store: &Store, batch_id: i64, reason: &str) -> Result<(), StoreError> {
+        store.conn().execute(
+            "UPDATE batches SET state = 'failed', closed_at = COALESCE(closed_at, ?2), last_error = ?3
+             WHERE id = ?1",
+            rusqlite::params![batch_id, self.clock.now_ms(), reason],
+        )?;
+        Ok(())
+    }
+
+    /// Starts the timer that sends batch `batch_id` once
+    /// [`FrameConfig::batch_window_ms`] has passed since its first frame.
+    fn arm_window(&self, batch_id: i64) -> Option<JoinHandle<()>> {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            tracing::error!(batch_id, "no tokio runtime: batch window timer not armed");
+            return None;
+        };
+        let shared = self.shared.clone();
+        let sleeper = self.sleeper.clone();
+        let window_ms = self.config.batch_window_ms;
+        Some(runtime.spawn(async move {
+            sleeper.sleep_ms(window_ms).await;
+            let Some(state) = shared.and_then(|w| w.upgrade()) else {
+                return;
+            };
+            let mut guard = state.lock().await;
+            let parts = guard.frame_parts();
+            if let Err(e) = parts.frames.on_window_elapsed(parts.store, batch_id) {
+                tracing::error!(batch_id, error = %e, "batch window send failed");
+            }
+        }))
+    }
+
+    /// The window of `batch_id` elapsed: send it if it is still open.
+    fn on_window_elapsed(&mut self, store: &Store, batch_id: i64) -> Result<(), StoreError> {
+        if self.open.as_ref().is_some_and(|o| o.id == batch_id) {
+            self.seal_open(store)?;
+        }
+        self.sync_pending_since(store)
+    }
+
+    /// Closes the open batch and hands it to an upload task.
+    fn seal_open(&mut self, store: &Store) -> Result<(), StoreError> {
+        let Some(open) = self.open.take() else {
+            return Ok(());
+        };
+        if let Some(timer) = open.timer {
+            timer.abort();
+        }
+        let now = self.clock.now_ms();
+        store.conn().execute(
+            "UPDATE batches SET state = 'sending', closed_at = ?2 WHERE id = ?1",
+            rusqlite::params![open.id, now],
+        )?;
+        let frames: Vec<Pass1Frame> = open
+            .frames
+            .iter()
+            .map(|f| (f.event_id, f.captured_at_ms, f.jpeg.clone()))
+            .enumerate()
+            .map(|(i, f)| pass1_frame(store, i, f))
+            .collect::<Result<_, _>>()?;
+        let outgoing = OutgoingBatch {
+            batch_id: open.id,
+            frames,
+            context: batch_context(store, self.session_id, open.id)?,
+            batch_end_ms: now,
+        };
+        self.dispatch(open.id, open.frames, outgoing);
+        Ok(())
+    }
+
+    /// Spawns the upload of `outgoing` into the `JoinSet`.
+    fn dispatch(&mut self, batch_id: i64, frames: Vec<MemFrame>, outgoing: OutgoingBatch) {
+        let shared = self.shared.clone();
+        let sender = self.sender.clone();
+        let task = async move {
+            let report = sender.send(outgoing).await;
+            deliver(shared, batch_id, report).await;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            tracing::error!(batch_id, "no tokio runtime: batch not sent");
+            return;
+        };
+        let abort = self.uploads.spawn_on(task, &runtime);
+        self.in_flight.insert(batch_id, InFlight { frames, abort });
+    }
+
+    /// An upload task finished (under the session mutex).
+    fn on_sent(
+        &mut self,
+        store: &Store,
+        batch_id: i64,
+        report: SummariseReport,
+    ) -> Result<(), StoreError> {
+        let entry = self.in_flight.remove(&batch_id);
+        if let Err(e) = record_calls(store, &report.calls) {
+            tracing::error!(batch_id, error = %e, "llm calls not recorded");
+        }
+        let attempts = i64::try_from(report.calls.len()).unwrap_or(i64::MAX);
+        let now = self.clock.now_ms();
+        if let Ok(outcome) = report.result {
+            let tx = store.conn().unchecked_transaction()?;
+            tx.execute(
+                "UPDATE frames SET state = 'uploaded', uploaded_at = ?2, bytes_encrypted = NULL
+                 WHERE batch_id = ?1 AND state IN ('captured', 'spilled')",
+                rusqlite::params![batch_id, now],
+            )?;
+            tx.execute(
+                "UPDATE batches SET state = 'done', attempts = attempts + ?2,
+                   closed_at = COALESCE(closed_at, ?3), last_error = NULL
+                 WHERE id = ?1",
+                rusqlite::params![batch_id, attempts, now],
+            )?;
+            tx.commit()?;
+            drop(entry);
+            let session_id: i64 = store.conn().query_row(
+                "SELECT session_id FROM batches WHERE id = ?1",
+                [batch_id],
+                |r| r.get(0),
+            )?;
+            let mut timeline = session_tasks(store, session_id)?;
+            merge_incremental(&mut timeline, outcome.entries);
+            replace_session_tasks(store, session_id, &timeline)?;
+        } else if let Err(failure) = report.result {
+            // Failed / Stopped -> failed (retried later); Permanent (refusal,
+            // empty, rejected, EmptyFrame per R5) -> failed_permanent. Every
+            // failure spills; spilled bytes are kept 24 h either way.
+            let (state, error) = match failure {
+                BatchFailure::Permanent(e) => ("failed_permanent", e),
+                BatchFailure::Failed(e) => ("failed", e),
+                BatchFailure::Stopped(e) => {
+                    self.notices.push(FrameNotice::SummarisingStopped {
+                        batch_id,
+                        error: e.clone(),
+                    });
+                    ("failed", e)
+                }
+            };
+            tracing::warn!(batch_id, state, error = %error, "batch failed; spilling its frames");
+            store.conn().execute(
+                "UPDATE batches SET state = ?5, attempts = attempts + ?2,
+                   closed_at = COALESCE(closed_at, ?3), last_error = ?4
+                 WHERE id = ?1",
+                rusqlite::params![batch_id, attempts, now, error.to_string(), state],
+            )?;
+            self.spill(store, batch_id, entry.map(|e| e.frames).unwrap_or_default())?;
+        }
+        self.sync_pending_since(store)
+    }
+
+    /// Spills `frames` of `batch_id` encrypted (spec 4d: only rows still
+    /// `captured`; an uploaded or already spilled row is skipped). Without a
+    /// frame key the frames are dropped and marked `purged`: no bytes are
+    /// written. Returns the frames spilled.
+    fn spill(
+        &mut self,
+        store: &Store,
+        batch_id: i64,
+        frames: Vec<MemFrame>,
+    ) -> Result<usize, StoreError> {
+        if frames.is_empty() {
+            return Ok(0);
+        }
+        let now = self.clock.now_ms();
+        // Encrypt first; a frame that cannot be sealed (no key, CSPRNG
+        // failure) is dropped, never written in plaintext.
+        let mut sealed: Vec<(i64, Vec<u8>)> = Vec::with_capacity(frames.len());
+        let mut lost: Vec<i64> = Vec::new();
+        for f in &frames {
+            match self
+                .key
+                .as_ref()
+                .map(|key| envelope::seal(key, f.id, &f.jpeg))
+            {
+                Some(Ok(blob)) => sealed.push((f.id, blob)),
+                Some(Err(e)) => {
+                    tracing::error!(frame_id = f.id, error = %e, "frame not encrypted; dropped");
+                    lost.push(f.id);
+                }
+                None => lost.push(f.id),
+            }
+        }
+        drop(frames);
+        let tx = store.conn().unchecked_transaction()?;
+        let mut spilled = 0;
+        for (id, blob) in &sealed {
+            spilled += tx.execute(
+                "UPDATE frames SET state = 'spilled', spilled_at = ?2, bytes_encrypted = ?3
+                 WHERE id = ?1 AND state = 'captured'",
+                rusqlite::params![id, now, blob],
+            )?;
+        }
+        let mut dropped = 0;
+        for id in &lost {
+            dropped += tx.execute(
+                "UPDATE frames SET state = 'purged' WHERE id = ?1 AND state = 'captured'",
+                [id],
+            )?;
+        }
+        tx.commit()?;
+        if dropped > 0 {
+            tracing::warn!(
+                batch_id,
+                frames = dropped,
+                "frame key unavailable: frames dropped"
+            );
+            self.notices.push(FrameNotice::FramesLost {
+                batch_id,
+                frames: dropped,
+            });
+        }
+        if spilled > 0 {
+            self.notices.push(FrameNotice::Spilled {
+                batch_id,
+                frames: spilled,
+            });
+        }
+        Ok(spilled)
+    }
+
+    /// Writes the capture time of the oldest frame held only in memory to
+    /// [`PENDING_SINCE_KEY`], or clears it when memory holds none.
+    fn sync_pending_since(&self, store: &Store) -> Result<(), StoreError> {
+        let oldest = self
+            .open
+            .iter()
+            .flat_map(|o| o.frames.iter())
+            .chain(self.in_flight.values().flat_map(|f| f.frames.iter()))
+            .map(|f| f.captured_at_ms)
+            .min();
+        match oldest {
+            Some(ms) => store.conn().execute(
+                "INSERT INTO settings(key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                rusqlite::params![PENDING_SINCE_KEY, ms.to_string()],
+            )?,
+            None => store
+                .conn()
+                .execute("DELETE FROM settings WHERE key = ?1", [PENDING_SINCE_KEY])?,
+        };
+        Ok(())
+    }
+}
+
+/// Applies an upload's report under the session mutex. A session dropped
+/// meanwhile discards it.
+async fn deliver(
+    shared: Option<Weak<Mutex<dyn FrameHost>>>,
+    batch_id: i64,
+    report: SummariseReport,
+) {
+    let Some(state) = shared.and_then(|w| w.upgrade()) else {
+        tracing::warn!(batch_id, "batch result dropped: the session is gone");
+        return;
+    };
+    let mut guard = state.lock().await;
+    let parts = guard.frame_parts();
+    if let Err(e) = parts.frames.on_sent(parts.store, batch_id, report) {
+        tracing::error!(batch_id, error = %e, "batch result not stored");
+    }
+}
+
+/// R7: `frames.dhash` holds the u64 bit pattern as an i64.
+fn dhash_to_sql(dhash: u64) -> i64 {
+    dhash as i64
+}
+
+/// The inverse of [`dhash_to_sql`].
+#[allow(dead_code)]
+fn dhash_from_sql(value: i64) -> u64 {
+    value as u64
+}
+
+/// Frame `index` of a batch, annotated with its event's app and title.
+fn pass1_frame(
+    store: &Store,
+    index: usize,
+    (event_id, captured_at_ms, jpeg): (i64, Millis, Vec<u8>),
+) -> Result<Pass1Frame, StoreError> {
+    let (app, window): (Option<String>, Option<String>) = store
+        .conn()
+        .query_row(
+            "SELECT app_id, title FROM events WHERE id = ?1",
+            [event_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .or_else(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => Ok((None, None)),
+            other => Err(other),
+        })?;
+    Ok(Pass1Frame {
+        index: u32::try_from(index).unwrap_or(u32::MAX),
+        captured_at_ms,
+        jpeg,
+        app: app.unwrap_or_default(),
+        window: window.unwrap_or_default(),
+    })
+}
+
+/// Pass-1 context of `batch_id`: its 1-based number in the session, the
+/// session start and the titles merged so far.
+fn batch_context(
+    store: &Store,
+    session_id: i64,
+    batch_id: i64,
+) -> Result<BatchContext, StoreError> {
+    let (number, session_start_ms): (i64, Millis) = store.conn().query_row(
+        "SELECT (SELECT count(*) FROM batches WHERE session_id = ?1 AND id <= ?2),
+                (SELECT started_at FROM sessions WHERE id = ?1)",
+        rusqlite::params![session_id, batch_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok(BatchContext {
+        batch_number: u32::try_from(number).unwrap_or(u32::MAX),
+        session_start_ms,
+        previous_titles: session_tasks(store, session_id)?
+            .into_iter()
+            .map(|t| t.title)
+            .collect(),
+    })
+}
+
+impl FrameSink for FrameParts<'_> {
+    fn accept(&mut self, frame: Frame) {
+        if let Err(e) = self.frames.accept(self.store, frame) {
+            tracing::error!(error = %e, "frame not stored");
+        }
+    }
+
+    fn capture_error(&mut self, event_id: i64, error: &CaptureError) {
+        self.frames.capture_error(event_id, error);
+    }
+}
+
+/// Frames waiting encrypted (the header's "N frames waiting encrypted").
+pub fn spilled_count(store: &Store) -> Result<usize, StoreError> {
+    let n: i64 = store.conn().query_row(
+        "SELECT count(*) FROM frames WHERE state = 'spilled'",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(usize::try_from(n).unwrap_or(0))
+}
+
+/// At launch, before any session starts: the frames that were only in
+/// memory when the app last died, as a time range; marks them lost.
+///
+/// The range runs from [`PENDING_SINCE_KEY`] (the oldest frame that was
+/// only in memory) to the newest `captured` row. Those rows become `purged`,
+/// their `open`/`sending` batches `failed`, and the setting is cleared, so
+/// the loss is reported once. Call it before the new session's
+/// [`FrameStore`] accepts a frame.
+pub fn lost_frames_on_launch(store: &Store) -> Result<Option<LostFrames>, StoreError> {
+    let since: Option<Millis> = store
+        .conn()
+        .query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            [PENDING_SINCE_KEY],
+            |r| r.get::<_, String>(0),
+        )
+        .map(Some)
+        .or_else(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => Ok(None),
+            other => Err(other),
+        })?
+        .and_then(|v| v.parse().ok());
+    let (count, first, last): (i64, Option<Millis>, Option<Millis>) = store.conn().query_row(
+        "SELECT count(*), min(captured_at), max(captured_at) FROM frames WHERE state = 'captured'",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let Some(from_ms) = since.or(first) else {
+        return Ok(None);
+    };
+    let to_ms = last.map_or(from_ms, |l| l.max(from_ms));
+    let tx = store.conn().unchecked_transaction()?;
+    tx.execute(
+        "UPDATE frames SET state = 'purged' WHERE state = 'captured'",
+        [],
+    )?;
+    tx.execute(
+        "UPDATE batches SET state = 'failed', last_error = 'lost: the app exited with frames in memory'
+         WHERE state IN ('open', 'sending')",
+        [],
+    )?;
+    tx.execute("DELETE FROM settings WHERE key = ?1", [PENDING_SINCE_KEY])?;
+    tx.commit()?;
+    let lost = LostFrames {
+        from_ms,
+        to_ms,
+        frames: usize::try_from(count).unwrap_or(0),
+    };
+    tracing::warn!(
+        frames = lost.frames,
+        "frames lost from memory when the app last exited"
+    );
+    Ok(Some(lost))
+}
+
+#[cfg(test)]
+mod tests;
