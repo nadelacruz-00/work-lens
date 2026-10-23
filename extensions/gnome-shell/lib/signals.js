@@ -7,14 +7,15 @@ const IDLE_DEFAULT_MINUTES = 5;
 
 /**
  * @returns {string} FocusChanged JSON; identity fields are null when the app is
- *   hidden, and a missing class (or no focused window) counts as hidden.
+ *   hidden, and a missing class (or no focused window) counts as hidden. A
+ *   non-positive pid (Meta's "unknown") is null.
  */
 export function focusPayload({wmClass, title, pid, windowId, hiddenApps, now}) {
     const hidden = isHidden(wmClass, hiddenApps);
     return JSON.stringify({
         wmClass: hidden ? null : wmClass,
         title: hidden ? null : title ?? null,
-        pid: hidden ? null : pid ?? null,
+        pid: hidden || !(pid > 0) ? null : pid,
         windowId: hidden ? null : windowId ?? null,
         hidden,
         ts: now,

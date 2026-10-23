@@ -23,6 +23,10 @@ describe('focusPayload', () => {
         const o = JSON.parse(focusPayload({...base, wmClass: null, title: null, pid: null, windowId: null}));
         assert.deepEqual(o, {wmClass: null, title: null, pid: null, windowId: null, hidden: true, ts: 1700000000000});
     });
+    it('an unknown pid (0 or -1 from Meta) is null', () => {
+        assert.equal(JSON.parse(focusPayload({...base, pid: 0})).pid, null);
+        assert.equal(JSON.parse(focusPayload({...base, pid: -1})).pid, null);
+    });
     it('a window without a class fails closed even when it has a title', () => {
         for (const wmClass of [null, undefined, '']) {
             const o = JSON.parse(focusPayload({...base, wmClass}));
