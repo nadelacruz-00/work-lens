@@ -24,6 +24,9 @@ pub enum LlmError {
     Empty,
     #[error("model returned invalid frame indices")]
     BadIndices,
+    /// A batch frame (by index) has no JPEG data; nothing was sent.
+    #[error("frame {0} has no image data")]
+    EmptyFrame(u32),
     #[error("request rejected (HTTP {0})")]
     Rejected(u16),
     #[error("network error: {0}")]
@@ -79,6 +82,7 @@ mod tests {
             LlmError::Refusal,
             LlmError::Empty,
             LlmError::BadIndices,
+            LlmError::EmptyFrame(0),
             LlmError::Rejected(400),
         ];
         assert!(retryable.iter().all(LlmError::is_retryable));

@@ -177,6 +177,7 @@ fn status_name(err: &LlmError) -> &'static str {
         LlmError::Refusal => "refusal",
         LlmError::Empty => "empty",
         LlmError::BadIndices => "bad_indices",
+        LlmError::EmptyFrame(_) => "empty_frame",
         LlmError::Network(_) => "network",
         LlmError::Rejected(_) => "rejected",
     }
@@ -261,7 +262,8 @@ pub fn record_calls(store: &Store, calls: &[LlmCallRecord]) -> Result<(), StoreE
 /// `policy.max_attempts` attempts in total, sleeping `delays_ms[n-1]` before
 /// attempt `n+1`. Invalid JSON gets one re-ask in JSON mode, an empty or
 /// refused reply one plain retry; none of those sleep. Every attempt writes one
-/// `llm_calls` row.
+/// `llm_calls` row. A frame with no JPEG data fails the batch as
+/// `Permanent(EmptyFrame)` before any call.
 pub async fn summarise_batch(
     client: &dyn LlmClient,
     clock: &dyn Clock,
@@ -282,6 +284,11 @@ async fn run_attempts(
     policy: &RetryPolicy,
     calls: &mut Vec<LlmCallRecord>,
 ) -> Result<BatchOutcome, BatchFailure> {
+    // An empty frame would desynchronise the images from the annotated frame
+    // list (or be rejected by the API); refuse the batch before any call.
+    if let Some(f) = input.frames.iter().find(|f| f.jpeg.is_empty()) {
+        return Err(BatchFailure::Permanent(LlmError::EmptyFrame(f.index)));
+    }
     let (system_prompt, user_text, images) =
         build_pass1(&input.frames, &input.context, &input.never_include);
     let batch_frames: Vec<BatchFrame> = input
@@ -875,6 +882,28 @@ mod tests {
         );
         assert!(!out.contains("171"), "{out}");
         assert!(out.contains("batch_id: 7") && out.contains("model: \"m-main\""));
+    }
+
+    #[tokio::test]
+    async fn empty_frame_is_rejected_before_any_call() {
+        let client = FakeLlmClient::new();
+        client.push_complete(Ok(completion(GOOD, None)));
+        let mut inp = input();
+        inp.frames[1].jpeg.clear();
+        let report = summarise_batch(
+            &client,
+            &FakeClock::new(0),
+            &RecordingSleeper::new(),
+            &inp,
+            &RetryPolicy::default(),
+        )
+        .await;
+        assert!(matches!(
+            report.result,
+            Err(BatchFailure::Permanent(LlmError::EmptyFrame(1)))
+        ));
+        assert!(report.calls.is_empty());
+        assert!(client.requests().is_empty());
     }
 
     #[tokio::test]

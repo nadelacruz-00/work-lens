@@ -163,7 +163,9 @@ fn map_status(status: u16) -> LlmError {
 
 fn build_body(req: &LlmRequest, json_mode: bool) -> Value {
     let mut content = vec![json!({"type": "text", "text": req.user_text})];
-    for image in req.images.iter().filter(|i| !i.jpeg.is_empty()) {
+    // Every image is sent, in order: the user text promises the images match
+    // the frame list one to one. Empty frames are rejected by summarise_batch.
+    for image in &req.images {
         content.push(json!({
             "type": "image_url",
             "image_url": {"url": format!("data:image/jpeg;base64,{}", base64_encode(&image.jpeg))},
@@ -290,6 +292,24 @@ mod tests {
             }],
             json_mode: true,
         }
+    }
+
+    #[test]
+    fn body_sends_one_image_part_per_request_image() {
+        // No silent skipping: dropping an image would shift every later
+        // image against its annotation. Empty frames are rejected upstream.
+        let mut r = request();
+        r.images.push(LlmImage {
+            jpeg: vec![],
+            annotation: "{}".into(),
+        });
+        r.images.push(LlmImage {
+            jpeg: vec![1],
+            annotation: "{}".into(),
+        });
+        let body = build_body(&r, true);
+        let parts = body["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(parts.len(), 1 + r.images.len());
     }
 
     fn ok_body(content: Value) -> Value {
