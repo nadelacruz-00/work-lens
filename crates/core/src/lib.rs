@@ -15,6 +15,7 @@ pub mod llm;
 pub mod rules;
 pub mod secret;
 pub mod store;
+pub mod tasks;
 pub mod time;
 
 /// Boxed `Send` future returned by async trait methods.
