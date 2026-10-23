@@ -1,0 +1,638 @@
+//! The recording session (spec SESSION state machine, F4, 4a-4d).
+//!
+//! [`Session`] owns the one [`Store`] and every S4 component — [`EventLog`],
+//! [`Gate`], [`CapturePolicy`] and [`FrameStore`] — behind one
+//! `tokio::sync::Mutex<SessionState>` (ruling R12), wires them together and
+//! runs Stop & Summarize (pass 2 → EOD draft).
+//!
+//! # State machine
+//!
+//! ```text
+//!  idle ──start──► recording ──pause──► paused ──resume / timer──► recording
+//!   ▲                 │   ▲  lock/idle/sleep: same state, away reason kept
+//!   │                 │   └───────────────────────────────────────┘
+//!   │      stop_and_summarize (from recording or paused)
+//!   └── summarizing ◄─┘   (back to idle when pass 2 is done or failed)
+//! ```
+//!
+//! Any other command is rejected with [`SessionError::InvalidTransition`]
+//! and logged at warn (pause from idle, stop from idle, start while
+//! summarizing, ...). A timed pause resumes by itself at `until_ms`.
+//! Lock, idle and sleep never change the user-visible [`Phase`]: they open
+//! an AFK gap in the event log and the reason is kept in memory
+//! ([`SessionStatus::away`], logged at info). `sessions.state` and
+//! `sessions.pause_reason` hold only the user-visible phase and the user's
+//! pause reason, `user` or `user_until` (ruling R4).
+//!
+//! # Inputs
+//!
+//! Core never imports the platform crate. The caller (S6) adapts platform
+//! types into [`ShellFocus`], [`SessionSignal`], [`BrowserEvent`] and the
+//! helper-connected flag, and supplies the [`Capturer`], the
+//! [`BatchSender`], the [`FrameKeySource`], a [`Sleeper`] and a [`Clock`].
+//! Focus and browser events that arrive while not recording are not
+//! written; the last focus is remembered and replayed (at the current time)
+//! when recording starts or resumes.
+//!
+//! # Locking protocol
+//!
+//! Every command and input locks the session mutex once and runs the
+//! component calls in order while holding it (see `wiring` for the focus
+//! path). Nothing awaits under the lock except acquiring it. Awaits happen
+//! outside: the frame key (keystore) is fetched before the lock is taken and
+//! handed in with `FrameStore::set_frame_key`; Stop awaits in-flight uploads
+//! with [`FrameStore::await_in_flight`] (which locks for itself) and runs
+//! pass 2 without the lock. Timers (capture, batch window, gate wait, timed
+//! pause) are tasks that hold a `Weak` to the state and lock it only to act.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use tokio::sync::Mutex;
+use tokio::task::JoinHandle;
+
+use crate::BoxFuture;
+use crate::capture::envelope::FrameKey;
+use crate::capture::frames::{
+    BatchSender, FrameConfig, FrameHost, FrameNotice, FrameParts, FrameStore,
+};
+use crate::capture::policy::{
+    BlockingExecutor, CaptureConfig, CaptureHost, CaptureParts, CapturePolicy, Capturer,
+    TokioBlocking,
+};
+use crate::eod::drafts::StoredDraft;
+use crate::events::browser::{BrowserEvent, BrowserOutcome};
+use crate::events::gate::Gate;
+use crate::events::{EventError, EventLog, SessionSignal, ShellFocus};
+use crate::llm::client::LlmClient;
+use crate::llm::error::LlmError;
+use crate::llm::{RetryPolicy, Sleeper};
+use crate::store::{Store, StoreError};
+use crate::time::{Clock, DayRange, Millis};
+
+mod recovery;
+mod stop;
+mod wiring;
+
+pub use recovery::LaunchRecovery;
+
+/// The user-visible session state (the `sessions.state` CHECK values).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    Idle,
+    Recording,
+    Paused,
+    Summarizing,
+}
+
+impl Phase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Recording => "recording",
+            Self::Paused => "paused",
+            Self::Summarizing => "summarizing",
+        }
+    }
+}
+
+impl std::fmt::Display for Phase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A user command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Command {
+    Start,
+    Pause,
+    Resume,
+    StopAndSummarize,
+}
+
+impl Command {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Pause => "pause",
+            Self::Resume => "resume",
+            Self::StopAndSummarize => "stop_and_summarize",
+        }
+    }
+}
+
+impl std::fmt::Display for Command {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Why the user is away (an automatic pause: the phase does not change).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AwayReason {
+    Locked,
+    Sleep,
+    Idle,
+}
+
+impl AwayReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Locked => "locked",
+            Self::Sleep => "sleep",
+            Self::Idle => "idle",
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SessionError {
+    /// The command is not valid in the current phase (spec 1257).
+    #[error("cannot {command} while {from}")]
+    InvalidTransition { from: Phase, command: Command },
+    #[error(transparent)]
+    Event(#[from] EventError),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}
+
+impl From<rusqlite::Error> for SessionError {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::Store(e.into())
+    }
+}
+
+/// What Stop & Summarize produced (spec F4).
+#[derive(Debug)]
+pub enum SummaryOutcome {
+    /// Pass 2 wrote a new draft for the day.
+    Drafted(StoredDraft),
+    /// Nothing recorded for the day: pass 2 was not called, no draft.
+    NothingRecorded,
+    /// Pass 2 failed after its retries; the previous draft (if any) stays.
+    Failed(LlmError),
+}
+
+/// Supplies the frame key (S6: `ensure_frame_key` on the keystore). Awaited
+/// before the session lock is taken; `None` when the keystore is locked or
+/// unavailable (spills then drop bytes instead of writing them).
+pub trait FrameKeySource: Send + Sync {
+    fn frame_key(&self) -> BoxFuture<'_, Option<FrameKey>>;
+}
+
+/// The collaborators of a session.
+#[derive(Clone)]
+pub struct SessionDeps {
+    pub clock: Arc<dyn Clock>,
+    /// Every timer and retry delay sleeps here (S2 `TokioSleeper` in
+    /// production, `FakeTimer` in tests).
+    pub sleeper: Arc<dyn Sleeper>,
+    pub capturer: Arc<dyn Capturer>,
+    pub sender: Arc<dyn BatchSender>,
+    pub keys: Arc<dyn FrameKeySource>,
+    /// Decode + dHash executor ([`TokioBlocking`] by default).
+    pub blocking: Arc<dyn BlockingExecutor>,
+    pub capture: CaptureConfig,
+    pub frames: FrameConfig,
+}
+
+impl SessionDeps {
+    /// Deps with the spec's capture and frame settings and [`TokioBlocking`].
+    pub fn new(
+        clock: Arc<dyn Clock>,
+        sleeper: Arc<dyn Sleeper>,
+        capturer: Arc<dyn Capturer>,
+        sender: Arc<dyn BatchSender>,
+        keys: Arc<dyn FrameKeySource>,
+    ) -> Self {
+        Self {
+            clock,
+            sleeper,
+            capturer,
+            sender,
+            keys,
+            blocking: Arc::new(TokioBlocking),
+            capture: CaptureConfig::default(),
+            frames: FrameConfig::default(),
+        }
+    }
+}
+
+/// What pass 2 needs besides the session's clock and sleeper (ruling R8).
+pub struct Pass2Deps {
+    pub client: Arc<dyn LlmClient>,
+    pub retry: RetryPolicy,
+    pub model: String,
+    pub fallback_models: Vec<String>,
+    pub never_include: Vec<String>,
+    /// The local day to summarise (the caller knows the time zone).
+    pub day: DayRange,
+}
+
+/// A snapshot of the session for the UI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionStatus {
+    pub phase: Phase,
+    /// The `sessions` row of the current (or last) recording.
+    pub session_id: Option<i64>,
+    /// When a timed pause resumes.
+    pub paused_until_ms: Option<Millis>,
+    /// Lock/idle/sleep auto-pause in effect (the phase is unchanged).
+    pub away: Option<AwayReason>,
+}
+
+/// The `Store` and the `FrameStore` in one struct, so the capture policy's
+/// sink and the frame store's [`FrameParts`] can both borrow them. As the
+/// sink it also de-duplicates capturer failures: one notice per failure
+/// streak (a kept frame ends the streak).
+struct Storage {
+    store: Store,
+    frames: FrameStore,
+    capture_failing: bool,
+}
+
+/// A browser focus the gate answered with Wait: no row yet; its timer
+/// re-decides at `until_ms`.
+struct Pending {
+    focus: ShellFocus,
+    token: u64,
+    timer: Option<JoinHandle<()>>,
+}
+
+/// Everything behind the session mutex.
+pub struct SessionState {
+    phase: Phase,
+    session_id: Option<i64>,
+    paused_until: Option<Millis>,
+    /// The timed pause's token and timer.
+    pause_timer: Option<(u64, JoinHandle<()>)>,
+    away: Option<AwayReason>,
+    log: EventLog,
+    gate: Gate,
+    policy: CapturePolicy,
+    storage: Storage,
+    helper_connected: bool,
+    /// The latest focus seen, replayed on start and resume.
+    last_focus: Option<ShellFocus>,
+    pending: Option<Pending>,
+    /// The shell row written for the gate's current focus.
+    current_row: Option<i64>,
+    /// Apps hidden after the fact (R20); their later focuses are hidden.
+    hidden_apps: BTreeSet<String>,
+    next_token: u64,
+    deps: SessionDeps,
+}
+
+type Shared = Arc<Mutex<SessionState>>;
+
+/// The recording session; see the module docs.
+pub struct Session {
+    shared: Shared,
+    deps: SessionDeps,
+    recovery: LaunchRecovery,
+}
+
+impl Session {
+    /// Opens the session at app launch, in `idle`: recovers what a crash
+    /// left behind (see [`LaunchRecovery`]) before anything is recorded.
+    pub fn open(store: Store, deps: SessionDeps) -> Result<Self, SessionError> {
+        let mut log = EventLog::new(deps.clock.clone());
+        let recovery = recovery::on_launch(&store, &mut log, deps.clock.as_ref())?;
+        let state = SessionState {
+            phase: Phase::Idle,
+            session_id: None,
+            paused_until: None,
+            pause_timer: None,
+            away: None,
+            log,
+            gate: Gate::new(deps.clock.clone()),
+            policy: new_policy(&deps),
+            storage: Storage {
+                store,
+                // Placeholder until the first start: never attached, never
+                // fed (nothing is routed while idle).
+                frames: new_frames(0, &deps),
+                capture_failing: false,
+            },
+            helper_connected: false,
+            last_focus: None,
+            pending: None,
+            current_row: None,
+            hidden_apps: BTreeSet::new(),
+            next_token: 0,
+            deps: deps.clone(),
+        };
+        Ok(Self {
+            shared: Arc::new(Mutex::new(state)),
+            deps,
+            recovery,
+        })
+    }
+
+    /// What launch recovery found.
+    pub fn recovery(&self) -> &LaunchRecovery {
+        &self.recovery
+    }
+
+    /// idle → recording: opens a `sessions` row and a fresh gate, capture
+    /// policy and frame store, then replays the last focus.
+    pub async fn start(&self) -> Result<(), SessionError> {
+        let key = self.deps.keys.frame_key().await;
+        let mut st = self.shared.lock().await;
+        st.check(Command::Start)?;
+        st.start(&self.shared, key)
+    }
+
+    /// recording → paused, until [`Self::resume`] or, with `until_ms`, a
+    /// timer at that instant. The open row is closed; nothing is recorded or
+    /// captured while paused.
+    pub async fn pause(&self, until_ms: Option<Millis>) -> Result<(), SessionError> {
+        let mut st = self.shared.lock().await;
+        st.check(Command::Pause)?;
+        st.pause(&self.shared, until_ms)
+    }
+
+    /// paused → recording; the last focus is replayed at the current time.
+    pub async fn resume(&self) -> Result<(), SessionError> {
+        let mut st = self.shared.lock().await;
+        st.check(Command::Resume)?;
+        st.resume(&self.shared)
+    }
+
+    /// The current phase and auto-pause reason.
+    pub async fn status(&self) -> SessionStatus {
+        let st = self.shared.lock().await;
+        SessionStatus {
+            phase: st.phase,
+            session_id: st.session_id,
+            paused_until_ms: st.paused_until,
+            away: st.away,
+        }
+    }
+
+    /// A window-focus change from the shell.
+    pub async fn on_focus(&self, focus: ShellFocus) -> Result<(), SessionError> {
+        let mut st = self.shared.lock().await;
+        st.route_focus(&self.shared, focus)
+    }
+
+    /// A browser-extension event. `None` while not recording (an unpaired
+    /// profile's request is still reported).
+    pub async fn on_browser(
+        &self,
+        event: BrowserEvent,
+    ) -> Result<Option<BrowserOutcome>, SessionError> {
+        let mut st = self.shared.lock().await;
+        st.route_browser(&self.shared, &event)
+    }
+
+    /// A lock/idle/sleep signal (or its end) at `ts_ms`.
+    pub async fn on_session_signal(
+        &self,
+        signal: SessionSignal,
+        ts_ms: Millis,
+    ) -> Result<(), SessionError> {
+        let mut st = self.shared.lock().await;
+        st.route_signal(signal, ts_ms)
+    }
+
+    /// Whether any browser native host is connected on the IPC socket.
+    pub async fn set_helper_connected(&self, connected: bool) -> Result<(), SessionError> {
+        let mut st = self.shared.lock().await;
+        st.set_helper_connected(&self.shared, connected)
+    }
+
+    /// The user hid `app_id` after the fact (R20): its rows of the current
+    /// (or last) session are hidden, their frames discarded, and its later
+    /// focuses are hidden. Returns the rows hidden.
+    pub async fn hide_app(&self, app_id: &str) -> Result<usize, SessionError> {
+        let mut st = self.shared.lock().await;
+        st.hide_app(&self.shared, app_id)
+    }
+
+    /// Frame notices since the last call (capturer failures de-duplicated
+    /// per failure streak).
+    pub async fn take_notices(&self) -> Vec<FrameNotice> {
+        self.shared.lock().await.storage.frames.take_notices()
+    }
+
+    /// Runs `f` on the store under the session lock.
+    pub async fn with_store<R>(&self, f: impl FnOnce(&Store) -> R) -> R {
+        f(&self.shared.lock().await.storage.store)
+    }
+}
+
+fn new_policy(deps: &SessionDeps) -> CapturePolicy {
+    CapturePolicy::new(deps.capture, deps.capturer.clone(), deps.sleeper.clone())
+        .with_blocking(deps.blocking.clone())
+}
+
+fn new_frames(session_id: i64, deps: &SessionDeps) -> FrameStore {
+    FrameStore::new(
+        session_id,
+        deps.frames,
+        deps.sender.clone(),
+        deps.clock.clone(),
+        deps.sleeper.clone(),
+    )
+}
+
+impl SessionState {
+    fn now(&self) -> Millis {
+        self.deps.clock.now_ms()
+    }
+
+    fn new_token(&mut self) -> u64 {
+        self.next_token += 1;
+        self.next_token
+    }
+
+    /// Rejects (and logs) a command the current phase does not allow.
+    fn check(&self, command: Command) -> Result<(), SessionError> {
+        let allowed = match command {
+            Command::Start => self.phase == Phase::Idle,
+            Command::Pause => self.phase == Phase::Recording,
+            Command::Resume => self.phase == Phase::Paused,
+            Command::StopAndSummarize => matches!(self.phase, Phase::Recording | Phase::Paused),
+        };
+        if allowed {
+            return Ok(());
+        }
+        tracing::warn!(
+            from = self.phase.as_str(),
+            command = command.as_str(),
+            "session command rejected"
+        );
+        Err(SessionError::InvalidTransition {
+            from: self.phase,
+            command,
+        })
+    }
+
+    /// Writes the phase (and the user pause reason, R4) to the `sessions`
+    /// row of the current recording.
+    fn write_phase(&self, phase: Phase, pause_reason: Option<&str>) -> Result<(), StoreError> {
+        if let Some(id) = self.session_id {
+            self.storage.store.conn().execute(
+                "UPDATE sessions SET state = ?2, pause_reason = ?3 WHERE id = ?1",
+                rusqlite::params![id, phase.as_str(), pause_reason],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn start(&mut self, shared: &Shared, key: Option<FrameKey>) -> Result<(), SessionError> {
+        let now = self.now();
+        let store = &self.storage.store;
+        store.conn().execute(
+            "INSERT INTO sessions(started_at, state) VALUES (?1, 'recording')",
+            [now],
+        )?;
+        let id = store.conn().last_insert_rowid();
+        let mut frames = new_frames(id, &self.deps);
+        frames.attach(shared);
+        frames.set_frame_key(key);
+        frames.purge_expired(store)?;
+        // The previous recording's components are dropped here (their
+        // timers abort); Stop already drained its uploads.
+        self.storage.frames = frames;
+        self.storage.capture_failing = false;
+        self.policy = new_policy(&self.deps);
+        self.gate = Gate::new(self.deps.clock.clone());
+        self.cancel_pending();
+        self.current_row = None;
+        self.away = None;
+        self.session_id = Some(id);
+        self.phase = Phase::Recording;
+        tracing::info!(session_id = id, "recording started");
+        self.replay_focus(shared)
+    }
+
+    fn pause(&mut self, shared: &Shared, until_ms: Option<Millis>) -> Result<(), SessionError> {
+        let reason = if until_ms.is_some() {
+            "user_until"
+        } else {
+            "user"
+        };
+        self.write_phase(Phase::Paused, Some(reason))?;
+        self.phase = Phase::Paused;
+        self.paused_until = until_ms;
+        self.end_focus(shared)?;
+        if let Some(until) = until_ms {
+            let delay = u64::try_from(until.saturating_sub(self.now())).unwrap_or(0);
+            let token = self.new_token();
+            let timer = self.spawn_timer(shared, delay, "pause", move |st, shared| {
+                st.on_pause_elapsed(shared, token)
+            });
+            self.set_pause_timer(timer.map(|t| (token, t)));
+        }
+        tracing::info!(reason, until_ms, "recording paused");
+        Ok(())
+    }
+
+    fn resume(&mut self, shared: &Shared) -> Result<(), SessionError> {
+        self.write_phase(Phase::Recording, None)?;
+        self.set_pause_timer(None);
+        self.paused_until = None;
+        self.phase = Phase::Recording;
+        tracing::info!("recording resumed");
+        self.replay_focus(shared)
+    }
+
+    /// The timed pause `token` is over: resume unless it was resumed or
+    /// replaced meanwhile.
+    fn on_pause_elapsed(&mut self, shared: &Shared, token: u64) -> Result<(), SessionError> {
+        if self.phase != Phase::Paused || self.pause_timer.as_ref().map(|(t, _)| *t) != Some(token)
+        {
+            return Ok(());
+        }
+        tracing::info!("timed pause over");
+        self.pause_timer = None;
+        self.resume(shared)
+    }
+
+    /// Replaces the timed-pause timer, aborting the previous one.
+    fn set_pause_timer(&mut self, timer: Option<(u64, JoinHandle<()>)>) {
+        if let Some((_, old)) = std::mem::replace(&mut self.pause_timer, timer) {
+            old.abort();
+        }
+    }
+
+    /// Routes the last focus again, dated now (start, resume).
+    fn replay_focus(&mut self, shared: &Shared) -> Result<(), SessionError> {
+        match self.last_focus.clone() {
+            Some(focus) => {
+                let ts_ms = self.now();
+                self.decide_and_write(shared, ShellFocus { ts_ms, ..focus })
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// Closes the open shell row and stops capture: a "nothing focused"
+    /// through the gate (pause, Stop).
+    fn end_focus(&mut self, shared: &Shared) -> Result<(), SessionError> {
+        let nothing = ShellFocus {
+            wm_class: None,
+            title: None,
+            window_id: None,
+            hidden: false,
+            hidden_reason: None,
+            ts_ms: self.now(),
+        };
+        self.decide_and_write(shared, nothing)
+    }
+
+    /// A task that sleeps `delay_ms` on the session's sleeper, then locks
+    /// the state (holding only a `Weak` while it waits) and runs `on_fire`.
+    fn spawn_timer<F>(
+        &self,
+        shared: &Shared,
+        delay_ms: u64,
+        what: &'static str,
+        on_fire: F,
+    ) -> Option<JoinHandle<()>>
+    where
+        F: FnOnce(&mut SessionState, &Shared) -> Result<(), SessionError> + Send + 'static,
+    {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            tracing::error!(what, "no tokio runtime: timer not armed");
+            return None;
+        };
+        let weak = Arc::downgrade(shared);
+        let sleeper = self.deps.sleeper.clone();
+        Some(runtime.spawn(async move {
+            sleeper.sleep_ms(delay_ms).await;
+            let Some(shared) = weak.upgrade() else {
+                return;
+            };
+            let mut st = shared.lock().await;
+            if let Err(e) = on_fire(&mut st, &shared) {
+                tracing::error!(what, error = %e, "session timer failed");
+            }
+        }))
+    }
+}
+
+impl CaptureHost for SessionState {
+    fn capture_parts(&mut self) -> CaptureParts<'_> {
+        CaptureParts {
+            policy: &mut self.policy,
+            gate: &mut self.gate,
+            sink: &mut self.storage,
+        }
+    }
+}
+
+impl FrameHost for SessionState {
+    fn frame_parts(&mut self) -> FrameParts<'_> {
+        FrameParts {
+            frames: &mut self.storage.frames,
+            store: &self.storage.store,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
