@@ -1,5 +1,6 @@
 use clap::Parser;
 
+mod eod;
 mod import_v1;
 mod synth_fixture;
 
@@ -21,6 +22,8 @@ enum Command {
     },
     /// Export V1 sessions as a fixture day (raw into `fixtures/private/`, or anonymised).
     ImportV1(import_v1::ImportV1),
+    /// Render a fixture day's end-of-day report (recorded or live model).
+    Eod(eod::Eod),
     /// Write a deterministic synthetic fixture day (seeded; no real data).
     SynthFixture(synth_fixture::SynthFixture),
 }
@@ -38,6 +41,12 @@ fn main() {
         }
         Some(Command::ImportV1(args)) => {
             if let Err(f) = import_v1::run(args) {
+                eprintln!("worklens: {}", f.message);
+                std::process::exit(f.code);
+            }
+        }
+        Some(Command::Eod(args)) => {
+            if let Err(f) = eod::run(args) {
                 eprintln!("worklens: {}", f.message);
                 std::process::exit(f.code);
             }

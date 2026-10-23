@@ -148,7 +148,8 @@ impl Pass2Input {
         serde_json::to_string_pretty(self).unwrap_or_default()
     }
 
-    fn has_nothing(&self) -> bool {
+    /// True when there is no work time and no tasks to report on.
+    pub fn has_nothing(&self) -> bool {
         self.work_minutes() == 0 && self.tasks.is_empty() && self.manual_tasks.is_empty()
     }
 }

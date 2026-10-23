@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 serde_json.workspace = true
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros"] }
 worklens-core.workspace = true
 
 [lints]

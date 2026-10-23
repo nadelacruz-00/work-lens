@@ -5327,6 +5327,7 @@ dependencies = [
  "rusqlite",
  "serde_json",
  "tempfile",
+ "tokio",
  "worklens-core",
 ]
 

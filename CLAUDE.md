@@ -18,3 +18,15 @@ Key routing rules:
 - Save progress → invoke /context-save
 - Resume context → invoke /context-restore
 - Author a backlog-ready spec/issue → invoke /spec
+
+## Prompt/LLM changes
+
+Pattern: `crates/core/src/llm/prompts/**`
+
+Any change under this pattern must run the live eval, which sends three fixture days through the real model and
+checks a rubric (no clock times in Client views, every project with 15+ minutes mentioned, yesterday's pending
+items addressed):
+
+- Run `WORKLENS_OPENROUTER_KEY=... cargo test -p worklens-core --features live-llm` and attach the output to the PR.
+- Review changed snapshots with `cargo insta review`.
+- The eval is opt-in and never runs in default CI.

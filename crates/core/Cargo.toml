@@ -39,3 +39,5 @@ expect_used = "deny"
 [features]
 test-util = []
 tokio = ["dep:tokio"]
+# Opt-in eval that calls the real model; never part of default CI.
+live-llm = []
