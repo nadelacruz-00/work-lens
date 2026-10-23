@@ -6,8 +6,9 @@
 //! `ts ≥ shell.ts − SKEW_MS` and a matching sanitised title arrives no later
 //! than `shell.ts + WAIT_MS`. Older events are never consulted, so a personal
 //! window cannot ride an earlier work event. Non-browser windows are allowed
-//! unless hidden; hidden and WorkLens's own windows are always denied, and no
-//! browser event can change the decision for a non-browser window (spec T2).
+//! unless hidden; hidden, classless and WorkLens's own windows are always
+//! denied, and no browser event can change the decision for a non-browser
+//! window (spec T2).
 //!
 //! # Driving the gate (Task 4 `CapturePolicy`, Task 6 `Session`)
 //!
@@ -44,7 +45,14 @@
 //!    most once per focus. A new focus replaces the pending one (cancel its
 //!    timer).
 //! 5. When the last native host disconnects, call
-//!    [`Gate::on_helper_disconnected`] and act on a returned change as above.
+//!    [`Gate::on_helper_disconnected`] and act on a returned change as above
+//!    (a Deny before the first capture means: hide the written row).
+//! 6. **Task 6 obligation, earlier rows:** after writing a focus's shell row,
+//!    call [`Gate::on_row_written`] with its id. After every
+//!    [`Gate::on_browser_event`], drain [`Gate::take_revoked`] and call
+//!    `EventLog::hide_shell_row` for each [`RevokedRow`]. A blur can reveal
+//!    that a window which already lost focus (uncaptured) was allowed by
+//!    another window's in-skew event.
 //!
 //! A periodic tick re-checks [`Gate::periodic_allowed`] under the lock.
 
@@ -60,10 +68,22 @@ use crate::time::{Clock, Millis};
 pub const SKEW_MS: Millis = 100;
 /// How long the gate waits for a qualifying event after the shell focus.
 pub const WAIT_MS: Millis = 500;
+/// Blur window of an event-allowed focus that lost focus before its first
+/// capture: a blur from the allowing profile dated from the allowing event
+/// to `focus ts + REVOKE_SPAN_MS` still revokes its row. Equal to the capture
+/// policy's settle delay (1.5 s): a focus kept that long would be captured.
+pub const REVOKE_SPAN_MS: Millis = 1_500;
 /// Titles are compared on up to this many characters.
 const MATCH_CHARS: usize = MAX_TITLE_BYTES;
 /// Bound on the in-memory buffer of recent browser events.
 const MAX_RECENT: usize = 1024;
+
+/// A shell row the session must hide with `EventLog::hide_shell_row`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RevokedRow {
+    pub event_id: i64,
+    pub reason: HiddenReason,
+}
 
 /// The gate's answer for the focused window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,6 +163,17 @@ impl State {
 struct Current {
     shell: ShellFocus,
     state: State,
+    /// The shell row the session wrote for this focus ([`Gate::on_row_written`]).
+    row_id: Option<i64>,
+}
+
+/// An event-allowed focus that lost focus before its first capture; its row
+/// is revoked if the allowing profile's blur turns up inside its blur window.
+struct Previous {
+    row_id: i64,
+    profile: String,
+    since: Millis,
+    focus_ts: Millis,
 }
 
 /// A fresh, approved browser event as the gate remembers it.
@@ -159,6 +190,8 @@ struct Recent {
 pub struct Gate {
     clock: Arc<dyn Clock>,
     current: Option<Current>,
+    previous: Vec<Previous>,
+    revoked: Vec<RevokedRow>,
     recent: VecDeque<Recent>,
     seq: u64,
 }
@@ -168,6 +201,8 @@ impl Gate {
         Self {
             clock,
             current: None,
+            previous: Vec::new(),
+            revoked: Vec::new(),
             recent: VecDeque::new(),
             seq: 0,
         }
@@ -196,6 +231,10 @@ impl Gate {
                 State::Denied(shell.hidden_reason.unwrap_or(HiddenReason::HiddenApp))
             } else if class.is_none() && shell.window_id.is_none() {
                 State::NoFocus
+            } else if class.is_none() {
+                // A focused window without a class cannot be checked: fail
+                // closed (S3's classless rule).
+                State::Denied(HiddenReason::NoWorkSignal)
             } else if !class.is_some_and(is_browser) {
                 State::Allowed {
                     by: None,
@@ -207,9 +246,11 @@ impl Gate {
                     until_ms: shell.ts_ms.saturating_add(WAIT_MS),
                 }
             };
+            self.remember_previous();
             self.current = Some(Current {
                 shell: shell.clone(),
                 state,
+                row_id: None,
             });
         }
         self.resolve(Some(helper_connected))
@@ -247,6 +288,32 @@ impl Gate {
             c.state = next;
         }
         d
+    }
+
+    /// Keep the outgoing focus while its row could still be revoked.
+    fn remember_previous(&mut self) {
+        let now = self.clock.now_ms();
+        // A blur may arrive up to WAIT_MS after its timestamp.
+        self.previous
+            .retain(|p| now <= p.focus_ts.saturating_add(REVOKE_SPAN_MS + WAIT_MS));
+        if let Some(Current {
+            shell,
+            state:
+                State::Allowed {
+                    by: Some((profile, since)),
+                    captured: false,
+                    ..
+                },
+            row_id: Some(row_id),
+        }) = &self.current
+        {
+            self.previous.push(Previous {
+                row_id: *row_id,
+                profile: profile.clone(),
+                since: *since,
+                focus_ts: shell.ts_ms,
+            });
+        }
     }
 
     /// The approved profile whose latest event inside the window is a focus
@@ -318,6 +385,21 @@ impl Gate {
             self.recent.pop_front();
         }
 
+        if ev.kind == BrowserKind::Blur {
+            let (revoked, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.previous)
+                .into_iter()
+                .partition(|p| {
+                    p.profile == profile
+                        && ev.ts_ms >= p.since
+                        && ev.ts_ms <= p.focus_ts.saturating_add(REVOKE_SPAN_MS)
+                });
+            self.previous = kept;
+            self.revoked.extend(revoked.into_iter().map(|p| RevokedRow {
+                event_id: p.row_id,
+                reason: HiddenReason::NoWorkSignal,
+            }));
+        }
+
         let state = self.current.as_ref().map(|c| c.state.clone())?;
         match state {
             State::Pending { .. } => {
@@ -362,14 +444,20 @@ impl Gate {
     }
 
     /// Every native host disconnected from the IPC socket. A pending browser
-    /// focus is denied at once as `helper_offline` (no event can arrive); an
-    /// event-allowed browser window keeps its Allow but loses periodic capture
-    /// (no blur could reach us). Non-browser windows are unaffected. Returns
-    /// the changed decision, if any.
+    /// focus, or an event-allowed one not yet captured, is denied as
+    /// `helper_offline` (no event or blur can arrive to confirm or revoke
+    /// it); after the first capture it keeps its Allow but loses periodic
+    /// capture. Non-browser windows are unaffected. Returns the changed
+    /// decision, if any (a Deny after a written row means: hide it).
     pub fn on_helper_disconnected(&mut self) -> Option<GateDecision> {
         let c = self.current.as_mut()?;
         match &mut c.state {
-            State::Pending { .. } => c.state = State::Denied(HiddenReason::HelperOffline),
+            State::Pending { .. }
+            | State::Allowed {
+                by: Some(_),
+                captured: false,
+                ..
+            } => c.state = State::Denied(HiddenReason::HelperOffline),
             State::Allowed {
                 by: Some(_),
                 periodic,
@@ -378,6 +466,23 @@ impl Gate {
             _ => return None,
         }
         Some(c.state.decision())
+    }
+
+    /// The session wrote `event_id` as the shell row of the current focus.
+    /// Needed so the row can be revoked after focus has moved on.
+    pub fn on_row_written(&mut self, event_id: i64) {
+        if let Some(c) = &mut self.current {
+            c.row_id = Some(event_id);
+        }
+    }
+
+    /// Rows of earlier focuses revoked since the last call: an event-allowed
+    /// focus that lost focus before its first capture, whose allowing
+    /// profile's blur then arrived inside its blur window (see
+    /// [`REVOKE_SPAN_MS`]). The session must hide each with
+    /// `EventLog::hide_shell_row`.
+    pub fn take_revoked(&mut self) -> Vec<RevokedRow> {
+        std::mem::take(&mut self.revoked)
     }
 
     /// The decision for the current focus, if any.
@@ -427,6 +532,8 @@ mod tests {
         row_id: Option<i64>,
         /// Window ids captured at settle time.
         captures: Vec<Option<u64>>,
+        /// Earlier rows the gate revoked (already hidden).
+        revoked: Vec<RevokedRow>,
         /// (window id, decision) for every decision the session acted on.
         decisions: Vec<(Option<u64>, GateDecision)>,
     }
@@ -445,6 +552,7 @@ mod tests {
                 written: false,
                 row_id: None,
                 captures: Vec::new(),
+                revoked: Vec::new(),
                 decisions: Vec::new(),
             }
         }
@@ -476,7 +584,24 @@ mod tests {
             if let Some(d) = d {
                 self.act(d);
             }
+            let revoked = self.hide_revoked();
+            self.revoked.extend(revoked);
             d
+        }
+
+        fn revoked_seen(&self) -> Vec<RevokedRow> {
+            self.revoked.clone()
+        }
+
+        /// Hide every earlier row the gate revoked (Task 6 obligation).
+        fn hide_revoked(&mut self) -> Vec<RevokedRow> {
+            let revoked = self.gate.take_revoked();
+            for r in &revoked {
+                self.log
+                    .hide_shell_row(&self.store, r.event_id, r.reason)
+                    .unwrap();
+            }
+            revoked
         }
 
         /// The session's timer fired at `until_ms`: decide again.
@@ -509,6 +634,9 @@ mod tests {
                     }
                     _ => None,
                 };
+                if let Some(id) = self.row_id {
+                    self.gate.on_row_written(id);
+                }
                 self.written = true;
             }
         }
@@ -1352,5 +1480,161 @@ mod tests {
             assert_eq!(h.shell_row(T0), (0, None, Some("Pick a file".into())));
             h.assert_privacy();
         }
+    }
+
+    // ---- fix round 3 ----
+
+    /// (hidden, hidden_reason, title, app_id) of a row by id.
+    fn row_by_id(h: &H, id: i64) -> (i64, Option<String>, Option<String>, Option<String>) {
+        h.store
+            .conn()
+            .query_row(
+                "SELECT hidden, hidden_reason, title, app_id FROM events WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap()
+    }
+
+    /// A work window W, allowed and captured long before T0, whose tab later
+    /// reports an in-skew focus event at T0 - 50; then a personal window P at
+    /// T0 is allowed by that event. Returns P's row id.
+    fn personal_allowed_by_in_skew_event(h: &mut H) -> i64 {
+        work_new_tab_allowed(h, T0 - 3_000);
+        assert!(h.settle());
+        h.browser(focus_ev(WORK, "New Tab", T0 - 50), T0 - 50);
+        let d = h.shell(firefox("New Tab", PERSONAL_WIN, T0));
+        assert_eq!(
+            d,
+            GateDecision::Allow {
+                periodic_allowed: true
+            }
+        );
+        h.row_id.unwrap()
+    }
+
+    #[test]
+    fn work_blur_revokes_a_previous_uncaptured_focus_after_focus_moved() {
+        let mut h = H::new();
+        let p_row = personal_allowed_by_in_skew_event(&mut h);
+        // Focus moves to a terminal before P's settle capture.
+        h.shell(win("org.gnome.Terminal", "make", 9, T0 + 60));
+        let q_row = h.row_id.unwrap();
+        // The work profile's blur (the user left W at T0) arrives late.
+        assert_eq!(h.browser(blur_ev(WORK, T0 + 120), T0 + 400), None);
+        assert_eq!(
+            h.revoked_seen(),
+            vec![RevokedRow {
+                event_id: p_row,
+                reason: HiddenReason::NoWorkSignal
+            }]
+        );
+        assert_eq!(
+            row_by_id(&h, p_row),
+            (1, Some("no_work_signal".into()), None, None)
+        );
+        // The terminal (current focus) is untouched.
+        assert_eq!(row_by_id(&h, q_row).0, 0);
+        assert!(h.gate.periodic_allowed());
+        assert_eq!(h.captures(PERSONAL_WIN), 0);
+        h.assert_privacy();
+    }
+
+    #[test]
+    fn work_blur_spares_captured_or_expired_previous_focuses() {
+        // Captured before focus moved: the frame exists, nothing to revoke.
+        let mut h = H::new();
+        let p_row = personal_allowed_by_in_skew_event(&mut h);
+        assert!(h.settle());
+        h.shell(win("org.gnome.Terminal", "make", 9, T0 + 2_000));
+        h.browser(blur_ev(WORK, T0 + 2_100), T0 + 2_100);
+        assert!(h.revoked_seen().is_empty());
+        assert_eq!(row_by_id(&h, p_row).0, 0);
+        h.assert_privacy();
+
+        // Uncaptured, but the blur is dated after P's blur window.
+        let mut h = H::new();
+        let p_row = personal_allowed_by_in_skew_event(&mut h);
+        h.shell(win("org.gnome.Terminal", "make", 9, T0 + 60));
+        h.browser(
+            blur_ev(WORK, T0 + REVOKE_SPAN_MS + 1),
+            T0 + REVOKE_SPAN_MS + 1,
+        );
+        assert!(h.revoked_seen().is_empty());
+        assert_eq!(row_by_id(&h, p_row).0, 0);
+
+        // A blur from another profile never revokes.
+        let mut h = H::new();
+        let p_row = personal_allowed_by_in_skew_event(&mut h);
+        h.shell(win("org.gnome.Terminal", "make", 9, T0 + 60));
+        h.browser(blur_ev("Other", T0 + 120), T0 + 120);
+        assert!(h.revoked_seen().is_empty());
+        assert_eq!(row_by_id(&h, p_row).0, 0);
+        h.assert_privacy();
+    }
+
+    #[test]
+    fn helper_disconnect_before_the_first_capture_revokes_the_allow() {
+        let mut h = H::new();
+        work_new_tab_allowed(&mut h, T0);
+        h.clock.set_ms(T0 + 200);
+        h.connected = false;
+        let d = h.gate.on_helper_disconnected();
+        assert_eq!(
+            d,
+            Some(GateDecision::Deny {
+                reason: HiddenReason::HelperOffline
+            })
+        );
+        h.act(d.unwrap());
+        assert!(!h.settle());
+        assert_eq!(h.shell_row(T0), (1, Some("helper_offline".into()), None));
+        h.assert_privacy();
+    }
+
+    #[test]
+    fn fused_browser_ids_fail_closed() {
+        assert_fails_closed(&[
+            "firefoxdeveloperedition",
+            "qutebrowser",
+            "org.qutebrowser.qutebrowser",
+            "torbrowser",
+            "tor-browser",
+            "org.torproject.torbrowser-launcher",
+        ]);
+    }
+
+    #[test]
+    fn classless_focused_window_is_denied_as_no_work_signal() {
+        let mut h = H::new();
+        let f = ShellFocus {
+            wm_class: None,
+            title: Some("Bank".into()),
+            window_id: Some(5),
+            hidden: false,
+            hidden_reason: None,
+            ts_ms: T0,
+        };
+        let d = h.shell(f);
+        assert_eq!(
+            d,
+            GateDecision::Deny {
+                reason: HiddenReason::NoWorkSignal
+            }
+        );
+        assert_eq!(h.browser(focus_ev(WORK, "Bank", T0 + 80), T0 + 80), None);
+        assert!(!h.settle());
+        assert_eq!(h.shell_row(T0), (1, Some("no_work_signal".into()), None));
+        let app: Option<String> = h
+            .store
+            .conn()
+            .query_row(
+                "SELECT app_id FROM events WHERE started_at = ?1",
+                [T0],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(app, None);
+        h.assert_privacy();
     }
 }

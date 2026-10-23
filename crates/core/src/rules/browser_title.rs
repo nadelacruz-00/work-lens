@@ -26,8 +26,14 @@ const BROWSER_APPS: &[&str] = &[
     "com.microsoft.Edge",
     "com.vivaldi.Vivaldi",
     "io.gitlab.librewolf-community",
-    // Flathub ids with no separate browser token.
+    // Ids with no separate browser token.
     "com.github.Eloston.UngoogledChromium",
+    "firefoxdeveloperedition",
+    "qutebrowser",
+    "org.qutebrowser.qutebrowser",
+    "torbrowser",
+    "tor-browser",
+    "org.torproject.torbrowser-launcher",
 ];
 
 /// Lower-case whole tokens of an app id (split on `.`, `-`, `_` and
