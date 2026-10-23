@@ -1,4 +1,7 @@
+//! WorkLens desktop shell entry point.
 // Prevents an extra console window on Windows release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-fn main() {}
+fn main() {
+    worklens_desktop_lib::run()
+}
