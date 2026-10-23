@@ -18,8 +18,8 @@ pub use summarise::RecordingSleeper;
 #[cfg(feature = "tokio")]
 pub use summarise::TokioSleeper;
 pub use summarise::{
-    BatchFailure, BatchInput, BatchOutcome, LlmCallRecord, RetryPolicy, Sleeper, SummariseReport,
-    record_calls, summarise_batch,
+    BatchFailure, BatchInput, BatchOutcome, CallKind, LlmCallRecord, RetryPolicy, Sleeper,
+    SummariseReport, record_calls, summarise_batch,
 };
 
 /// A prompt file embedded with `include_str!`, with CRLF line endings

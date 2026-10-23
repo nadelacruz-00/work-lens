@@ -1,5 +1,6 @@
 //! Pass-1 orchestration: one batch in, a timeline out, with the retry policy
-//! from the spec's rescue map and one `llm_calls` row per attempt.
+//! from the spec's rescue map and one `llm_calls` row per attempt. The retry
+//! loop ([`complete_with_retries`]) is request-agnostic and shared with pass 2.
 
 #[cfg(any(test, feature = "test-util"))]
 use std::sync::{Mutex, PoisonError};
@@ -9,7 +10,7 @@ use super::error::LlmError;
 use super::parse::parse_summary;
 use super::pass1_prompt::{BatchContext, Pass1Frame, build_pass1};
 use super::timeline::{BatchFrame, TimelineEntry, build};
-use super::types::{LlmRequest, LlmUsage};
+use super::types::{LlmCompletion, LlmRequest, LlmUsage};
 use crate::BoxFuture;
 use crate::store::{Store, StoreError};
 use crate::time::{Clock, Millis};
@@ -118,15 +119,27 @@ pub enum BatchFailure {
     Permanent(LlmError),
 }
 
+impl BatchFailure {
+    /// The error of the last attempt.
+    pub fn into_error(self) -> LlmError {
+        match self {
+            Self::Stopped(e) | Self::Failed(e) | Self::Permanent(e) => e,
+        }
+    }
+}
+
 fn call_record(
     clock: &dyn Clock,
-    batch_id: i64,
+    kind: CallKind,
+    batch_id: Option<i64>,
     model: &str,
     usage: &LlmUsage,
     status: &'static str,
 ) -> LlmCallRecord {
     LlmCallRecord {
+        kind,
         batch_id,
+        draft_id: None,
         model: model.to_string(),
         prompt_tokens: usage.prompt_tokens,
         completion_tokens: usage.completion_tokens,
@@ -153,16 +166,46 @@ fn status_name(err: &LlmError) -> &'static str {
     }
 }
 
+/// What an `llm_calls` row was spent on (the schema's `kind` CHECK values).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallKind {
+    Pass1,
+    Pass2,
+    KeyInfo,
+}
+
+impl CallKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass1 => "pass1",
+            Self::Pass2 => "pass2",
+            Self::KeyInfo => "key_info",
+        }
+    }
+}
+
 /// One attempt's audit record; persisted by [`record_calls`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct LlmCallRecord {
-    pub batch_id: i64,
+    pub kind: CallKind,
+    /// The pass-1 batch; `None` for pass 2 and key-info calls.
+    pub batch_id: Option<i64>,
+    /// The pass-2 draft; known only after `insert_draft`, see [`Self::with_draft_id`].
+    pub draft_id: Option<i64>,
     pub model: String,
     pub prompt_tokens: u32,
     pub completion_tokens: u32,
     pub cost_usd: Option<f64>,
     pub status: &'static str,
     pub created_at: Millis,
+}
+
+impl LlmCallRecord {
+    /// The record attributed to draft `id` (set once the draft is inserted).
+    pub fn with_draft_id(mut self, id: i64) -> Self {
+        self.draft_id = Some(id);
+        self
+    }
 }
 
 /// Outcome of [`summarise_batch`]; `calls` is returned on success and failure.
@@ -172,15 +215,17 @@ pub struct SummariseReport {
     pub calls: Vec<LlmCallRecord>,
 }
 
-/// Persist call records as `llm_calls` rows (`kind = 'pass1'`) in one transaction.
+/// Persist call records as `llm_calls` rows in one transaction.
 pub fn record_calls(store: &Store, calls: &[LlmCallRecord]) -> Result<(), StoreError> {
     let tx = store.conn().unchecked_transaction()?;
     for c in calls {
         tx.execute(
-            "INSERT INTO llm_calls(kind, batch_id, model, prompt_tokens, completion_tokens, cost_usd, status, created_at)
-             VALUES ('pass1', ?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO llm_calls(kind, batch_id, draft_id, model, prompt_tokens, completion_tokens, cost_usd, status, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             rusqlite::params![
+                c.kind.as_str(),
                 c.batch_id,
+                c.draft_id,
                 c.model,
                 c.prompt_tokens,
                 c.completion_tokens,
@@ -232,7 +277,7 @@ async fn run_attempts(
             app: (!f.app.is_empty()).then(|| f.app.clone()),
         })
         .collect();
-    let mut req = LlmRequest {
+    let req = LlmRequest {
         model: input.model.clone(),
         fallback_models: input.fallback_models.clone(),
         system_prompt,
@@ -240,59 +285,87 @@ async fn run_attempts(
         images,
         json_mode: false,
     };
+    let env = Retrying {
+        client,
+        clock,
+        sleeper,
+        policy,
+    };
+    let call = CallTarget {
+        kind: CallKind::Pass1,
+        batch_id: Some(input.batch_id),
+    };
+    let accept = |done: &LlmCompletion| match parse_summary(Some(&done.content)) {
+        Ok(summary) if !summary.tasks.is_empty() => Ok(summary),
+        Ok(_) => Err(LlmError::Empty),
+        Err(e) => Err(e),
+    };
+    let (summary, done) = complete_with_retries(&env, req, call, accept, calls).await?;
+    Ok(BatchOutcome {
+        entries: build(&summary, &batch_frames, input.batch_end_ms),
+        overview: summary.overview,
+        model: done.model,
+        usage: done.usage,
+    })
+}
 
+/// The collaborators of [`complete_with_retries`].
+pub(crate) struct Retrying<'a> {
+    pub client: &'a dyn LlmClient,
+    pub clock: &'a dyn Clock,
+    pub sleeper: &'a dyn Sleeper,
+    pub policy: &'a RetryPolicy,
+}
+
+/// What the call records of [`complete_with_retries`] are attributed to.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CallTarget {
+    pub kind: CallKind,
+    pub batch_id: Option<i64>,
+}
+
+/// Sends `req` with the rescue-map retry policy, pushing one record per
+/// attempt to `calls`. `accept` turns a completion into the caller's value or
+/// an error (`BadJson`, `Empty`, ...), which drives the same rescues as a
+/// transport error:
+///
+/// - Unauthorized / NoCredits: stop ([`BatchFailure::Stopped`]).
+/// - BadJson: one re-ask in JSON mode with "Reply with JSON only." appended.
+/// - Refusal / Empty: one plain retry, then [`BatchFailure::Permanent`].
+/// - Timeout, 5xx, 429, network: up to `policy.max_attempts` attempts in
+///   total, sleeping `delays_ms[n-1]` before attempt `n+1`.
+/// - Anything else: [`BatchFailure::Permanent`] without a retry.
+pub(crate) async fn complete_with_retries<T, F>(
+    env: &Retrying<'_>,
+    mut req: LlmRequest,
+    call: CallTarget,
+    mut accept: F,
+    calls: &mut Vec<LlmCallRecord>,
+) -> Result<(T, LlmCompletion), BatchFailure>
+where
+    F: FnMut(&LlmCompletion) -> Result<T, LlmError>,
+{
+    let record = |model: &str, usage: &LlmUsage, status: &'static str| {
+        call_record(env.clock, call.kind, call.batch_id, model, usage, status)
+    };
     let mut transport_failures = 0u32;
     let mut json_reasked = false;
     let mut empty_retried = false;
 
     loop {
-        let err = match client.complete(&req).await {
-            Ok(done) => match parse_summary(Some(&done.content)) {
-                Ok(summary) if !summary.tasks.is_empty() => {
-                    calls.push(call_record(
-                        clock,
-                        input.batch_id,
-                        &done.model,
-                        &done.usage,
-                        "ok",
-                    ));
-                    return Ok(BatchOutcome {
-                        entries: build(&summary, &batch_frames, input.batch_end_ms),
-                        overview: summary.overview,
-                        model: done.model,
-                        usage: done.usage,
-                    });
-                }
-                Ok(_) => {
-                    calls.push(call_record(
-                        clock,
-                        input.batch_id,
-                        &done.model,
-                        &done.usage,
-                        status_name(&LlmError::Empty),
-                    ));
-                    LlmError::Empty
+        let err = match env.client.complete(&req).await {
+            Ok(done) => match accept(&done) {
+                Ok(value) => {
+                    calls.push(record(&done.model, &done.usage, "ok"));
+                    return Ok((value, done));
                 }
                 Err(e) => {
-                    calls.push(call_record(
-                        clock,
-                        input.batch_id,
-                        &done.model,
-                        &done.usage,
-                        status_name(&e),
-                    ));
+                    calls.push(record(&done.model, &done.usage, status_name(&e)));
                     e
                 }
             },
             Err(e) => {
-                let usage = LlmUsage::default();
-                calls.push(call_record(
-                    clock,
-                    input.batch_id,
-                    &req.model,
-                    &usage,
-                    status_name(&e),
-                ));
+                calls.push(record(&req.model, &LlmUsage::default(), status_name(&e)));
                 e
             }
         };
@@ -317,14 +390,14 @@ async fn run_attempts(
             }
             _ if err.is_retryable() => {
                 transport_failures += 1;
-                if transport_failures >= policy.max_attempts {
+                if transport_failures >= env.policy.max_attempts {
                     return Err(BatchFailure::Failed(err));
                 }
                 // Past the end of the table, keep using the last delay.
-                let idx =
-                    (transport_failures as usize - 1).min(policy.delays_ms.len().saturating_sub(1));
-                if let Some(ms) = policy.delays_ms.get(idx) {
-                    sleeper.sleep_ms(*ms).await;
+                let idx = (transport_failures as usize - 1)
+                    .min(env.policy.delays_ms.len().saturating_sub(1));
+                if let Some(ms) = env.policy.delays_ms.get(idx) {
+                    env.sleeper.sleep_ms(*ms).await;
                 }
             }
             // ModelUnavailable (fallbacks already in the request), Rejected, BadIndices.
@@ -695,11 +768,83 @@ mod tests {
         assert!(matches!(report.result, Err(BatchFailure::Stopped(_))));
         let st: Vec<_> = report.calls.iter().map(|c| c.status).collect();
         assert_eq!(st, vec!["server", "unauthorized"]);
-        assert!(
-            report
-                .calls
-                .iter()
-                .all(|c| c.batch_id == 7 && c.created_at == 10)
+        assert!(report.calls.iter().all(|c| c.kind == CallKind::Pass1
+            && c.batch_id == Some(7)
+            && c.draft_id.is_none()
+            && c.created_at == 10));
+    }
+
+    #[test]
+    fn call_kinds_match_the_schema_check_values() {
+        let s = store();
+        let rec = |kind| LlmCallRecord {
+            kind,
+            batch_id: None,
+            draft_id: None,
+            model: "m".into(),
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            cost_usd: None,
+            status: "ok",
+            created_at: 1,
+        };
+        record_calls(
+            &s,
+            &[
+                rec(CallKind::Pass1),
+                rec(CallKind::Pass2),
+                rec(CallKind::KeyInfo),
+            ],
+        )
+        .unwrap();
+        let kinds: Vec<String> = s
+            .conn()
+            .prepare("SELECT kind FROM llm_calls ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(kinds, vec!["pass1", "pass2", "key_info"]);
+    }
+
+    #[test]
+    fn with_draft_id_sets_only_the_draft() {
+        let r = LlmCallRecord {
+            kind: CallKind::Pass2,
+            batch_id: None,
+            draft_id: None,
+            model: "m".into(),
+            prompt_tokens: 1,
+            completion_tokens: 2,
+            cost_usd: Some(0.1),
+            status: "ok",
+            created_at: 3,
+        };
+        let with = r.clone().with_draft_id(9);
+        assert_eq!(with.draft_id, Some(9));
+        assert_eq!(
+            LlmCallRecord {
+                draft_id: None,
+                ..with
+            },
+            r
+        );
+    }
+
+    #[test]
+    fn batch_failure_into_error_returns_the_last_error() {
+        assert_eq!(
+            BatchFailure::Stopped(LlmError::Unauthorized).into_error(),
+            LlmError::Unauthorized
+        );
+        assert_eq!(
+            BatchFailure::Failed(LlmError::RateLimited).into_error(),
+            LlmError::RateLimited
+        );
+        assert_eq!(
+            BatchFailure::Permanent(LlmError::Refusal).into_error(),
+            LlmError::Refusal
         );
     }
 

@@ -13,12 +13,16 @@ use crate::fixtures::FixtureDay;
 use crate::llm::client::LlmClient;
 use crate::llm::error::LlmError;
 use crate::llm::parse::{extract_json_object, sanitize};
+use crate::llm::summarise::{
+    BatchFailure, CallKind, CallTarget, LlmCallRecord, RetryPolicy, Retrying, Sleeper,
+    complete_with_retries,
+};
 use crate::llm::timeline::TimelineEntry;
 use crate::llm::types::{LlmCompletion, LlmRequest};
 use crate::rules::browser_title::{is_browser, sanitize_title_pattern};
 use crate::rules::project::{CompiledRule, EventFacts, Source, list_rules, resolve_project};
 use crate::store::{Store, StoreError};
-use crate::time::{DayRange, Millis};
+use crate::time::{Clock, DayRange, Millis};
 
 /// Serialised-input cap in characters (about 2k tokens).
 pub const MAX_INPUT_CHARS: usize = 8_000;
@@ -611,20 +615,54 @@ pub fn parse_draft(content: &str, input: &Pass2Input) -> Result<EodDraft, LlmErr
     Ok(draft)
 }
 
-/// Runs pass 2. `Ok(None)` (and no client call) when nothing was recorded.
+/// Outcome of [`run_pass2`]; `calls` is returned on success and failure.
+#[derive(Debug)]
+pub struct Pass2Report {
+    /// `Ok(None)` (and no model call) when nothing was recorded; on failure,
+    /// the error of the last attempt.
+    pub result: Result<Option<(EodDraft, LlmCompletion)>, LlmError>,
+    /// One record per attempt, `kind = Pass2` with no batch or draft id;
+    /// attach the draft id with [`LlmCallRecord::with_draft_id`] after
+    /// `insert_draft`, then persist with `record_calls`.
+    pub calls: Vec<LlmCallRecord>,
+}
+
+/// Runs pass 2 with the same rescue-map retries as pass 1: transport errors
+/// are retried per `policy`, invalid JSON is re-asked once in JSON mode, and
+/// an empty or refused reply is retried once.
 pub async fn run_pass2(
     client: &dyn LlmClient,
+    clock: &dyn Clock,
+    sleeper: &dyn Sleeper,
+    policy: &RetryPolicy,
     input: &Pass2Input,
     model: &str,
     fallback_models: &[String],
-) -> Result<Option<(EodDraft, LlmCompletion)>, LlmError> {
+) -> Pass2Report {
+    let mut calls = Vec::new();
     if input.has_nothing() {
-        return Ok(None);
+        return Pass2Report {
+            result: Ok(None),
+            calls,
+        };
     }
+    let env = Retrying {
+        client,
+        clock,
+        sleeper,
+        policy,
+    };
+    let call = CallTarget {
+        kind: CallKind::Pass2,
+        batch_id: None,
+    };
     let request = build_request(input, model, fallback_models);
-    let completion = client.complete(&request).await?;
-    let draft = parse_draft(&completion.content, input)?;
-    Ok(Some((draft, completion)))
+    let accept = |done: &LlmCompletion| parse_draft(&done.content, input);
+    let result = complete_with_retries(&env, request, call, accept, &mut calls)
+        .await
+        .map(Some)
+        .map_err(BatchFailure::into_error);
+    Pass2Report { result, calls }
 }
 
 #[cfg(test)]
@@ -633,8 +671,10 @@ mod tests {
     use crate::eod::model::EodItem;
     use crate::llm::error::LlmError;
     use crate::llm::fake::FakeLlmClient;
+    use crate::llm::summarise::{RecordingSleeper, record_calls};
     use crate::llm::types::LlmUsage;
     use crate::rules::project::{RuleKind, RuleMode, insert_rule};
+    use crate::time::FakeClock;
     use std::path::Path;
 
     fn fixture(name: &str) -> FixtureDay {
@@ -1450,12 +1490,28 @@ mod tests {
 
     const GOOD: &str = r#"{"done":[{"text":"Shipped it","projectId":1}],"inProgress":[],"upNext":[{"text":"Next","projectId":null}]}"#;
 
+    async fn run2(c: &FakeLlmClient, i: &Pass2Input, model: &str, fb: &[String]) -> Pass2Report {
+        run2_with(c, &RecordingSleeper::new(), i, model, fb).await
+    }
+
+    async fn run2_with(
+        c: &FakeLlmClient,
+        sleeper: &RecordingSleeper,
+        i: &Pass2Input,
+        model: &str,
+        fb: &[String],
+    ) -> Pass2Report {
+        let clock = FakeClock::new(42);
+        run_pass2(c, &clock, sleeper, &RetryPolicy::default(), i, model, fb).await
+    }
+
     #[tokio::test]
     async fn empty_day_makes_no_model_call() {
         let c = FakeLlmClient::new();
         let i = Pass2Input::from_fixture(&fixture("empty-day")).unwrap();
-        let r = run_pass2(&c, &i, "m", &[]).await.unwrap();
-        assert!(r.is_none());
+        let r = run2(&c, &i, "m", &[]).await;
+        assert!(r.result.unwrap().is_none());
+        assert!(r.calls.is_empty());
         assert!(c.requests().is_empty());
     }
 
@@ -1464,10 +1520,8 @@ mod tests {
         let c = FakeLlmClient::new();
         c.push_complete(Ok(completion(&format!("```json\n{GOOD}\n```"))));
         let i = Pass2Input::from_fixture(&fixture("day-c")).unwrap();
-        let (draft, comp) = run_pass2(&c, &i, "model-x", &["fb".to_string()])
-            .await
-            .unwrap()
-            .unwrap();
+        let report = run2(&c, &i, "model-x", &["fb".to_string()]).await;
+        let (draft, comp) = report.result.unwrap().unwrap();
         assert_eq!(
             draft.done,
             vec![EodItem {
@@ -1483,15 +1537,118 @@ mod tests {
         assert_eq!(r.model, "model-x");
         assert_eq!(r.fallback_models, vec!["fb"]);
         assert!(r.json_mode && r.images.is_empty());
+        assert_eq!(report.calls.len(), 1);
+        let call = &report.calls[0];
+        assert_eq!(
+            (
+                call.kind,
+                call.batch_id,
+                call.draft_id,
+                call.status,
+                call.created_at
+            ),
+            (CallKind::Pass2, None, None, "ok", 42)
+        );
     }
 
     #[tokio::test]
-    async fn client_errors_propagate() {
+    async fn rate_limited_then_ok_retries_and_returns_two_records() {
+        let c = FakeLlmClient::new();
+        c.push_complete(Err(LlmError::RateLimited));
+        c.push_complete(Ok(completion(GOOD)));
+        let sleeper = RecordingSleeper::new();
         let i = Pass2Input::from_fixture(&fixture("day-a")).unwrap();
-        for err in [LlmError::Refusal, LlmError::Rejected(400)] {
+        let report = run2_with(&c, &sleeper, &i, "m", &[]).await;
+        assert!(report.result.unwrap().is_some());
+        assert_eq!(sleeper.delays(), vec![1500]);
+        assert_eq!(c.requests().len(), 2);
+        let st: Vec<_> = report.calls.iter().map(|c| (c.kind, c.status)).collect();
+        assert_eq!(
+            st,
+            vec![(CallKind::Pass2, "rate_limited"), (CallKind::Pass2, "ok")]
+        );
+    }
+
+    #[tokio::test]
+    async fn bad_json_then_valid_reasks_once() {
+        let c = FakeLlmClient::new();
+        c.push_complete(Ok(completion("sorry, no")));
+        c.push_complete(Ok(completion(GOOD)));
+        let i = Pass2Input::from_fixture(&fixture("day-a")).unwrap();
+        let report = run2(&c, &i, "m", &[]).await;
+        assert!(report.result.unwrap().is_some());
+        let reqs = c.requests();
+        assert_eq!(reqs.len(), 2);
+        assert!(!reqs[0].user_text.ends_with("Reply with JSON only."));
+        assert!(reqs[1].user_text.ends_with("Reply with JSON only."));
+        let st: Vec<_> = report.calls.iter().map(|c| c.status).collect();
+        assert_eq!(st, vec!["bad_json", "ok"]);
+    }
+
+    #[tokio::test]
+    async fn pass2_calls_are_recorded_with_the_draft_id() {
+        let c = FakeLlmClient::new();
+        c.push_complete(Err(LlmError::Server(503)));
+        c.push_complete(Ok(completion(GOOD)));
+        let i = Pass2Input::from_fixture(&fixture("day-a")).unwrap();
+        let report = run2(&c, &i, "m", &[]).await;
+        let (draft, comp) = report.result.unwrap().unwrap();
+        let s = Store::open_in_memory().unwrap();
+        let id = crate::eod::drafts::insert_draft(&s, i.day, &draft, Some(&comp.model), None, 1)
+            .unwrap();
+        let calls: Vec<_> = report
+            .calls
+            .into_iter()
+            .map(|c| c.with_draft_id(id))
+            .collect();
+        record_calls(&s, &calls).unwrap();
+        let rows: Vec<(String, Option<i64>, Option<i64>, String)> = s
+            .conn()
+            .prepare("SELECT kind, batch_id, draft_id, status FROM llm_calls ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("pass2".into(), None, Some(id), "server".into()),
+                ("pass2".into(), None, Some(id), "ok".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn run_pass2_future_is_send() {
+        fn assert_send<T: Send>(_: &T) {}
+        let c = FakeLlmClient::new();
+        let clock = FakeClock::new(0);
+        let sleeper = RecordingSleeper::new();
+        let policy = RetryPolicy::default();
+        let i = Pass2Input::from_fixture(&fixture("day-a")).unwrap();
+        let fut = run_pass2(&c, &clock, &sleeper, &policy, &i, "m", &[]);
+        assert_send(&fut);
+    }
+
+    #[tokio::test]
+    async fn client_errors_propagate_after_the_rescue_map() {
+        let i = Pass2Input::from_fixture(&fixture("day-a")).unwrap();
+        // (error, attempts the rescue map makes before giving up)
+        for (err, attempts) in [
+            (LlmError::Refusal, 2),
+            (LlmError::Rejected(400), 1),
+            (LlmError::Unauthorized, 1),
+            (LlmError::Server(503), 3),
+        ] {
             let c = FakeLlmClient::new();
-            c.push_complete(Err(err.clone()));
-            assert_eq!(run_pass2(&c, &i, "m", &[]).await.unwrap_err(), err);
+            for _ in 0..attempts {
+                c.push_complete(Err(err.clone()));
+            }
+            let report = run2(&c, &i, "m", &[]).await;
+            assert_eq!(report.result.unwrap_err(), err);
+            assert_eq!(report.calls.len(), attempts, "{err:?}");
+            assert_eq!(c.requests().len(), attempts, "{err:?}");
         }
     }
 
@@ -1519,14 +1676,18 @@ mod tests {
             ),
         ];
         for (content, kind) in cases {
+            // Both rescues (JSON re-ask, empty retry) get the same bad reply.
             let c = FakeLlmClient::new();
             c.push_complete(Ok(completion(content)));
-            let e = run_pass2(&c, &i, "m", &[]).await.unwrap_err();
+            c.push_complete(Ok(completion(content)));
+            let report = run2(&c, &i, "m", &[]).await;
+            let e = report.result.unwrap_err();
             let ok = match kind {
                 "empty" => matches!(e, LlmError::Empty),
                 _ => matches!(e, LlmError::BadJson(_)),
             };
             assert!(ok, "{content:?} -> {e:?}");
+            assert_eq!(report.calls.len(), 2, "{content:?}");
         }
     }
 

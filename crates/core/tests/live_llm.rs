@@ -14,8 +14,9 @@ use worklens_core::eod::model::EodDraft;
 use worklens_core::eod::pass2::{Pass2Input, run_pass2};
 use worklens_core::eod::render::{ClientGroup, Format, render_client};
 use worklens_core::fixtures::FixtureDay;
-use worklens_core::llm::OpenRouterClient;
+use worklens_core::llm::{OpenRouterClient, RetryPolicy, TokioSleeper};
 use worklens_core::secret::Secret;
+use worklens_core::time::SystemClock;
 
 const DEFAULT_MODEL: &str = "google/gemini-2.5-flash";
 const MIN_MENTION_MINUTES: i64 = 15;
@@ -143,8 +144,18 @@ async fn real_model_meets_rubric() {
     let mut failures = Vec::new();
     for name in ["day-a", "day-b", "day-c"] {
         let input = load_input(name);
-        let (draft, _) = run_pass2(&client, &input, &model, &[])
-            .await
+        let report = run_pass2(
+            &client,
+            &SystemClock,
+            &TokioSleeper,
+            &RetryPolicy::default(),
+            &input,
+            &model,
+            &[],
+        )
+        .await;
+        let (draft, _) = report
+            .result
             .unwrap_or_else(|e| panic!("{name}: model call failed: {e}"))
             .unwrap_or_else(|| panic!("{name}: fixture has nothing to report"));
 

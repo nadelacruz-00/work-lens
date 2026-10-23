@@ -6,8 +6,9 @@ use std::path::PathBuf;
 use worklens_core::eod::pass2::{Pass2Input, parse_draft, run_pass2};
 use worklens_core::eod::render::{ClientGroup, Format, render_client, render_personal};
 use worklens_core::fixtures::FixtureDay;
-use worklens_core::llm::OpenRouterClient;
+use worklens_core::llm::{OpenRouterClient, RetryPolicy, TokioSleeper};
 use worklens_core::secret::Secret;
+use worklens_core::time::SystemClock;
 
 const KEY_ENV: &str = "WORKLENS_OPENROUTER_KEY";
 
@@ -115,7 +116,17 @@ fn live_draft(
         .enable_all()
         .build()
         .map_err(|e| fail(1, e))?;
-    match runtime.block_on(run_pass2(&client, input, model, &[])) {
+    let report = runtime.block_on(run_pass2(
+        &client,
+        &SystemClock,
+        &TokioSleeper,
+        &RetryPolicy::default(),
+        input,
+        model,
+        &[],
+    ));
+    // Fixture days have no store, so the call records are not persisted.
+    match report.result {
         Ok(Some((draft, _))) => Ok(draft),
         Ok(None) => Err(fail(1, "nothing to report")),
         Err(e) => Err(fail(1, e)),
