@@ -69,12 +69,29 @@ impl BrowserOutcome {
     }
 }
 
-/// Strip the query string and fragment, cut to [`MAX_URL_BYTES`]; empty → `None`.
+/// Strip the query string, the fragment and any userinfo (`user:pass@`, R16),
+/// then cut to [`MAX_URL_BYTES`]; empty → `None`. Userinfo is looked for only
+/// in the authority (between `://` and the first `/`, `?` or `#`), so an `@`
+/// in the path is kept.
 pub fn clean_url(url: Option<&str>) -> Option<String> {
     let url = url?;
     let base = url.split(['?', '#']).next().unwrap_or_default().trim();
-    let base = truncate_utf8(base, MAX_URL_BYTES);
+    let base = strip_userinfo(base);
+    let base = truncate_utf8(&base, MAX_URL_BYTES);
     (!base.is_empty()).then(|| base.to_owned())
+}
+
+/// Remove `userinfo@` from the authority of a URL without query or fragment.
+fn strip_userinfo(url: &str) -> std::borrow::Cow<'_, str> {
+    let Some(scheme_end) = url.find("://").map(|i| i + 3) else {
+        return url.into();
+    };
+    let (head, rest) = url.split_at(scheme_end);
+    let authority_end = rest.find('/').unwrap_or(rest.len());
+    match rest[..authority_end].rfind('@') {
+        Some(at) => format!("{head}{}", &rest[at + 1..]).into(),
+        None => url.into(),
+    }
 }
 
 /// Cut a title to [`MAX_TITLE_BYTES`]; empty → `None`.
@@ -305,6 +322,64 @@ mod tests {
         assert_eq!(clean_url(Some("")), None);
         assert_eq!(clean_url(Some("?only=query")), None);
         assert_eq!(clean_url(None), None);
+    }
+
+    #[test]
+    fn clean_url_strips_userinfo_from_the_authority_only() {
+        let cases = [
+            ("https://user:pass@example.test/p", "https://example.test/p"),
+            (
+                "https://user@example.test:8443/p",
+                "https://example.test:8443/p",
+            ),
+            ("https://a:b@example.test", "https://example.test"),
+            // An @ in the path is not userinfo.
+            (
+                "https://example.test/@alice/repo",
+                "https://example.test/@alice/repo",
+            ),
+            (
+                "https://u:p@example.test/@alice",
+                "https://example.test/@alice",
+            ),
+            // An @ after the stripped query or fragment never matters.
+            (
+                "https://example.test/p?to=a@b.test",
+                "https://example.test/p",
+            ),
+            ("https://example.test?x=a@b", "https://example.test"),
+            ("https://example.test#me@x", "https://example.test"),
+        ];
+        for (raw, want) in cases {
+            assert_eq!(clean_url(Some(raw)).as_deref(), Some(want), "{raw}");
+        }
+    }
+
+    #[test]
+    fn stored_url_never_carries_credentials() {
+        let (store, mut log, _) = setup();
+        let o = log
+            .on_browser(
+                &store,
+                &focus(
+                    "Work",
+                    "Admin",
+                    "https://admin:hunter2@intranet.test/x?y",
+                    NOW,
+                ),
+            )
+            .unwrap();
+        let (_, _, url, ..) = row(&store, stored_id(&o));
+        assert_eq!(url.as_deref(), Some("https://intranet.test/x"));
+        let n: i64 = store
+            .conn()
+            .query_row(
+                "SELECT count(*) FROM events WHERE url LIKE '%hunter2%' OR url LIKE '%admin%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 0);
     }
 
     #[test]
