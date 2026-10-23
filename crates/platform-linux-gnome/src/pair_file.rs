@@ -4,7 +4,7 @@
 //! The token is never logged.
 
 use std::ffi::OsStr;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use worklens_core::secret::Secret;
@@ -34,10 +34,17 @@ pub fn default_pair_file_from_env() -> Option<PathBuf> {
     )
 }
 
-/// Returns the token in the pair file, creating the directory (0700) and a
-/// fresh file (0600) when the file is missing, empty or not UTF-8. An
-/// existing token is reused (trailing whitespace trimmed, as the extension
-/// compares it) and its permissions are tightened to 0600.
+/// Longest pair file read; a valid one is 64 bytes plus trailing whitespace.
+const MAX_READ: u64 = 4096;
+
+/// Returns the token in the pair file, creating the directory (0700) and the
+/// file (0600) as needed. An existing file is reused only when it is a
+/// regular file (never followed through a symlink, never opened blocking)
+/// holding exactly 64 lowercase hex characters after trailing whitespace is
+/// trimmed, as the extension trims it; its mode is then tightened to 0600
+/// through the open descriptor. Anything else (missing, symlink, FIFO or other
+/// non-regular file, bad content) is replaced atomically with a fresh token.
+/// A directory that is a symlink or not a directory is refused.
 pub fn ensure_pair_file(path: &Path) -> io::Result<Secret<String>> {
     let dir = path
         .parent()
@@ -47,25 +54,58 @@ pub fn ensure_pair_file(path: &Path) -> io::Result<Secret<String>> {
         .recursive(true)
         .mode(0o700)
         .create(dir)?;
+    if !std::fs::symlink_metadata(dir)?.file_type().is_dir() {
+        return Err(io::Error::other(
+            "pair file directory is not a real directory",
+        ));
+    }
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
 
-    match std::fs::read(path) {
-        Ok(bytes) => {
-            if let Ok(text) = String::from_utf8(bytes) {
-                let token = text.trim_end();
-                if !token.is_empty() {
-                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-                    return Ok(Secret::new(token.to_owned()));
-                }
-            }
-            tracing::warn!("pair file is empty or unreadable; writing a fresh token");
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
+    if let Some(token) = read_existing(path)? {
+        return Ok(token);
     }
     let token = fresh_token()?;
     write_private(dir, path, token.expose().as_bytes())?;
     Ok(token)
+}
+
+/// The existing token, or `None` when the file must be (re)written.
+fn read_existing(path: &Path) -> io::Result<Option<Secret<String>>> {
+    let opened = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path);
+    let file = match opened {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            tracing::warn!("pair file is a symlink; replacing it");
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
+    if !file.metadata()?.file_type().is_file() {
+        tracing::warn!("pair file is not a regular file; replacing it");
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    (&file).take(MAX_READ).read_to_end(&mut bytes)?;
+    let token = std::str::from_utf8(&bytes).ok().map(str::trim_end);
+    match token {
+        Some(t) if is_token(t) => {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            Ok(Some(Secret::new(t.to_owned())))
+        }
+        _ => {
+            tracing::warn!("pair file does not hold a valid token; writing a fresh one");
+            Ok(None)
+        }
+    }
+}
+
+/// Exactly 64 lowercase hex characters.
+fn is_token(t: &str) -> bool {
+    t.len() == 64 && t.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// 32 random bytes, lowercase hex.
@@ -151,16 +191,95 @@ mod tests {
         assert_eq!(names, vec![std::ffi::OsString::from("pair")]);
     }
 
+    const VALID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn is_fresh_token(path: &Path, token: &Secret<String>) -> bool {
+        let t = token.expose();
+        let meta = std::fs::symlink_metadata(path).unwrap();
+        t.len() == 64
+            && t.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            && meta.file_type().is_file()
+            && meta.permissions().mode() & 0o777 == 0o600
+            && std::fs::read_to_string(path).unwrap() == *t
+    }
+
     #[test]
     fn existing_token_is_reused_and_trimmed() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("pair");
-        std::fs::write(&path, "abc123\n").unwrap();
+        std::fs::write(&path, format!("{VALID}\n")).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert_eq!(ensure_pair_file(&path).unwrap().expose(), "abc123");
+        assert_eq!(ensure_pair_file(&path).unwrap().expose(), VALID);
         assert_eq!(mode(&path), 0o600);
         // The file itself is left as the user or a previous run wrote it.
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "abc123\n");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{VALID}\n")
+        );
+    }
+
+    #[test]
+    fn content_that_is_not_64_lowercase_hex_is_regenerated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("pair");
+        for bad in [
+            "abc123".to_owned(),
+            VALID.to_uppercase(),
+            VALID[1..].to_owned(),
+            format!("{VALID}0"),
+            format!(" {VALID}"),
+            format!("{}g", &VALID[1..]),
+        ] {
+            std::fs::write(&path, &bad).unwrap();
+            let token = ensure_pair_file(&path).unwrap();
+            assert_ne!(token.expose(), &bad);
+            assert!(is_fresh_token(&path, &token), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn symlinked_pair_file_is_replaced_without_touching_its_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("elsewhere");
+        std::fs::write(&target, VALID).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let dir = tmp.path().join("worklens");
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("pair");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+
+        let token = ensure_pair_file(&path).unwrap();
+        assert!(is_fresh_token(&path, &token));
+        assert_ne!(token.expose(), VALID);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), VALID);
+        assert_eq!(mode(&target), 0o644);
+    }
+
+    #[test]
+    fn fifo_pair_file_is_replaced_without_blocking() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("pair");
+        let made = std::process::Command::new("mkfifo").arg(&path).status();
+        if !made.is_ok_and(|s| s.success()) {
+            eprintln!("skipping: mkfifo unavailable");
+            return;
+        }
+        let token = ensure_pair_file(&path).unwrap();
+        assert!(is_fresh_token(&path, &token));
+    }
+
+    #[test]
+    fn symlinked_directory_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let link = tmp.path().join("worklens");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        assert!(ensure_pair_file(&link.join("pair")).is_err());
+        assert_eq!(mode(&real), 0o755);
+        assert!(!real.join("pair").exists());
     }
 
     #[test]

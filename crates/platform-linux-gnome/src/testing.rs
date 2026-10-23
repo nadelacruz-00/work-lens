@@ -8,6 +8,7 @@ use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use zbus::Connection;
 use zbus::message::Header;
@@ -29,6 +30,26 @@ const BUS_CONFIG: &str = r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bu
   </policy>
 </busconfig>
 "#;
+
+/// How long `dbus-daemon` gets to print its address.
+const ADDRESS_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Reads one line on a helper thread, giving up after `timeout`. On timeout
+/// the thread stays blocked until the caller kills the child (EOF).
+fn read_first_line(
+    stdout: ChildStdout,
+    timeout: Duration,
+) -> Option<(BufReader<ChildStdout>, String)> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        if reader.read_line(&mut line).is_ok_and(|n| n > 0) {
+            let _ = tx.send((reader, line));
+        }
+    });
+    rx.recv_timeout(timeout).ok()
+}
 
 /// A private `dbus-daemon` with a minimal config (no service activation),
 /// listening in its own temporary directory. Killed on drop.
@@ -67,11 +88,14 @@ impl PrivateBus {
             }
             Err(e) => panic!("could not start dbus-daemon: {e}"),
         };
-        let mut stdout = BufReader::new(child.stdout.take().expect("dbus-daemon stdout"));
-        let mut line = String::new();
-        let read = stdout.read_line(&mut line);
+        let stdout = child.stdout.take().expect("dbus-daemon stdout");
+        let Some((stdout, line)) = read_first_line(stdout, ADDRESS_TIMEOUT) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("private dbus-daemon reported no address within {ADDRESS_TIMEOUT:?}");
+        };
         let address = line.trim().to_owned();
-        let ours = read.is_ok() && address.starts_with("unix:") && address.contains(dir_str);
+        let ours = address.starts_with("unix:") && address.contains(dir_str);
         let session = std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap_or_default();
         // Never the user's session bus: the address must be inside our directory.
         if !ours || address == session {
@@ -123,6 +147,7 @@ pub enum FakeError {
 /// A scripted failure for the next call of a method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FakeFailure {
+    AccessDenied,
     NoFocus,
     NoCapture,
     BadArgs,
@@ -132,6 +157,7 @@ pub enum FakeFailure {
 impl FakeFailure {
     fn error(self) -> FakeError {
         match self {
+            Self::AccessDenied => FakeError::AccessDenied("handler failed".into()),
             Self::NoFocus => FakeError::NoFocus("no focused window".into()),
             Self::NoCapture => FakeError::NoCapture("focused window may not be captured".into()),
             Self::BadArgs => FakeError::BadArgs("bad arguments".into()),
@@ -156,6 +182,26 @@ pub struct FakeOptions {
     pub locked: bool,
     /// Re-announce this `FocusChanged` payload on `Pair`.
     pub focus_json: Option<String>,
+    /// Hold every `Pair` reply this long.
+    pub pair_delay: Option<Duration>,
+    /// Let a later `replace_existing` fake take the WorkLens name over (this
+    /// fake then waits in the name's queue and gets it back on release).
+    pub allow_replacement: bool,
+    /// Take the WorkLens name over from an owner that allows replacement.
+    pub replace_existing: bool,
+}
+
+impl FakeOptions {
+    fn name_flags(&self) -> enumflags2::BitFlags<zbus::fdo::RequestNameFlags> {
+        let mut flags = enumflags2::BitFlags::empty();
+        if self.allow_replacement {
+            flags |= zbus::fdo::RequestNameFlags::AllowReplacement;
+        }
+        if self.replace_existing {
+            flags |= zbus::fdo::RequestNameFlags::ReplaceExisting;
+        }
+        flags
+    }
 }
 
 impl FakeOptions {
@@ -167,6 +213,9 @@ impl FakeOptions {
             jpeg: b"\xff\xd8\xff\xe0fake-jpeg\xff\xd9".to_vec(),
             locked: false,
             focus_json: None,
+            pair_delay: None,
+            allow_replacement: false,
+            replace_existing: false,
         }
     }
 }
@@ -245,20 +294,30 @@ impl FakeIface {
         token: String,
         #[zbus(header)] hdr: Header<'_>,
         #[zbus(connection)] conn: &Connection,
-    ) -> bool {
+    ) -> Result<bool, FakeError> {
         let sender = sender_of(&hdr);
-        let (announce, focus) = {
+        let delay = {
             let mut st = lock(&self.state);
             st.calls.push(FakeCall {
                 method: "Pair",
                 sender: sender.clone(),
             });
+            if let Some(f) = st.take_failure("Pair") {
+                return Err(f.error());
+            }
+            st.opts.pair_delay
+        };
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
+        let (announce, focus) = {
+            let mut st = lock(&self.state);
             let expected = std::fs::read_to_string(&st.opts.pair_file)
                 .ok()
                 .map(|s| s.trim_end().to_owned());
             match expected {
                 Some(expected) if !token.is_empty() && token == expected => {}
-                _ => return false,
+                _ => return Ok(false),
             }
             st.bound = Some((sender.clone(), token));
             (st.opts.locked, st.opts.focus_json.clone())
@@ -273,19 +332,22 @@ impl FakeIface {
                 let _ = emit_to(&conn, &sender, signal::FOCUS_CHANGED, Some(&json)).await;
             }
         });
-        true
+        Ok(true)
     }
 
-    async fn get_info(&self, #[zbus(header)] hdr: Header<'_>) -> String {
+    async fn get_info(&self, #[zbus(header)] hdr: Header<'_>) -> Result<String, FakeError> {
         let mut st = lock(&self.state);
         st.calls.push(FakeCall {
             method: "GetInfo",
             sender: sender_of(&hdr),
         });
-        format!(
+        if let Some(f) = st.take_failure("GetInfo") {
+            return Err(f.error());
+        }
+        Ok(format!(
             r#"{{"version":"fake","interface":{}}}"#,
             st.opts.interface_version
-        )
+        ))
     }
 
     async fn capture_focused(
@@ -375,6 +437,35 @@ impl FakeIface {
 pub struct FakeExtension {
     conn: Connection,
     state: Shared,
+    watcher: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for FakeExtension {
+    fn drop(&mut self) {
+        self.watcher.abort();
+    }
+}
+
+/// Releases the binding when the bound caller's unique name leaves the bus,
+/// like `lib/dbus-service.js` (NameOwnerChanged with an empty new owner).
+async fn watch_vanished(state: Shared, mut stream: zbus::MessageStream) {
+    while let Some(msg) = std::future::poll_fn(|cx| {
+        futures_core::Stream::poll_next(std::pin::Pin::new(&mut stream), cx)
+    })
+    .await
+    {
+        let Ok(msg) = msg else { continue };
+        let Ok((name, _old, new_owner)) = msg.body().deserialize::<(String, String, String)>()
+        else {
+            continue;
+        };
+        if new_owner.is_empty() && name.starts_with(':') {
+            let mut st = lock(&state);
+            if st.bound.as_ref().is_some_and(|(s, _)| *s == name) {
+                st.bound = None;
+            }
+        }
+    }
 }
 
 impl FakeExtension {
@@ -382,6 +473,7 @@ impl FakeExtension {
     /// squatter) and the WorkLens name.
     pub async fn start(address: &str, opts: FakeOptions) -> zbus::Result<Self> {
         let own_shell = opts.own_shell_name;
+        let flags = opts.name_flags();
         let state = Arc::new(Mutex::new(FakeState {
             opts,
             bound: None,
@@ -400,11 +492,23 @@ impl FakeExtension {
             )?
             .build()
             .await?;
+        let rule = zbus::MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .sender("org.freedesktop.DBus")?
+            .interface("org.freedesktop.DBus")?
+            .member("NameOwnerChanged")?
+            .build();
+        let vanished = zbus::MessageStream::for_match_rule(rule, &conn, None).await?;
+        let watcher = tokio::spawn(watch_vanished(state.clone(), vanished));
         if own_shell {
             conn.request_name(SHELL_NAME).await?;
         }
-        conn.request_name(BUS_NAME).await?;
-        Ok(Self { conn, state })
+        conn.request_name_with_flags(BUS_NAME, flags).await?;
+        Ok(Self {
+            conn,
+            state,
+            watcher,
+        })
     }
 
     /// The fake's unique bus name.
@@ -449,7 +553,8 @@ impl FakeExtension {
         lock(&self.state).deny_all = deny;
     }
 
-    /// Fails the next call of `method` (`"CaptureFocused"` or `"PickWindow"`).
+    /// Fails the next call of `method` (`"Pair"`, `"GetInfo"`,
+    /// `"CaptureFocused"` or `"PickWindow"`).
     pub fn fail_next(&self, method: &'static str, failure: FakeFailure) {
         lock(&self.state).failures.push_back((method, failure));
     }
@@ -482,7 +587,11 @@ impl FakeExtension {
 
     /// Owns the WorkLens name again (extension re-enabled).
     pub async fn acquire_name(&self) -> zbus::Result<()> {
-        self.conn.request_name(BUS_NAME).await
+        let flags = lock(&self.state).opts.name_flags();
+        self.conn
+            .request_name_with_flags(BUS_NAME, flags)
+            .await
+            .map(|_| ())
     }
 
     /// Disable then enable: the name is released and re-acquired, and the
@@ -490,5 +599,38 @@ impl FakeExtension {
     pub async fn restart(&self) -> zbus::Result<()> {
         self.release_name().await?;
         self.acquire_name().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn address_read_gives_up_after_the_timeout() {
+        // A child that never prints.
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let started = std::time::Instant::now();
+        let got = read_first_line(child.stdout.take().unwrap(), Duration::from_millis(200));
+        assert!(got.is_none());
+        assert!(started.elapsed() < Duration::from_secs(5));
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    #[test]
+    fn address_read_returns_the_first_line() {
+        let mut child = Command::new("printf")
+            .arg("unix:path=/x\\nmore\\n")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (_, line) = read_first_line(child.stdout.take().unwrap(), ADDRESS_TIMEOUT).unwrap();
+        assert_eq!(line, "unix:path=/x\n");
+        child.wait().unwrap();
     }
 }

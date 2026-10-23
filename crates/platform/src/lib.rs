@@ -31,6 +31,9 @@ pub struct Capabilities {
 /// An OS backend: events, capture, keystore, tray.
 pub trait Platform: Send + Sync {
     /// Focus and session events, plus extension liveness.
+    ///
+    /// Single consumer: the first call returns the stream; every later call
+    /// returns a stream that ends immediately.
     fn events(&self) -> BoxStream<'static, PlatformEvent>;
     /// Captures the focused window.
     fn capture_focused<'a>(
@@ -46,5 +49,8 @@ pub trait Platform: Send + Sync {
     /// Updates the tray.
     fn set_tray<'a>(&'a self, state: &'a TrayState) -> BoxFuture<'a, ()>;
     /// Actions the user picked from the tray.
+    ///
+    /// Single consumer: the first call returns the stream; every later call
+    /// returns a stream that ends immediately.
     fn tray_actions(&self) -> BoxStream<'static, TrayAction>;
 }

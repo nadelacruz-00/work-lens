@@ -19,6 +19,7 @@ use worklens_platform_linux_gnome::testing::{FakeExtension, FakeFailure, FakeOpt
 use worklens_platform_linux_gnome::{BusTarget, GnomeConfig, GnomePlatform, LinkStatus};
 
 const DBUS_XML: &str = include_str!("../../../extensions/gnome-shell/dbus.xml");
+const EXISTING: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
 const WAIT: Duration = Duration::from_secs(5);
 const QUIET: Duration = Duration::from_millis(300);
 const FOCUS_A: &str = r#"{"wmClass":"org.example.Editor","title":"notes.md","pid":4242,"windowId":17,"hidden":false,"ts":1761200000000}"#;
@@ -116,7 +117,7 @@ macro_rules! env_or_skip {
 async fn pair_then_capture_returns_the_fakes_jpeg() {
     let env = env_or_skip!();
     std::fs::create_dir_all(env.pair.parent().unwrap()).unwrap();
-    std::fs::write(&env.pair, "an-existing-token\n").unwrap();
+    std::fs::write(&env.pair, format!("{EXISTING}\n")).unwrap();
     let fake = env.fake().await;
     let p = env.connect().await;
 
@@ -129,7 +130,7 @@ async fn pair_then_capture_returns_the_fakes_jpeg() {
     // The existing token was reused, not rewritten.
     assert_eq!(
         std::fs::read_to_string(&env.pair).unwrap(),
-        "an-existing-token\n"
+        format!("{EXISTING}\n")
     );
     let calls: Vec<_> = fake.calls().into_iter().map(|c| c.method).collect();
     assert_eq!(calls, ["GetInfo", "Pair", "CaptureFocused"]);
@@ -183,6 +184,9 @@ async fn restart_emits_gone_then_back_and_repairs() {
     .await;
     wait_until("status paired", || p.status() == LinkStatus::Paired).await;
     assert!(p.capture_focused(CaptureRequest::default()).await.is_ok());
+    // Exactly one Gone/Back pair, and no further Pair.
+    assert_quiet(&mut events).await;
+    assert_eq!(fake.count("Pair"), 2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -323,23 +327,37 @@ async fn squatter_never_receives_pair() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn squatter_taking_over_after_restart_never_receives_pair() {
+async fn squatter_taking_over_never_receives_pair() {
     let env = env_or_skip!();
-    let fake = env.fake().await;
+    let mut opts = env.opts();
+    opts.allow_replacement = true;
+    let fake = FakeExtension::start(env.bus.address(), opts).await.unwrap();
     let p = env.connect().await;
     let mut events = p.events();
+    assert_eq!(p.status(), LinkStatus::Paired);
 
-    fake.release_name().await.unwrap();
-    assert_eq!(next(&mut events).await, PlatformEvent::ExtensionGone);
+    // The squatter replaces the fake as owner of the WorkLens name (one owner
+    // change; the fake waits in the queue). It still owns the name when the
+    // client checks, so the guard must refuse it: ExtensionGone, no calls.
     let mut opts = env.opts();
     opts.own_shell_name = false;
+    opts.replace_existing = true;
     let squatter = FakeExtension::start(env.bus.address(), opts).await.unwrap();
-    assert_quiet(&mut events).await;
-    assert_eq!(p.status(), LinkStatus::ExtensionGone);
+    assert_eq!(next(&mut events).await, PlatformEvent::ExtensionGone);
+    assert!(squatter.calls().is_empty(), "{:?}", squatter.calls());
     assert_eq!(
         p.capture_focused(CaptureRequest::default()).await,
         Err(CaptureError::ExtensionGone)
     );
+
+    // The squatter leaves; the queued real extension owns the name again.
+    squatter.release_name().await.unwrap();
+    assert_eq!(next(&mut events).await, PlatformEvent::ExtensionBack);
+    wait_until("re-paired with the real extension", || {
+        p.status() == LinkStatus::Paired && fake.bound_sender() == p.unique_name()
+    })
+    .await;
+    assert_quiet(&mut events).await;
     assert!(squatter.calls().is_empty(), "{:?}", squatter.calls());
 }
 
@@ -521,7 +539,10 @@ async fn refused_pair_means_not_paired() {
         p.capture_focused(CaptureRequest::default()).await,
         Err(CaptureError::NotPaired)
     );
+    assert_eq!(p.pick_window().await, Err(CaptureError::NotPaired));
     assert_eq!(fake.count("CaptureFocused"), 0);
+    // A refusal (Pair returned false) is not retried on demand.
+    assert_eq!(fake.count("Pair"), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -541,6 +562,9 @@ async fn absent_at_start_then_appearing_pairs() {
     wait_until("status paired", || p.status() == LinkStatus::Paired).await;
     assert_eq!(fake.bound_sender(), p.unique_name());
     assert!(p.capture_focused(CaptureRequest::default()).await.is_ok());
+    // org.gnome.Shell and the WorkLens name appear back to back: one Pair.
+    assert_quiet(&mut events).await;
+    assert_eq!(fake.count("Pair"), 1, "{:?}", fake.calls());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -611,4 +635,126 @@ async fn signals_from_anyone_but_the_extension_are_ignored() {
     assert_eq!(next(&mut actions).await, TrayAction::Open);
     assert_eq!(next(&mut events).await, focus(FOCUS_A));
     assert_quiet(&mut events).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fake_releases_the_binding_when_the_client_leaves() {
+    let env = env_or_skip!();
+    let fake = env.fake().await;
+    let p = env.connect().await;
+    assert_eq!(fake.bound_sender(), p.unique_name());
+
+    drop(p);
+    wait_until("binding released", || fake.bound_sender().is_none()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropping_connect_mid_pair_leaves_no_tasks_or_connection() {
+    let env = env_or_skip!();
+    let mut opts = env.opts();
+    // Longer than the test: the Pair reply never arrives while we watch.
+    opts.pair_delay = Some(Duration::from_secs(20));
+    let fake = FakeExtension::start(env.bus.address(), opts).await.unwrap();
+
+    let connecting = GnomePlatform::connect(env.config());
+    tokio::select! {
+        r = connecting => panic!("connect finished early: {:?}", r.map(|p| p.status())),
+        () = wait_until("Pair sent", || fake.count("Pair") == 1) => {}
+    }
+    // `connecting` is dropped here, mid-relink.
+    let client = fake
+        .calls()
+        .into_iter()
+        .find(|c| c.method == "Pair")
+        .unwrap()
+        .sender;
+    let observer = env.bus.connect().await.unwrap();
+    let dbus = zbus::fdo::DBusProxy::new(&observer).await.unwrap();
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let name = zbus::names::BusName::try_from(client.as_str()).unwrap();
+        if !dbus.name_has_owner(name).await.unwrap() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "client connection {client} still on the bus after connect() was dropped"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn forged_name_owner_changed_is_ignored() {
+    let env = env_or_skip!();
+    let _fake = env.fake().await;
+    let p = env.connect().await;
+    let mut events = p.events();
+
+    // Another client claims, unicast to us, that the extension vanished.
+    let forger = env.bus.connect().await.unwrap();
+    let me = p.unique_name().unwrap();
+    forger
+        .emit_signal(
+            Some(me.as_str()),
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "NameOwnerChanged",
+            &(BUS_NAME, ":1.0", ""),
+        )
+        .await
+        .unwrap();
+    assert_quiet(&mut events).await;
+    assert_eq!(p.status(), LinkStatus::Paired);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transient_pair_failure_is_retried_by_the_next_capture() {
+    let env = env_or_skip!();
+    let fake = env.fake().await;
+    fake.fail_next("Pair", FakeFailure::AccessDenied);
+    let p = env.connect().await;
+    assert_eq!(p.status(), LinkStatus::NotPaired);
+    assert_eq!(fake.count("Pair"), 1);
+
+    assert!(p.capture_focused(CaptureRequest::default()).await.is_ok());
+    assert_eq!(p.status(), LinkStatus::Paired);
+    assert_eq!(fake.count("Pair"), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transient_get_info_failure_is_retried_by_the_next_pick() {
+    let env = env_or_skip!();
+    let fake = env.fake().await;
+    fake.fail_next("GetInfo", FakeFailure::BadArgs);
+    let p = env.connect().await;
+    assert_eq!(p.status(), LinkStatus::NotPaired);
+    assert_eq!(fake.count("Pair"), 0);
+
+    assert_eq!(p.pick_window().await.unwrap(), "org.example.Picked");
+    assert_eq!(fake.count("GetInfo"), 2);
+    assert_eq!(fake.count("Pair"), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_demand_relink_is_rate_limited_to_once_per_5_s() {
+    let env = env_or_skip!();
+    let fake = env.fake().await;
+    for _ in 0..3 {
+        fake.fail_next("Pair", FakeFailure::AccessDenied);
+    }
+    let p = env.connect().await;
+    let req = CaptureRequest::default();
+
+    // First capture retries (and fails again); the next ones within 5 s do not.
+    assert_eq!(p.capture_focused(req).await, Err(CaptureError::NotPaired));
+    assert_eq!(fake.count("Pair"), 2);
+    assert_eq!(p.capture_focused(req).await, Err(CaptureError::NotPaired));
+    assert_eq!(p.pick_window().await, Err(CaptureError::NotPaired));
+    assert_eq!(fake.count("Pair"), 2);
+
+    tokio::time::sleep(Duration::from_millis(5_100)).await;
+    assert_eq!(p.capture_focused(req).await, Err(CaptureError::NotPaired));
+    assert_eq!(fake.count("Pair"), 3);
+    assert_eq!(fake.count("CaptureFocused"), 0);
 }

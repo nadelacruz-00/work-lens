@@ -5381,8 +5381,10 @@ dependencies = [
 name = "worklens-platform-linux-gnome"
 version = "0.1.0"
 dependencies = [
+ "enumflags2",
  "futures-core",
  "getrandom 0.4.3",
+ "libc",
  "oo7",
  "serde",
  "serde_json",

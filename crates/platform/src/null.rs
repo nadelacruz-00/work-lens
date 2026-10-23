@@ -6,7 +6,9 @@ use crate::{
 };
 use worklens_core::BoxFuture;
 
-/// A platform that can do nothing. The UI shows the Degraded state.
+/// A platform that can do nothing. The UI shows the Degraded state. It never
+/// has events or tray actions, so its streams end immediately on every call,
+/// the first included, which satisfies the single-consumer contract.
 #[derive(Debug, Default)]
 pub struct NullPlatform;
 
@@ -77,6 +79,17 @@ mod tests {
         assert!(next(&mut ev).await.is_none());
         let mut tray = NullPlatform.tray_actions();
         assert!(next(&mut tray).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn later_calls_also_return_ended_streams() {
+        let p = NullPlatform;
+        let _first = p.events();
+        let mut second = p.events();
+        assert!(next(&mut second).await.is_none());
+        let _first = p.tray_actions();
+        let mut second = p.tray_actions();
+        assert!(next(&mut second).await.is_none());
     }
 
     #[tokio::test]

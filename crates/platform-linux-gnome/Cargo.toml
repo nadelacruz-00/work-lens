@@ -19,7 +19,10 @@ getrandom.workspace = true
 serde = { workspace = true }
 serde_json.workspace = true
 futures-core.workspace = true
+libc.workspace = true
 tempfile = { workspace = true, optional = true }
+# zbus takes request-name flags as enumflags2 BitFlags without re-exporting it.
+enumflags2 = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
@@ -30,7 +33,7 @@ worklens-platform-linux-gnome = { path = ".", features = ["test-util"] }
 
 [features]
 # Fake GNOME Shell extension and a private dbus-daemon for contract tests.
-test-util = ["dep:tempfile"]
+test-util = ["dep:tempfile", "dep:enumflags2", "tokio/time"]
 
 [lints]
 workspace = true

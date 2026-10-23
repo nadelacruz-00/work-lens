@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -36,6 +36,8 @@ use crate::protocol::{
 
 /// Longer than the extension's 30 s window-pick timeout.
 const METHOD_TIMEOUT: Duration = Duration::from_secs(40);
+/// At most one on-demand relink (from a capture or pick) per interval.
+const RETRY_INTERVAL: Duration = Duration::from_secs(5);
 /// Events buffered for a slow (or not yet attached) consumer.
 const QUEUE: usize = 256;
 
@@ -87,6 +89,11 @@ struct State {
     token: Option<Arc<Secret<String>>>,
     /// Presence last reported through events; `None` before the first check.
     present: Option<bool>,
+    /// NotPaired because of a transient failure (GetInfo error, pair-file
+    /// I/O, Pair error), not a refusal: a capture or pick may relink.
+    transient: bool,
+    /// Last on-demand relink, for the rate limit.
+    last_retry: Option<Instant>,
 }
 
 /// What a token-bearing call needs.
@@ -119,7 +126,8 @@ pub struct GnomePlatform {
     shared: Arc<Shared>,
     events: Mutex<Option<mpsc::Receiver<PlatformEvent>>>,
     tray: Mutex<Option<mpsc::Receiver<TrayAction>>>,
-    tasks: Vec<JoinHandle<()>>,
+    /// Dropped with the platform, which aborts the tasks.
+    _tasks: Tasks,
     keystore: SecretServiceKeystore,
 }
 
@@ -186,26 +194,30 @@ impl GnomePlatform {
                 owner: None,
                 token: None,
                 present: None,
+                transient: false,
+                last_retry: None,
             }),
             relink: tokio::sync::Mutex::new(()),
             events: events_tx,
             tray: tray_tx,
         });
 
+        // Created before the first spawn: if this future is dropped (say,
+        // mid-relink), the guard aborts every task, and with them the last
+        // references to the connection.
+        let mut tasks = Tasks::default();
         let (control_tx, control_rx) = mpsc::unbounded_channel();
-        let mut tasks = vec![
-            tokio::spawn(pump_signals(shared.clone(), signals)),
-            tokio::spawn(forward_owner_changes(ext_owner, control_tx.clone())),
-            tokio::spawn(forward_owner_changes(shell_owner, control_tx)),
-        ];
+        tasks.spawn(pump_signals(shared.clone(), signals));
+        tasks.spawn(forward_owner_changes(ext_owner, control_tx.clone()));
+        tasks.spawn(forward_owner_changes(shell_owner, control_tx));
         shared.relink().await;
-        tasks.push(tokio::spawn(supervise(shared.clone(), control_rx)));
+        tasks.spawn(supervise(shared.clone(), control_rx));
 
         Ok(Self {
             shared,
             events: Mutex::new(Some(events_rx)),
             tray: Mutex::new(Some(tray_rx)),
-            tasks,
+            _tasks: tasks,
             keystore: SecretServiceKeystore::new(),
         })
     }
@@ -221,9 +233,19 @@ impl GnomePlatform {
     }
 }
 
-impl Drop for GnomePlatform {
+/// Background tasks, aborted when dropped.
+#[derive(Default)]
+struct Tasks(Vec<JoinHandle<()>>);
+
+impl Tasks {
+    fn spawn(&mut self, task: impl Future<Output = ()> + Send + 'static) {
+        self.0.push(tokio::spawn(task));
+    }
+}
+
+impl Drop for Tasks {
     fn drop(&mut self) {
-        for task in &self.tasks {
+        for task in &self.0 {
             task.abort();
         }
     }
@@ -268,19 +290,57 @@ async fn next_message(stream: &mut MessageStream) -> Option<zbus::Result<Message
 /// Re-links on every owner change, one at a time.
 async fn supervise(shared: Arc<Shared>, mut control: mpsc::UnboundedReceiver<OwnerChange>) {
     while let Some(change) = control.recv().await {
-        if change.name == BUS_NAME && change.new_owner.is_empty() {
-            let _guard = shared.relink.lock().await;
-            shared.set_gone();
-            continue;
+        let action = {
+            let st = lock(&shared.state);
+            owner_action(
+                &change.name,
+                &change.new_owner,
+                st.status,
+                st.owner.as_ref().map(|o| o.as_str()),
+            )
+        };
+        match action {
+            OwnerAction::Gone => {
+                let _guard = shared.relink.lock().await;
+                shared.set_gone();
+            }
+            OwnerAction::Relink => shared.relink().await,
+            OwnerAction::Ignore => {}
         }
-        if change.name == SHELL_NAME
-            && !change.new_owner.is_empty()
-            && shared.status_now() != LinkStatus::ExtensionGone
-        {
-            // gnome-shell's name appearing only matters while we are unlinked.
-            continue;
+    }
+}
+
+/// What an owner change of `name` means for the link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OwnerAction {
+    Gone,
+    Relink,
+    Ignore,
+}
+
+fn owner_action(
+    name: &str,
+    new_owner: &str,
+    status: LinkStatus,
+    owner: Option<&str>,
+) -> OwnerAction {
+    let unlinked = status == LinkStatus::ExtensionGone;
+    if name == BUS_NAME {
+        if new_owner.is_empty() {
+            OwnerAction::Gone
+        } else if status == LinkStatus::Paired && owner == Some(new_owner) {
+            // Already paired with this owner, e.g. org.gnome.Shell's change
+            // was handled first and paired: no second Pair.
+            OwnerAction::Ignore
+        } else {
+            OwnerAction::Relink
         }
-        shared.relink().await;
+    } else if new_owner.is_empty() != unlinked {
+        // org.gnome.Shell appearing while unlinked (the guard may now pass)
+        // or vanishing while linked (the guard now fails).
+        OwnerAction::Relink
+    } else {
+        OwnerAction::Ignore
     }
 }
 
@@ -293,10 +353,6 @@ async fn pump_signals(shared: Arc<Shared>, mut stream: MessageStream) {
 }
 
 impl Shared {
-    fn status_now(&self) -> LinkStatus {
-        lock(&self.state).status
-    }
-
     fn emit(&self, event: PlatformEvent) {
         if let Err(mpsc::error::TrySendError::Full(_)) = self.events.try_send(event) {
             tracing::warn!("platform event queue full; dropping an event");
@@ -355,6 +411,7 @@ impl Shared {
         st.status = LinkStatus::ExtensionGone;
         st.owner = None;
         st.token = None;
+        st.transient = false;
         let was = st.present.replace(false);
         drop(st);
         if was != Some(false) {
@@ -368,6 +425,7 @@ impl Shared {
         st.status = LinkStatus::NotPaired;
         st.owner = Some(owner);
         st.token = None;
+        st.transient = false;
         let was = st.present.replace(true);
         drop(st);
         if was == Some(false) {
@@ -379,6 +437,29 @@ impl Shared {
         let mut st = lock(&self.state);
         st.status = status;
         st.token = token;
+        st.transient = false;
+    }
+
+    /// NotPaired after a failure worth retrying on demand.
+    fn set_transient_failure(&self) {
+        let mut st = lock(&self.state);
+        st.status = LinkStatus::NotPaired;
+        st.token = None;
+        st.transient = true;
+    }
+
+    /// Whether a capture or pick should relink now: NotPaired after a
+    /// transient failure with an owner known, at most once per interval.
+    fn take_retry(&self) -> bool {
+        let mut st = lock(&self.state);
+        let due = st.status == LinkStatus::NotPaired
+            && st.transient
+            && st.owner.is_some()
+            && st.last_retry.is_none_or(|t| t.elapsed() >= RETRY_INTERVAL);
+        if due {
+            st.last_retry = Some(Instant::now());
+        }
+        due
     }
 
     /// Token-theft guard: the WorkLens name's owner, if it also owns
@@ -429,6 +510,11 @@ impl Shared {
     /// Full link check under the relink lock.
     async fn relink(&self) {
         let _guard = self.relink.lock().await;
+        self.relink_locked().await;
+    }
+
+    /// [`Self::relink`]; the caller holds the relink lock.
+    async fn relink_locked(&self) {
         let Some(owner) = self.verified_owner().await else {
             self.set_gone();
             return;
@@ -455,7 +541,7 @@ impl Shared {
             }
             Err(e) => {
                 tracing::warn!("GetInfo failed: {e}");
-                self.set_status(LinkStatus::NotPaired, None);
+                self.set_transient_failure();
                 return;
             }
         }
@@ -469,7 +555,7 @@ impl Shared {
             Ok(token) => Arc::new(token),
             Err(e) => {
                 tracing::warn!(kind = ?e.kind(), "could not prepare the pair file");
-                self.set_status(LinkStatus::NotPaired, None);
+                self.set_transient_failure();
                 return;
             }
         };
@@ -485,14 +571,19 @@ impl Shared {
             }
             Err(e) => {
                 tracing::warn!("Pair failed: {e}");
-                self.set_status(LinkStatus::NotPaired, None);
+                self.set_transient_failure();
             }
         }
     }
 
-    /// The current session, waiting for any pairing in progress.
-    async fn session(&self) -> Result<Session, CaptureError> {
+    /// The current session, waiting for any pairing in progress. With
+    /// `retry`, a transient NotPaired first gets one rate-limited relink.
+    async fn session(&self, retry: bool) -> Result<Session, CaptureError> {
         let _guard = self.relink.lock().await;
+        if retry && self.take_retry() {
+            tracing::info!("retrying the WorkLens link after a transient failure");
+            self.relink_locked().await;
+        }
         self.session_now()
     }
 
@@ -527,13 +618,14 @@ impl Shared {
     }
 
     /// Runs a token-bearing call; on `AccessDenied`, re-pairs once and
-    /// retries once.
-    async fn authorized<T, F, Fut>(&self, f: F) -> Result<T, CaptureError>
+    /// retries once. `retry` lets a transient NotPaired relink first
+    /// (captures and picks).
+    async fn authorized<T, F, Fut>(&self, retry: bool, f: F) -> Result<T, CaptureError>
     where
         F: Fn(Session) -> Fut,
         Fut: Future<Output = Result<T, CaptureError>>,
     {
-        let session = self.session().await?;
+        let session = self.session(retry).await?;
         match f(session).await {
             Err(CaptureError::AccessDenied) => {
                 tracing::warn!("WorkLens extension denied access; pairing again");
@@ -587,7 +679,7 @@ impl Platform for GnomePlatform {
             validate(&req)?;
             let shared = &self.shared;
             let jpeg = shared
-                .authorized(|s| async move {
+                .authorized(true, |s| async move {
                     let args: wire::CaptureArgs<'_> = (
                         s.token.expose().as_str(),
                         req.include_cursor,
@@ -615,7 +707,7 @@ impl Platform for GnomePlatform {
         Box::pin(async move {
             let shared = &self.shared;
             shared
-                .authorized(|s| async move {
+                .authorized(true, |s| async move {
                     let args: wire::PickArgs<'_> = (s.token.expose().as_str(),);
                     shared
                         .call::<wire::PickReply>(&s.owner, method::PICK_WINDOW, &args)
@@ -646,7 +738,7 @@ impl Platform for GnomePlatform {
             let shared = &self.shared;
             let (status, label) = protocol::tray_status(state);
             let result = shared
-                .authorized(|s| async move {
+                .authorized(false, |s| async move {
                     let args: wire::SetStatusArgs<'_> = (s.token.expose().as_str(), status, label);
                     shared
                         .call::<wire::SetStatusReply>(&s.owner, method::SET_STATUS, &args)
@@ -668,5 +760,52 @@ impl Platform for GnomePlatform {
     /// Single consumer: the first call takes the stream.
     fn tray_actions(&self) -> BoxStream<'static, TrayAction> {
         take_stream(&self.tray, "tray actions")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use LinkStatus::{ExtensionGone, ExtensionTooOld, NotPaired, Paired};
+    use OwnerAction::{Gone, Ignore, Relink};
+
+    #[test]
+    fn worklens_name_changes() {
+        // Vanished: gone, whatever the state.
+        assert_eq!(owner_action(BUS_NAME, "", Paired, Some(":1.5")), Gone);
+        assert_eq!(owner_action(BUS_NAME, "", ExtensionGone, None), Gone);
+        // The owner we are already paired with: nothing to do (no second Pair).
+        assert_eq!(owner_action(BUS_NAME, ":1.5", Paired, Some(":1.5")), Ignore);
+        // A new owner, or the same owner while not paired: relink.
+        assert_eq!(owner_action(BUS_NAME, ":1.6", Paired, Some(":1.5")), Relink);
+        assert_eq!(
+            owner_action(BUS_NAME, ":1.5", NotPaired, Some(":1.5")),
+            Relink
+        );
+        assert_eq!(
+            owner_action(BUS_NAME, ":1.5", ExtensionTooOld { found: 0 }, Some(":1.5")),
+            Relink
+        );
+        assert_eq!(owner_action(BUS_NAME, ":1.5", ExtensionGone, None), Relink);
+    }
+
+    #[test]
+    fn shell_name_changes() {
+        // Appearing matters only while unlinked (the guard may now pass).
+        assert_eq!(
+            owner_action(SHELL_NAME, ":1.5", ExtensionGone, None),
+            Relink
+        );
+        assert_eq!(
+            owner_action(SHELL_NAME, ":1.5", Paired, Some(":1.5")),
+            Ignore
+        );
+        assert_eq!(
+            owner_action(SHELL_NAME, ":1.5", NotPaired, Some(":1.5")),
+            Ignore
+        );
+        // Vanishing while linked: re-check (the guard fails, so we go absent).
+        assert_eq!(owner_action(SHELL_NAME, "", Paired, Some(":1.5")), Relink);
+        assert_eq!(owner_action(SHELL_NAME, "", ExtensionGone, None), Ignore);
     }
 }
