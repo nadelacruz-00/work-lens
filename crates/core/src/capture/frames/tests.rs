@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use chrono::FixedOffset;
 use tokio::sync::{MutexGuard, Semaphore};
 
 use super::*;
