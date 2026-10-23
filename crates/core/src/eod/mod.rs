@@ -1,0 +1,4 @@
+//! End-of-day report model and draft storage.
+
+pub mod drafts;
+pub mod model;

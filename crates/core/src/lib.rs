@@ -5,6 +5,7 @@ use std::pin::Pin;
 
 pub mod anonymise;
 pub mod capture;
+pub mod eod;
 pub mod fixtures;
 pub mod format;
 pub mod import_v1;

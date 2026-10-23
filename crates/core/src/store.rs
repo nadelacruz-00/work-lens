@@ -27,6 +27,8 @@ pub enum StoreError {
     Crypto,
     #[error("sqlite error: {0}")]
     Sqlite(rusqlite::Error),
+    #[error("corrupt stored data: {0}")]
+    Corrupt(String),
 }
 
 impl From<rusqlite::Error> for StoreError {
