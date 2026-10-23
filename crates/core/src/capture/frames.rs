@@ -556,23 +556,31 @@ impl FrameStore {
             if plain.is_empty() {
                 continue;
             }
-            store.conn().execute(
-                "UPDATE batches SET state = 'sending', last_error = NULL WHERE id = ?1",
-                [batch_id],
-            )?;
-            let frames = plain
-                .into_iter()
-                .enumerate()
-                .map(|(i, f)| pass1_frame(store, i, f))
-                .collect::<Result<Vec<_>, _>>()?;
-            let outgoing = OutgoingBatch {
-                batch_id,
-                frames,
-                context: batch_context(store, session_id, batch_id)?,
-                batch_end_ms,
-            };
-            self.dispatch(store, batch_id, Vec::new(), outgoing)?;
-            sent += 1;
+            // Build first; mark `sending` only a batch that can be sent. On
+            // an error the batch stays as it was and its frames stay
+            // spilled.
+            let prepared =
+                build_outgoing(store, session_id, batch_id, plain.into_iter(), batch_end_ms)
+                    .and_then(|outgoing| {
+                        store.conn().execute(
+                            "UPDATE batches SET state = 'sending', last_error = NULL WHERE id = ?1",
+                            [batch_id],
+                        )?;
+                        Ok(outgoing)
+                    });
+            match prepared {
+                Ok(outgoing) => {
+                    self.dispatch(store, batch_id, Vec::new(), outgoing);
+                    sent += 1;
+                }
+                Err(e) => {
+                    tracing::error!(batch_id, error = %e, "spilled batch not retried");
+                    self.notices.push(FrameNotice::BatchError {
+                        batch_id,
+                        reason: format!("not retried: {e}"),
+                    });
+                }
+            }
         }
         Ok(sent)
     }
@@ -760,24 +768,32 @@ impl FrameStore {
             return Ok(());
         }
         let now = self.clock.now_ms();
-        store.conn().execute(
-            "UPDATE batches SET state = 'sending', closed_at = ?2 WHERE id = ?1",
-            rusqlite::params![open.id, now],
-        )?;
-        let frames: Vec<Pass1Frame> = open
-            .frames
-            .iter()
-            .map(|f| (f.event_id, f.captured_at_ms, f.jpeg.clone()))
-            .enumerate()
-            .map(|(i, f)| pass1_frame(store, i, f))
-            .collect::<Result<_, _>>()?;
-        let outgoing = OutgoingBatch {
-            batch_id: open.id,
-            frames,
-            context: batch_context(store, self.session_id, open.id)?,
-            batch_end_ms: now,
-        };
-        self.dispatch(store, open.id, open.frames, outgoing)
+        // Build the request first; only a batch that can be sent is marked
+        // `sending`. Any error fails and spills it (with a notice).
+        let prepared = build_outgoing(
+            store,
+            self.session_id,
+            open.id,
+            open.frames
+                .iter()
+                .map(|f| (f.event_id, f.captured_at_ms, f.jpeg.clone())),
+            now,
+        )
+        .and_then(|outgoing| {
+            store.conn().execute(
+                "UPDATE batches SET state = 'sending', closed_at = ?2 WHERE id = ?1",
+                rusqlite::params![open.id, now],
+            )?;
+            Ok(outgoing)
+        });
+        match prepared {
+            Ok(outgoing) => self.dispatch(store, open.id, open.frames, outgoing),
+            Err(e) => {
+                tracing::error!(batch_id = open.id, error = %e, "batch not sent; spilling");
+                self.fail_and_spill(store, open.id, open.frames, &format!("not sent: {e}"));
+            }
+        }
+        Ok(())
     }
 
     /// Spawns the upload of `outgoing` into the `JoinSet`. Without a tokio
@@ -789,7 +805,7 @@ impl FrameStore {
         batch_id: i64,
         frames: Vec<MemFrame>,
         outgoing: OutgoingBatch,
-    ) -> Result<(), StoreError> {
+    ) {
         let (Some(shared), Ok(runtime)) =
             (self.shared.clone(), tokio::runtime::Handle::try_current())
         else {
@@ -797,9 +813,8 @@ impl FrameStore {
                 batch_id,
                 "frame store not attached or no tokio runtime: batch not sent"
             );
-            self.fail_batch(store, batch_id, "not sent: no runtime")?;
-            self.spill(store, batch_id, frames)?;
-            return Ok(());
+            self.fail_and_spill(store, batch_id, frames, "not sent: no runtime");
+            return;
         };
         // Reap finished uploads so the set holds only running ones.
         while self.uploads.try_join_next().is_some() {}
@@ -810,7 +825,6 @@ impl FrameStore {
         };
         let abort = self.uploads.spawn_on(task, &runtime);
         self.in_flight.insert(batch_id, InFlight { frames, abort });
-        Ok(())
     }
 
     /// An upload task finished (under the session mutex).
@@ -1059,6 +1073,27 @@ pub fn dhash_to_sql(dhash: u64) -> i64 {
 /// The inverse of [`dhash_to_sql`].
 pub fn dhash_from_sql(value: i64) -> u64 {
     value as u64
+}
+
+/// The request for `batch_id`: its frames, in order, annotated, and the
+/// session context.
+fn build_outgoing(
+    store: &Store,
+    session_id: i64,
+    batch_id: i64,
+    frames: impl Iterator<Item = (i64, Millis, Vec<u8>)>,
+    batch_end_ms: Millis,
+) -> Result<OutgoingBatch, StoreError> {
+    let frames = frames
+        .enumerate()
+        .map(|(i, f)| pass1_frame(store, i, f))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(OutgoingBatch {
+        batch_id,
+        frames,
+        context: batch_context(store, session_id, batch_id)?,
+        batch_end_ms,
+    })
 }
 
 /// Frame `index` of a batch, annotated with its event's app and title.

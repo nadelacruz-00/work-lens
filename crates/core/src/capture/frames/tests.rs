@@ -1299,3 +1299,88 @@ async fn without_a_frame_key_a_stop_straggler_writes_no_bytes() {
     assert_eq!(states(&h.frames().await), vec!["purged"; 6]);
     assert_lost_without_bytes(&h, 1, 6).await;
 }
+
+impl Harness {
+    /// A task row of session 1 whose JSON is corrupt: building any batch
+    /// context of the session (previous titles) fails.
+    async fn corrupt_session_tasks(&self) {
+        self.lock()
+            .await
+            .store
+            .conn()
+            .execute(
+                "INSERT INTO tasks(session_id, started_at, ended_at, title, apps) VALUES (1, 0, 1, 't', 'not json')",
+                [],
+            )
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_batch_that_cannot_be_marked_sending_is_failed_and_spilled_not_dropped() {
+    let sender = FakeSender::new();
+    let h = harness(sender.clone()).await;
+    h.fail_writes("UPDATE ON batches", "NEW.state = 'sending'")
+        .await;
+    h.accept(6).await;
+    assert!(sender.received().is_empty());
+    assert_eq!(h.batches().await, vec!["failed"]);
+    assert_eq!(states(&h.frames().await), vec!["spilled"; 6]);
+    assert_envelopes(&h.blobs().await, &(0..6).map(jpeg).collect::<Vec<_>>());
+    let notices = h.lock().await.frames.take_notices();
+    assert_eq!(Harness::batch_errors(&notices), vec![1]);
+}
+
+#[tokio::test]
+async fn a_batch_whose_request_cannot_be_built_is_never_marked_sending() {
+    let sender = FakeSender::new();
+    let h = harness(sender.clone()).await;
+    h.corrupt_session_tasks().await;
+    h.accept(6).await;
+    assert!(sender.received().is_empty());
+    assert_eq!(h.batches().await, vec!["failed"]);
+    assert_eq!(states(&h.frames().await), vec!["spilled"; 6]);
+    let notices = h.lock().await.frames.take_notices();
+    assert_eq!(Harness::batch_errors(&notices), vec![1]);
+}
+
+#[tokio::test]
+async fn a_retry_that_cannot_be_built_leaves_the_batch_failed_and_its_frames_spilled() {
+    let sender = FakeSender::new();
+    sender.push(Err(BatchFailure::Failed(LlmError::Timeout)));
+    let h = harness(sender.clone()).await;
+    h.accept(6).await;
+    h.corrupt_session_tasks().await;
+    {
+        let mut guard = h.lock().await;
+        let State { store, frames } = &mut *guard;
+        frames.take_notices();
+        assert_eq!(frames.retry_spilled(store, RetryScope::Failed).unwrap(), 0);
+        assert_eq!(Harness::batch_errors(&frames.take_notices()), vec![1]);
+    }
+    run_ready().await;
+    assert_eq!(sender.received().len(), 1, "not sent again");
+    assert_eq!(h.batches().await, vec!["failed"], "never left sending");
+    assert_eq!(states(&h.frames().await), vec!["spilled"; 6]);
+}
+
+#[tokio::test]
+async fn a_retry_that_cannot_be_marked_sending_is_reported_and_kept_spilled() {
+    let sender = FakeSender::new();
+    sender.push(Err(BatchFailure::Failed(LlmError::Timeout)));
+    let h = harness(sender.clone()).await;
+    h.accept(6).await;
+    h.fail_writes("UPDATE ON batches", "NEW.state = 'sending'")
+        .await;
+    {
+        let mut guard = h.lock().await;
+        let State { store, frames } = &mut *guard;
+        frames.take_notices();
+        assert_eq!(frames.retry_spilled(store, RetryScope::Failed).unwrap(), 0);
+        assert_eq!(Harness::batch_errors(&frames.take_notices()), vec![1]);
+    }
+    run_ready().await;
+    assert_eq!(sender.received().len(), 1);
+    assert_eq!(h.batches().await, vec!["failed"]);
+    assert_eq!(states(&h.frames().await), vec!["spilled"; 6]);
+}
