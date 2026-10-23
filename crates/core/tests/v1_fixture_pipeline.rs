@@ -117,6 +117,7 @@ fn raw_day() -> FixtureDay {
         hidden_reason: Some("hidden_app".into()),
         afk: false,
     });
+    day.sessions[1].model = Some(format!("{}-llm", CANARY.replace(' ', "-")));
     day.yesterday_ref = Some(format!("Yesterday: {CANARY}!"));
     day
 }
@@ -242,7 +243,8 @@ fn anonymised_day_preserves_structure_numbers_and_categories() {
             (o.id, o.started_at_ms, o.ended_at_ms),
             (r.id, r.started_at_ms, r.ended_at_ms)
         );
-        assert_eq!((o.cost_usd, &o.model), (r.cost_usd, &r.model));
+        assert_eq!(o.cost_usd, r.cost_usd);
+        assert_eq!(o.model.is_some(), r.model.is_some());
         assert_eq!(o.overview.is_some(), r.overview.is_some());
     }
     // Same input -> same output across sessions, frames and tasks.
@@ -256,4 +258,17 @@ fn anonymised_day_preserves_structure_numbers_and_categories() {
     assert_eq!(out.events[0].project_id, Some(7));
     assert_eq!(out.projects[0].id, 7);
     assert_ne!(out.projects[0].name, raw.projects[0].name);
+}
+
+#[test]
+fn model_names_are_kept_only_for_public_providers() {
+    let mut raw = raw_day();
+    raw.sessions[0].model = Some("google/gemini-2.5-flash".into());
+    let out = Anonymiser::new(3).day(&raw);
+    assert_eq!(
+        out.sessions[0].model.as_deref(),
+        Some("google/gemini-2.5-flash")
+    );
+    let replaced = out.sessions[1].model.as_deref().unwrap();
+    assert!(replaced.starts_with("model-"), "{replaced}");
 }

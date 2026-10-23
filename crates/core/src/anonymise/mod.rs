@@ -25,6 +25,22 @@ const CATEGORIES: [&str; 10] = [
     "Other",
 ];
 
+/// Model-id prefixes of public providers; other model names are replaced.
+const PUBLIC_MODEL_PREFIXES: [&str; 12] = [
+    "openai/",
+    "anthropic/",
+    "google/",
+    "meta-llama/",
+    "mistralai/",
+    "deepseek/",
+    "qwen/",
+    "x-ai/",
+    "cohere/",
+    "microsoft/",
+    "nvidia/",
+    "amazon/",
+];
+
 /// Replaces names, titles and URLs with fake words; numbers, timestamps,
 /// counts and ordering are untouched.
 #[derive(Debug, Clone, Copy)]
@@ -126,6 +142,18 @@ impl Anonymiser {
         format!("https://{host}.example/{}", path.join("/"))
     }
 
+    /// Model name: kept only when it is lowercase `[a-z0-9./:_-]` and starts
+    /// with a public provider prefix; otherwise `model-<word>`.
+    pub fn model(&self, s: &str) -> String {
+        let plain = s
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "./:_-".contains(c));
+        if plain && PUBLIC_MODEL_PREFIXES.iter().any(|p| s.starts_with(p)) {
+            return s.to_string();
+        }
+        format!("model-{}", self.stream("model", s).next_word())
+    }
+
     /// Allow-listed categories are kept; everything else becomes `Other`.
     pub fn category(&self, s: &str) -> String {
         if CATEGORIES.contains(&s) { s } else { "Other" }.to_string()
@@ -145,6 +173,7 @@ impl Anonymiser {
                 .sessions
                 .iter()
                 .map(|s| FixtureSession {
+                    model: s.model.as_deref().map(|m| self.model(m)),
                     overview: self.opt_text(&s.overview),
                     ..s.clone()
                 })
@@ -283,6 +312,29 @@ mod tests {
         }
         assert_eq!(a.category("Acme Billing"), "Other");
         assert_eq!(a.category("work"), "Other");
+    }
+
+    #[test]
+    fn models_are_kept_only_for_public_provider_ids() {
+        let a = Anonymiser::new(1);
+        assert_eq!(
+            a.model("google/gemini-2.5-flash"),
+            "google/gemini-2.5-flash"
+        );
+        for bad in [
+            "acme-internal-llm",
+            "Google/Gemini",
+            "google/gemini flash",
+            "gpt-x",
+            "worklens canary never commit",
+        ] {
+            let out = a.model(bad);
+            assert!(
+                out.starts_with("model-") && words().contains(&&out[6..]),
+                "{bad} -> {out}"
+            );
+            assert_eq!(a.model(bad), out);
+        }
     }
 
     #[test]
