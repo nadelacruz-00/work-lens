@@ -5381,10 +5381,18 @@ dependencies = [
 name = "worklens-platform-linux-gnome"
 version = "0.1.0"
 dependencies = [
+ "futures-core",
+ "getrandom 0.4.3",
  "oo7",
+ "serde",
+ "serde_json",
+ "tempfile",
  "tokio",
+ "tracing",
  "worklens-core",
  "worklens-platform",
+ "worklens-platform-linux-gnome",
+ "zbus",
 ]
 
 [[package]]

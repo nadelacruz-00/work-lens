@@ -33,6 +33,10 @@ sha2 = "0.10"
 thiserror = "2.0.21"
 futures-core = "0.3"
 tempfile = "3.27.0"
+zbus = { version = "5.19.0", default-features = false, features = ["tokio"] }
+tokio = { version = "1.54.1", default-features = false }
+tracing = "0.1.44"
+getrandom = "0.4"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -1,0 +1,614 @@
+//! Contract tests: `GnomePlatform` against a fake extension on a private
+//! `dbus-daemon`. Never touches the user's session bus or real pair file.
+#![cfg(target_os = "linux")]
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use futures_core::Stream;
+use worklens_platform::{
+    BoxStream, Capabilities, CaptureError, CaptureRequest, FocusEvent, Platform, PlatformEvent,
+    SessionSignal, TrayAction, TrayState,
+};
+use worklens_platform_linux_gnome::introspect::interface_members;
+use worklens_platform_linux_gnome::protocol::{
+    BUS_NAME, ERROR_PREFIX, INTERFACE, OBJECT_PATH, SHELL_NAME, signal,
+};
+use worklens_platform_linux_gnome::testing::{FakeExtension, FakeFailure, FakeOptions, PrivateBus};
+use worklens_platform_linux_gnome::{BusTarget, GnomeConfig, GnomePlatform, LinkStatus};
+
+const DBUS_XML: &str = include_str!("../../../extensions/gnome-shell/dbus.xml");
+const WAIT: Duration = Duration::from_secs(5);
+const QUIET: Duration = Duration::from_millis(300);
+const FOCUS_A: &str = r#"{"wmClass":"org.example.Editor","title":"notes.md","pid":4242,"windowId":17,"hidden":false,"ts":1761200000000}"#;
+const FOCUS_B: &str = r#"{"wmClass":"firefox","title":"Docs","pid":77,"windowId":18,"hidden":false,"ts":1761200001000}"#;
+
+struct Env {
+    bus: PrivateBus,
+    _dir: tempfile::TempDir,
+    pair: PathBuf,
+}
+
+impl Env {
+    fn start() -> Option<Self> {
+        let bus = PrivateBus::start()?;
+        let dir = tempfile::tempdir().unwrap();
+        let pair = dir.path().join("share/gnome-shell/worklens/pair");
+        Some(Self {
+            bus,
+            _dir: dir,
+            pair,
+        })
+    }
+
+    fn config(&self) -> GnomeConfig {
+        GnomeConfig {
+            pair_file: self.pair.clone(),
+            bus: BusTarget::Address(self.bus.address().to_owned()),
+        }
+    }
+
+    fn opts(&self) -> FakeOptions {
+        FakeOptions::new(&self.pair)
+    }
+
+    async fn fake(&self) -> FakeExtension {
+        FakeExtension::start(self.bus.address(), self.opts())
+            .await
+            .unwrap()
+    }
+
+    async fn connect(&self) -> GnomePlatform {
+        GnomePlatform::connect(self.config()).await.unwrap()
+    }
+}
+
+async fn next_item<T>(s: &mut BoxStream<'static, T>) -> Option<T> {
+    std::future::poll_fn(|cx| s.as_mut().poll_next(cx)).await
+}
+
+async fn next<T: std::fmt::Debug>(s: &mut BoxStream<'static, T>) -> T {
+    tokio::time::timeout(WAIT, next_item(s))
+        .await
+        .expect("timed out waiting for a stream item")
+        .expect("stream ended")
+}
+
+async fn assert_quiet<T: std::fmt::Debug>(s: &mut BoxStream<'static, T>) {
+    if let Ok(item) = tokio::time::timeout(QUIET, next_item(s)).await {
+        panic!("unexpected stream item {item:?}");
+    }
+}
+
+async fn wait_until(what: &str, f: impl Fn() -> bool) {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while !f() {
+        assert!(tokio::time::Instant::now() < deadline, "timed out: {what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn mode(p: &Path) -> u32 {
+    std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+}
+
+fn focus(json: &str) -> PlatformEvent {
+    PlatformEvent::Focus(worklens_platform_linux_gnome::protocol::parse_focus(json).unwrap())
+}
+
+const ALL: Capabilities = Capabilities {
+    focus: true,
+    capture: true,
+    picker: true,
+};
+
+macro_rules! env_or_skip {
+    () => {
+        match Env::start() {
+            Some(env) => env,
+            None => return,
+        }
+    };
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pair_then_capture_returns_the_fakes_jpeg() {
+    let env = env_or_skip!();
+    std::fs::create_dir_all(env.pair.parent().unwrap()).unwrap();
+    std::fs::write(&env.pair, "an-existing-token\n").unwrap();
+    let fake = env.fake().await;
+    let p = env.connect().await;
+
+    assert_eq!(p.status(), LinkStatus::Paired);
+    assert_eq!(p.capabilities(), ALL);
+    assert_eq!(fake.bound_sender(), p.unique_name());
+    let frame = p.capture_focused(CaptureRequest::default()).await.unwrap();
+    assert_eq!(frame.jpeg, FakeOptions::new("x").jpeg);
+    assert!(frame.captured_at_ms > 1_700_000_000_000);
+    // The existing token was reused, not rewritten.
+    assert_eq!(
+        std::fs::read_to_string(&env.pair).unwrap(),
+        "an-existing-token\n"
+    );
+    let calls: Vec<_> = fake.calls().into_iter().map(|c| c.method).collect();
+    assert_eq!(calls, ["GetInfo", "Pair", "CaptureFocused"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_connection_is_denied_capture() {
+    let env = env_or_skip!();
+    let fake = env.fake().await;
+    let p = env.connect().await;
+    assert_eq!(p.status(), LinkStatus::Paired);
+
+    // Even with the right token, a caller other than the bound one is refused.
+    let token = std::fs::read_to_string(&env.pair).unwrap();
+    let other = env.bus.connect().await.unwrap();
+    let err = other
+        .call_method(
+            Some(BUS_NAME),
+            OBJECT_PATH,
+            Some(INTERFACE),
+            "CaptureFocused",
+            &(token.as_str(), false, 60u32, 70u32),
+        )
+        .await
+        .unwrap_err();
+    match err {
+        zbus::Error::MethodError(name, _, _) => {
+            assert_eq!(name.as_str(), format!("{ERROR_PREFIX}AccessDenied"));
+        }
+        other => panic!("expected AccessDenied, got {other:?}"),
+    }
+    // The paired client is unaffected.
+    assert!(p.capture_focused(CaptureRequest::default()).await.is_ok());
+    assert_eq!(fake.bound_sender(), p.unique_name());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restart_emits_gone_then_back_and_repairs() {
+    let env = env_or_skip!();
+    let fake = env.fake().await;
+    let p = env.connect().await;
+    let mut events = p.events();
+    assert_eq!(fake.count("Pair"), 1);
+
+    fake.restart().await.unwrap();
+    assert_eq!(next(&mut events).await, PlatformEvent::ExtensionGone);
+    assert_eq!(next(&mut events).await, PlatformEvent::ExtensionBack);
+    wait_until("re-paired", || {
+        fake.count("Pair") == 2 && fake.bound_sender() == p.unique_name()
+    })
+    .await;
+    wait_until("status paired", || p.status() == LinkStatus::Paired).await;
+    assert!(p.capture_focused(CaptureRequest::default()).await.is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_pair_file_is_created_private_and_pairing_succeeds() {
+    let env = env_or_skip!();
+    assert!(!env.pair.parent().unwrap().exists());
+    let fake = env.fake().await;
+    let p = env.connect().await;
+
+    assert_eq!(p.status(), LinkStatus::Paired);
+    let token = std::fs::read_to_string(&env.pair).unwrap();
+    assert_eq!(token.len(), 64);
+    assert!(token.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert_eq!(mode(&env.pair), 0o600);
+    assert_eq!(mode(env.pair.parent().unwrap()), 0o700);
+    assert_eq!(fake.bound_sender(), p.unique_name());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interface_zero_is_too_old_and_never_paired() {
+    let env = env_or_skip!();
+    let mut opts = env.opts();
+    opts.interface_version = 0;
+    let fake = FakeExtension::start(env.bus.address(), opts).await.unwrap();
+    let p = env.connect().await;
+
+    assert_eq!(p.status(), LinkStatus::ExtensionTooOld { found: 0 });
+    assert_eq!(p.capabilities(), Capabilities::default());
+    assert_eq!(
+        p.capture_focused(CaptureRequest::default()).await,
+        Err(CaptureError::ExtensionTooOld { need: 1, found: 0 })
+    );
+    assert_eq!(
+        p.pick_window().await,
+        Err(CaptureError::ExtensionTooOld { need: 1, found: 0 })
+    );
+    assert_eq!(fake.count("Pair"), 0);
+    assert_eq!(fake.count("CaptureFocused"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn malformed_focus_is_dropped_and_the_next_valid_one_delivered() {
+    let env = env_or_skip!();
+    let fake = env.fake().await;
+    let p = env.connect().await;
+    let mut events = p.events();
+
+    fake.emit(signal::FOCUS_CHANGED, Some("{not json"))
+        .await
+        .unwrap();
+    fake.emit(signal::FOCUS_CHANGED, Some(r#"{"wmClass":1}"#))
+        .await
+        .unwrap();
+    fake.emit(signal::FOCUS_CHANGED, Some(FOCUS_A))
+        .await
+        .unwrap();
+    assert_eq!(
+        next(&mut events).await,
+        PlatformEvent::Focus(FocusEvent {
+            wm_class: Some("org.example.Editor".into()),
+            title: Some("notes.md".into()),
+            pid: Some(4242),
+            window_id: Some(17),
+            hidden: false,
+            ts_ms: 1_761_200_000_000,
+        })
+    );
+    assert_quiet(&mut events).await;
+
+    // The stream has one consumer; a second call gets a stream that ends.
+    let mut again = p.events();
+    assert_eq!(
+        tokio::time::timeout(WAIT, next_item(&mut again)).await,
+        Ok(None)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_signals_become_session_events() {
+    let env = env_or_skip!();
+    let fake = env.fake().await;
+    let p = env.connect().await;
+    let mut events = p.events();
+
+    for (name, expected) in [
+        (signal::LOCKED, SessionSignal::Locked),
+        (signal::UNLOCKED, SessionSignal::Unlocked),
+        (signal::IDLE, SessionSignal::Idle),
+        (signal::ACTIVE, SessionSignal::Active),
+    ] {
+        fake.emit(name, None).await.unwrap();
+        assert_eq!(next(&mut events).await, PlatformEvent::Session(expected));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn menu_action_quit_becomes_tray_quit() {
+    let env = env_or_skip!();
+    let fake = env.fake().await;
+    let p = env.connect().await;
+    let mut actions = p.tray_actions();
+
+    fake.emit(signal::MENU_ACTION, Some("quit")).await.unwrap();
+    assert_eq!(next(&mut actions).await, TrayAction::Quit);
+    // Unknown actions are dropped.
+    fake.emit(signal::MENU_ACTION, Some("explode"))
+        .await
+        .unwrap();
+    fake.emit(signal::MENU_ACTION, Some("pause_resume"))
+        .await
+        .unwrap();
+    assert_eq!(next(&mut actions).await, TrayAction::PauseResume);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn squatter_never_receives_pair() {
+    let env = env_or_skip!();
+    // A different connection plays gnome-shell; the squatter owns only the
+    // WorkLens name.
+    let shell = env.bus.connect().await.unwrap();
+    shell.request_name(SHELL_NAME).await.unwrap();
+    let mut opts = env.opts();
+    opts.own_shell_name = false;
+    let squatter = FakeExtension::start(env.bus.address(), opts).await.unwrap();
+
+    let p = env.connect().await;
+    let mut events = p.events();
+    assert_eq!(next(&mut events).await, PlatformEvent::ExtensionGone);
+    assert_eq!(p.status(), LinkStatus::ExtensionGone);
+    assert_eq!(
+        p.capture_focused(CaptureRequest::default()).await,
+        Err(CaptureError::ExtensionGone)
+    );
+    assert_eq!(p.pick_window().await, Err(CaptureError::ExtensionGone));
+    p.set_tray(&TrayState::Idle).await;
+    assert_eq!(squatter.count("Pair"), 0);
+    assert!(squatter.calls().is_empty(), "{:?}", squatter.calls());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn squatter_taking_over_after_restart_never_receives_pair() {
+    let env = env_or_skip!();
+    let fake = env.fake().await;
+    let p = env.connect().await;
+    let mut events = p.events();
+
+    fake.release_name().await.unwrap();
+    assert_eq!(next(&mut events).await, PlatformEvent::ExtensionGone);
+    let mut opts = env.opts();
+    opts.own_shell_name = false;
+    let squatter = FakeExtension::start(env.bus.address(), opts).await.unwrap();
+    assert_quiet(&mut events).await;
+    assert_eq!(p.status(), LinkStatus::ExtensionGone);
+    assert_eq!(
+        p.capture_focused(CaptureRequest::default()).await,
+        Err(CaptureError::ExtensionGone)
+    );
+    assert!(squatter.calls().is_empty(), "{:?}", squatter.calls());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signals_are_unicast_to_the_paired_client_only() {
+    let env = env_or_skip!();
+    let fake = env.fake().await;
+    let p = env.connect().await;
+    let mut events = p.events();
+
+    // An unpaired observer subscribed to every WorkLens signal.
+    let observer = env.bus.connect().await.unwrap();
+    let rule = zbus::MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .interface(INTERFACE)
+        .unwrap()
+        .build();
+    let mut seen = zbus::MessageStream::for_match_rule(rule, &observer, None)
+        .await
+        .unwrap();
+
+    fake.emit(signal::FOCUS_CHANGED, Some(FOCUS_A))
+        .await
+        .unwrap();
+    fake.emit(signal::MENU_ACTION, Some("open")).await.unwrap();
+    assert_eq!(next(&mut events).await, focus(FOCUS_A));
+    let leaked = tokio::time::timeout(
+        QUIET,
+        std::future::poll_fn(|cx| std::pin::Pin::new(&mut seen).poll_next(cx)),
+    )
+    .await;
+    assert!(leaked.is_err(), "observer received {leaked:?}");
+
+    // The observer does see a broadcast, so the check above is not vacuous.
+    fake.connection()
+        .emit_signal(
+            None::<&str>,
+            OBJECT_PATH,
+            INTERFACE,
+            signal::FOCUS_CHANGED,
+            &(FOCUS_B,),
+        )
+        .await
+        .unwrap();
+    let got = tokio::time::timeout(
+        WAIT,
+        std::future::poll_fn(|cx| std::pin::Pin::new(&mut seen).poll_next(cx)),
+    )
+    .await
+    .expect("observer receives broadcasts")
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        got.header().member().unwrap().as_str(),
+        signal::FOCUS_CHANGED
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn state_announced_right_after_pair_is_received() {
+    let env = env_or_skip!();
+    let mut opts = env.opts();
+    opts.locked = true;
+    opts.focus_json = Some(FOCUS_A.into());
+    let _fake = FakeExtension::start(env.bus.address(), opts).await.unwrap();
+    let p = env.connect().await;
+    let mut events = p.events();
+
+    assert_eq!(
+        next(&mut events).await,
+        PlatformEvent::Session(SessionSignal::Locked)
+    );
+    assert_eq!(next(&mut events).await, focus(FOCUS_A));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn access_denied_repairs_once_then_retries_once() {
+    let env = env_or_skip!();
+    let fake = env.fake().await;
+    let p = env.connect().await;
+
+    // The extension forgot us: one re-pair, one retry, success.
+    fake.unbind();
+    assert!(p.capture_focused(CaptureRequest::default()).await.is_ok());
+    assert_eq!(fake.count("Pair"), 2);
+    assert_eq!(fake.count("CaptureFocused"), 2);
+
+    // Still denied after the re-pair: AccessDenied, no further attempts.
+    fake.set_deny_all(true);
+    assert_eq!(
+        p.capture_focused(CaptureRequest::default()).await,
+        Err(CaptureError::AccessDenied)
+    );
+    assert_eq!(fake.count("Pair"), 3);
+    assert_eq!(fake.count("CaptureFocused"), 4);
+
+    assert_eq!(p.pick_window().await, Err(CaptureError::AccessDenied));
+    assert_eq!(fake.count("Pair"), 4);
+    assert_eq!(fake.count("PickWindow"), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn extension_errors_map_to_capture_errors() {
+    let env = env_or_skip!();
+    let fake = env.fake().await;
+    let p = env.connect().await;
+    let req = CaptureRequest::default();
+
+    fake.fail_next("CaptureFocused", FakeFailure::NoCapture);
+    assert_eq!(p.capture_focused(req).await, Err(CaptureError::Hidden));
+    fake.fail_next("CaptureFocused", FakeFailure::NoFocus);
+    assert_eq!(p.capture_focused(req).await, Err(CaptureError::NoFocus));
+    fake.fail_next("CaptureFocused", FakeFailure::BadArgs);
+    assert!(matches!(
+        p.capture_focused(req).await,
+        Err(CaptureError::BadArgs(_))
+    ));
+    fake.fail_next("PickWindow", FakeFailure::Timeout);
+    assert_eq!(p.pick_window().await, Err(CaptureError::Timeout));
+    fake.set_pick_result("org.example.Secret");
+    assert_eq!(p.pick_window().await.unwrap(), "org.example.Secret");
+    // No re-pair for any of these.
+    assert_eq!(fake.count("Pair"), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn out_of_range_requests_never_reach_the_bus() {
+    let env = env_or_skip!();
+    let fake = env.fake().await;
+    let p = env.connect().await;
+
+    for (scale, quality) in [(9, 70), (101, 70), (60, 29), (60, 96)] {
+        let req = CaptureRequest {
+            include_cursor: false,
+            scale_percent: scale,
+            jpeg_quality: quality,
+        };
+        assert!(
+            matches!(p.capture_focused(req).await, Err(CaptureError::BadArgs(_))),
+            "{scale}/{quality}"
+        );
+    }
+    assert_eq!(fake.count("CaptureFocused"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn set_tray_calls_set_status() {
+    let env = env_or_skip!();
+    let fake = env.fake().await;
+    let p = env.connect().await;
+
+    p.set_tray(&TrayState::Recording {
+        label: "Coding".into(),
+    })
+    .await;
+    assert_eq!(
+        fake.last_status(),
+        Some(("recording".to_owned(), "Coding".to_owned()))
+    );
+    p.set_tray(&TrayState::Degraded).await;
+    assert_eq!(
+        fake.last_status(),
+        Some(("degraded".to_owned(), String::new()))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refused_pair_means_not_paired() {
+    let env = env_or_skip!();
+    // The fake compares against a file the client never writes.
+    let mut opts = env.opts();
+    opts.pair_file = env.pair.with_file_name("other-pair");
+    let fake = FakeExtension::start(env.bus.address(), opts).await.unwrap();
+    let p = env.connect().await;
+
+    assert_eq!(p.status(), LinkStatus::NotPaired);
+    assert_eq!(p.capabilities(), Capabilities::default());
+    assert_eq!(
+        p.capture_focused(CaptureRequest::default()).await,
+        Err(CaptureError::NotPaired)
+    );
+    assert_eq!(fake.count("CaptureFocused"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn absent_at_start_then_appearing_pairs() {
+    let env = env_or_skip!();
+    let p = env.connect().await;
+    let mut events = p.events();
+    assert_eq!(next(&mut events).await, PlatformEvent::ExtensionGone);
+    assert_eq!(p.status(), LinkStatus::ExtensionGone);
+    assert_eq!(
+        p.capture_focused(CaptureRequest::default()).await,
+        Err(CaptureError::ExtensionGone)
+    );
+
+    let fake = env.fake().await;
+    assert_eq!(next(&mut events).await, PlatformEvent::ExtensionBack);
+    wait_until("status paired", || p.status() == LinkStatus::Paired).await;
+    assert_eq!(fake.bound_sender(), p.unique_name());
+    assert!(p.capture_focused(CaptureRequest::default()).await.is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fake_introspection_matches_dbus_xml() {
+    let env = env_or_skip!();
+    let _fake = env.fake().await;
+    let conn = env.bus.connect().await.unwrap();
+    let proxy = zbus::fdo::IntrospectableProxy::builder(&conn)
+        .destination(BUS_NAME)
+        .unwrap()
+        .path(OBJECT_PATH)
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    let xml = proxy.introspect().await.unwrap();
+    let canonical = interface_members(DBUS_XML, INTERFACE);
+    assert_eq!(canonical.len(), 11);
+    assert_eq!(interface_members(&xml, INTERFACE), canonical);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signals_from_anyone_but_the_extension_are_ignored() {
+    let env = env_or_skip!();
+    let fake = env.fake().await;
+    let p = env.connect().await;
+    let mut events = p.events();
+    let mut actions = p.tray_actions();
+
+    // Another client forges unicast signals straight to us.
+    let forger = env.bus.connect().await.unwrap();
+    let me = p.unique_name().unwrap();
+    forger
+        .emit_signal(
+            Some(me.as_str()),
+            OBJECT_PATH,
+            INTERFACE,
+            signal::MENU_ACTION,
+            &("quit",),
+        )
+        .await
+        .unwrap();
+    forger
+        .emit_signal(
+            Some(me.as_str()),
+            OBJECT_PATH,
+            INTERFACE,
+            signal::FOCUS_CHANGED,
+            &(FOCUS_B,),
+        )
+        .await
+        .unwrap();
+    forger
+        .emit_signal(
+            Some(me.as_str()),
+            OBJECT_PATH,
+            INTERFACE,
+            signal::LOCKED,
+            &(),
+        )
+        .await
+        .unwrap();
+
+    fake.emit(signal::MENU_ACTION, Some("open")).await.unwrap();
+    fake.emit(signal::FOCUS_CHANGED, Some(FOCUS_A))
+        .await
+        .unwrap();
+    assert_eq!(next(&mut actions).await, TrayAction::Open);
+    assert_eq!(next(&mut events).await, focus(FOCUS_A));
+    assert_quiet(&mut events).await;
+}

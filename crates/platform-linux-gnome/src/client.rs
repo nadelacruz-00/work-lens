@@ -1,0 +1,672 @@
+//! `GnomePlatform`: the WorkLens extension's D-Bus client.
+//!
+//! Lifecycle (spec F5): on connect, and whenever the extension's name
+//! reappears, the client checks that the WorkLens name and `org.gnome.Shell`
+//! have the same owner (token-theft guard), asks `GetInfo` for the interface
+//! version, ensures the pair file and sends `Pair(token)`. Every token-bearing
+//! call goes to the verified unique name, never to the well-known name, so a
+//! name changing hands between the check and the call cannot receive the
+//! token. Signals are unicast to us by the extension; only signals from the
+//! verified owner are accepted. Subscriptions exist before the first `Pair`,
+//! because the extension re-announces lock/idle/focus right after it.
+
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::{Context, Poll};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use worklens_core::BoxFuture;
+use worklens_core::secret::Secret;
+use worklens_platform::{
+    BoxStream, Capabilities, CaptureError, CaptureRequest, CapturedFrame, Keystore, Platform,
+    PlatformEvent, TrayAction, TrayState,
+};
+use zbus::names::OwnedUniqueName;
+use zbus::{Connection, MatchRule, MessageStream, message::Message};
+
+use crate::SecretServiceKeystore;
+use crate::pair_file::{default_pair_file_from_env, ensure_pair_file};
+use crate::protocol::{
+    self, BUS_NAME, INTERFACE, INTERFACE_VERSION, OBJECT_PATH, SHELL_NAME, method, signal, wire,
+};
+
+/// Longer than the extension's 30 s window-pick timeout.
+const METHOD_TIMEOUT: Duration = Duration::from_secs(40);
+/// Events buffered for a slow (or not yet attached) consumer.
+const QUEUE: usize = 256;
+
+/// Which bus to talk to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BusTarget {
+    /// The user's session bus (production).
+    Session,
+    /// A bus at this address (tests use a private `dbus-daemon`).
+    Address(String),
+}
+
+/// Where the pair file lives and which bus to use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GnomeConfig {
+    pub pair_file: PathBuf,
+    pub bus: BusTarget,
+}
+
+impl GnomeConfig {
+    /// Production: the session bus and the default pair file
+    /// (`$XDG_DATA_HOME` or `~/.local/share` + `gnome-shell/worklens/pair`).
+    /// `None` when neither `XDG_DATA_HOME` nor `HOME` is usable.
+    pub fn session_default() -> Option<Self> {
+        Some(Self {
+            pair_file: default_pair_file_from_env()?,
+            bus: BusTarget::Session,
+        })
+    }
+}
+
+/// Link to the extension as last observed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkStatus {
+    /// Not on the bus, or its owner is not gnome-shell.
+    ExtensionGone,
+    /// On the bus with an interface older than this client needs.
+    ExtensionTooOld { found: u32 },
+    /// On the bus, `Pair` refused or failed.
+    NotPaired,
+    /// Paired: capture, picker and signals work.
+    Paired,
+}
+
+struct State {
+    status: LinkStatus,
+    /// Verified owner of the WorkLens name (also owns `org.gnome.Shell`).
+    owner: Option<OwnedUniqueName>,
+    token: Option<Arc<Secret<String>>>,
+    /// Presence last reported through events; `None` before the first check.
+    present: Option<bool>,
+}
+
+/// What a token-bearing call needs.
+#[derive(Clone)]
+struct Session {
+    owner: OwnedUniqueName,
+    token: Arc<Secret<String>>,
+}
+
+/// A bus name changed owner.
+struct OwnerChange {
+    name: String,
+    new_owner: String,
+}
+
+struct Shared {
+    conn: Connection,
+    dbus: zbus::fdo::DBusProxy<'static>,
+    pair_file: PathBuf,
+    state: Mutex<State>,
+    /// Serialises (re)pairing; held across `GetInfo`/`Pair` so captures wait
+    /// for a pairing in progress instead of failing.
+    relink: tokio::sync::Mutex<()>,
+    events: mpsc::Sender<PlatformEvent>,
+    tray: mpsc::Sender<TrayAction>,
+}
+
+/// The GNOME backend.
+pub struct GnomePlatform {
+    shared: Arc<Shared>,
+    events: Mutex<Option<mpsc::Receiver<PlatformEvent>>>,
+    tray: Mutex<Option<mpsc::Receiver<TrayAction>>>,
+    tasks: Vec<JoinHandle<()>>,
+    keystore: SecretServiceKeystore,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn backend(context: &str, e: impl std::fmt::Display) -> CaptureError {
+    CaptureError::Backend(format!("{context}: {e}"))
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+impl GnomePlatform {
+    /// Connects to the bus and pairs with the extension when it is present.
+    /// Fails only when the bus itself is unreachable; a missing, foreign,
+    /// too old or refusing extension is reported through [`Self::status`],
+    /// capture errors and `ExtensionGone`/`ExtensionBack` events. Must be
+    /// called inside a tokio runtime.
+    pub async fn connect(config: GnomeConfig) -> Result<Self, CaptureError> {
+        let builder = match &config.bus {
+            BusTarget::Session => zbus::connection::Builder::session(),
+            BusTarget::Address(address) => zbus::connection::Builder::address(address.as_str()),
+        }
+        .map_err(|e| backend("D-Bus address", e))?;
+        let conn = builder
+            .method_timeout(METHOD_TIMEOUT)
+            .build()
+            .await
+            .map_err(|e| backend("D-Bus connect", e))?;
+        let dbus = zbus::fdo::DBusProxy::new(&conn)
+            .await
+            .map_err(|e| backend("D-Bus proxy", e))?;
+
+        // Subscribe before the first Pair: the extension re-announces state
+        // right after it, unicast to us.
+        let ext_owner = owner_changes(&conn, BUS_NAME).await?;
+        let shell_owner = owner_changes(&conn, SHELL_NAME).await?;
+        let signals = MessageStream::for_match_rule(
+            MatchRule::builder()
+                .msg_type(zbus::message::Type::Signal)
+                .interface(INTERFACE)
+                .and_then(|b| b.path(OBJECT_PATH))
+                .map_err(|e| backend("match rule", e))?
+                .build(),
+            &conn,
+            Some(QUEUE),
+        )
+        .await
+        .map_err(|e| backend("D-Bus subscribe", e))?;
+
+        let (events_tx, events_rx) = mpsc::channel(QUEUE);
+        let (tray_tx, tray_rx) = mpsc::channel(QUEUE);
+        let shared = Arc::new(Shared {
+            conn,
+            dbus,
+            pair_file: config.pair_file,
+            state: Mutex::new(State {
+                status: LinkStatus::ExtensionGone,
+                owner: None,
+                token: None,
+                present: None,
+            }),
+            relink: tokio::sync::Mutex::new(()),
+            events: events_tx,
+            tray: tray_tx,
+        });
+
+        let (control_tx, control_rx) = mpsc::unbounded_channel();
+        let mut tasks = vec![
+            tokio::spawn(pump_signals(shared.clone(), signals)),
+            tokio::spawn(forward_owner_changes(ext_owner, control_tx.clone())),
+            tokio::spawn(forward_owner_changes(shell_owner, control_tx)),
+        ];
+        shared.relink().await;
+        tasks.push(tokio::spawn(supervise(shared.clone(), control_rx)));
+
+        Ok(Self {
+            shared,
+            events: Mutex::new(Some(events_rx)),
+            tray: Mutex::new(Some(tray_rx)),
+            tasks,
+            keystore: SecretServiceKeystore::new(),
+        })
+    }
+
+    /// The current link state.
+    pub fn status(&self) -> LinkStatus {
+        lock(&self.shared.state).status
+    }
+
+    /// This client's unique bus name.
+    pub fn unique_name(&self) -> Option<String> {
+        self.shared.conn.unique_name().map(|n| n.to_string())
+    }
+}
+
+impl Drop for GnomePlatform {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
+/// A stream of `NameOwnerChanged` for one name.
+async fn owner_changes(conn: &Connection, name: &str) -> Result<MessageStream, CaptureError> {
+    let rule = MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .sender("org.freedesktop.DBus")
+        .and_then(|b| b.interface("org.freedesktop.DBus"))
+        .and_then(|b| b.member("NameOwnerChanged"))
+        .and_then(|b| b.add_arg(name))
+        .map_err(|e| backend("match rule", e))?
+        .build()
+        .to_owned();
+    MessageStream::for_match_rule(rule, conn, None)
+        .await
+        .map_err(|e| backend("D-Bus subscribe", e))
+}
+
+/// Polls the stream continuously (a stalled zbus stream blocks the whole
+/// connection) and hands owner changes to the supervisor.
+async fn forward_owner_changes(
+    mut stream: MessageStream,
+    control: mpsc::UnboundedSender<OwnerChange>,
+) {
+    while let Some(msg) = next_message(&mut stream).await {
+        let Ok(msg) = msg else { continue };
+        if let Ok((name, _old, new_owner)) = msg.body().deserialize::<(String, String, String)>()
+            && control.send(OwnerChange { name, new_owner }).is_err()
+        {
+            return;
+        }
+    }
+}
+
+async fn next_message(stream: &mut MessageStream) -> Option<zbus::Result<Message>> {
+    std::future::poll_fn(|cx| futures_core::Stream::poll_next(Pin::new(&mut *stream), cx)).await
+}
+
+/// Re-links on every owner change, one at a time.
+async fn supervise(shared: Arc<Shared>, mut control: mpsc::UnboundedReceiver<OwnerChange>) {
+    while let Some(change) = control.recv().await {
+        if change.name == BUS_NAME && change.new_owner.is_empty() {
+            let _guard = shared.relink.lock().await;
+            shared.set_gone();
+            continue;
+        }
+        if change.name == SHELL_NAME
+            && !change.new_owner.is_empty()
+            && shared.status_now() != LinkStatus::ExtensionGone
+        {
+            // gnome-shell's name appearing only matters while we are unlinked.
+            continue;
+        }
+        shared.relink().await;
+    }
+}
+
+/// Turns extension signals from the verified owner into events.
+async fn pump_signals(shared: Arc<Shared>, mut stream: MessageStream) {
+    while let Some(msg) = next_message(&mut stream).await {
+        let Ok(msg) = msg else { continue };
+        shared.dispatch_signal(&msg);
+    }
+}
+
+impl Shared {
+    fn status_now(&self) -> LinkStatus {
+        lock(&self.state).status
+    }
+
+    fn emit(&self, event: PlatformEvent) {
+        if let Err(mpsc::error::TrySendError::Full(_)) = self.events.try_send(event) {
+            tracing::warn!("platform event queue full; dropping an event");
+        }
+    }
+
+    fn dispatch_signal(&self, msg: &Message) {
+        let hdr = msg.header();
+        {
+            let st = lock(&self.state);
+            let from_owner = matches!((hdr.sender(), &st.owner), (Some(s), Some(o)) if *s == **o);
+            if !from_owner {
+                return;
+            }
+        }
+        let Some(member) = hdr.member() else { return };
+        let member = member.as_str();
+        if let Some(session) = protocol::session_signal(member) {
+            self.emit(PlatformEvent::Session(session));
+            return;
+        }
+        match member {
+            signal::FOCUS_CHANGED => {
+                let Ok((json,)) = msg.body().deserialize::<wire::StringSignal>() else {
+                    tracing::warn!("dropping FocusChanged with an unexpected signature");
+                    return;
+                };
+                match protocol::parse_focus(&json) {
+                    Some(focus) => self.emit(PlatformEvent::Focus(focus)),
+                    None => {
+                        tracing::warn!(len = json.len(), "dropping malformed FocusChanged payload");
+                    }
+                }
+            }
+            signal::MENU_ACTION => {
+                let Ok((action,)) = msg.body().deserialize::<wire::StringSignal>() else {
+                    tracing::warn!("dropping MenuAction with an unexpected signature");
+                    return;
+                };
+                match protocol::parse_menu_action(&action) {
+                    Some(a) => {
+                        if let Err(mpsc::error::TrySendError::Full(_)) = self.tray.try_send(a) {
+                            tracing::warn!("tray action queue full; dropping an action");
+                        }
+                    }
+                    None => tracing::warn!(len = action.len(), "ignoring unknown MenuAction"),
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The extension is absent (or not trusted): forget owner and token.
+    fn set_gone(&self) {
+        let mut st = lock(&self.state);
+        st.status = LinkStatus::ExtensionGone;
+        st.owner = None;
+        st.token = None;
+        let was = st.present.replace(false);
+        drop(st);
+        if was != Some(false) {
+            self.emit(PlatformEvent::ExtensionGone);
+        }
+    }
+
+    /// A verified owner is on the bus; not yet paired.
+    fn set_present(&self, owner: OwnedUniqueName) {
+        let mut st = lock(&self.state);
+        st.status = LinkStatus::NotPaired;
+        st.owner = Some(owner);
+        st.token = None;
+        let was = st.present.replace(true);
+        drop(st);
+        if was == Some(false) {
+            self.emit(PlatformEvent::ExtensionBack);
+        }
+    }
+
+    fn set_status(&self, status: LinkStatus, token: Option<Arc<Secret<String>>>) {
+        let mut st = lock(&self.state);
+        st.status = status;
+        st.token = token;
+    }
+
+    /// Token-theft guard: the WorkLens name's owner, if it also owns
+    /// `org.gnome.Shell`. Anything else is treated as no extension.
+    async fn verified_owner(&self) -> Option<OwnedUniqueName> {
+        let ext = self
+            .dbus
+            .get_name_owner(BUS_NAME.try_into().ok()?)
+            .await
+            .ok()?;
+        match self.dbus.get_name_owner(SHELL_NAME.try_into().ok()?).await {
+            Ok(shell) if shell == ext => Some(ext),
+            _ => {
+                tracing::warn!(
+                    "{BUS_NAME} is not owned by gnome-shell; not pairing and treating the extension as absent"
+                );
+                None
+            }
+        }
+    }
+
+    async fn call<R>(
+        &self,
+        owner: &OwnedUniqueName,
+        name: &str,
+        body: &(impl serde::Serialize + zbus::zvariant::DynamicType),
+    ) -> Result<R, CaptureError>
+    where
+        R: for<'d> serde::Deserialize<'d> + zbus::zvariant::Type,
+    {
+        let reply = self
+            .conn
+            .call_method(
+                Some(owner.as_str()),
+                OBJECT_PATH,
+                Some(INTERFACE),
+                name,
+                body,
+            )
+            .await
+            .map_err(|e| protocol::map_zbus_error(&e))?;
+        reply
+            .body()
+            .deserialize::<R>()
+            .map_err(|e| backend(&format!("{name} reply"), e))
+    }
+
+    /// Full link check under the relink lock.
+    async fn relink(&self) {
+        let _guard = self.relink.lock().await;
+        let Some(owner) = self.verified_owner().await else {
+            self.set_gone();
+            return;
+        };
+        self.set_present(owner.clone());
+        match self
+            .call::<wire::GetInfoReply>(&owner, method::GET_INFO, &())
+            .await
+        {
+            Ok(json) => {
+                let found = protocol::parse_info_interface(&json).unwrap_or_else(|| {
+                    tracing::warn!("GetInfo reply has no usable interface version");
+                    0
+                });
+                if protocol::check_interface(found).is_err() {
+                    tracing::warn!(
+                        found,
+                        need = INTERFACE_VERSION,
+                        "WorkLens extension is too old; update it"
+                    );
+                    self.set_status(LinkStatus::ExtensionTooOld { found }, None);
+                    return;
+                }
+            }
+            Err(e) => {
+                tracing::warn!("GetInfo failed: {e}");
+                self.set_status(LinkStatus::NotPaired, None);
+                return;
+            }
+        }
+        self.pair(&owner).await;
+    }
+
+    /// Ensures the pair file and sends `Pair` to `owner`. Caller holds the
+    /// relink lock and has verified `owner`.
+    async fn pair(&self, owner: &OwnedUniqueName) {
+        let token = match ensure_pair_file(&self.pair_file) {
+            Ok(token) => Arc::new(token),
+            Err(e) => {
+                tracing::warn!(kind = ?e.kind(), "could not prepare the pair file");
+                self.set_status(LinkStatus::NotPaired, None);
+                return;
+            }
+        };
+        let args: wire::PairArgs<'_> = (token.expose().as_str(),);
+        match self
+            .call::<wire::PairReply>(owner, method::PAIR, &args)
+            .await
+        {
+            Ok(true) => self.set_status(LinkStatus::Paired, Some(token)),
+            Ok(false) => {
+                tracing::warn!("WorkLens extension refused Pair");
+                self.set_status(LinkStatus::NotPaired, None);
+            }
+            Err(e) => {
+                tracing::warn!("Pair failed: {e}");
+                self.set_status(LinkStatus::NotPaired, None);
+            }
+        }
+    }
+
+    /// The current session, waiting for any pairing in progress.
+    async fn session(&self) -> Result<Session, CaptureError> {
+        let _guard = self.relink.lock().await;
+        self.session_now()
+    }
+
+    fn session_now(&self) -> Result<Session, CaptureError> {
+        let st = lock(&self.state);
+        match (st.status, &st.owner, &st.token) {
+            (LinkStatus::Paired, Some(owner), Some(token)) => Ok(Session {
+                owner: owner.clone(),
+                token: token.clone(),
+            }),
+            (LinkStatus::ExtensionGone, ..) => Err(CaptureError::ExtensionGone),
+            (LinkStatus::ExtensionTooOld { found }, ..) => Err(CaptureError::ExtensionTooOld {
+                need: INTERFACE_VERSION,
+                found,
+            }),
+            _ => Err(CaptureError::NotPaired),
+        }
+    }
+
+    /// After `AccessDenied`: re-verify the owner and pair again.
+    async fn repair(&self) -> Result<Session, CaptureError> {
+        let _guard = self.relink.lock().await;
+        let Some(owner) = self.verified_owner().await else {
+            self.set_gone();
+            return Err(CaptureError::ExtensionGone);
+        };
+        if lock(&self.state).owner.as_ref() != Some(&owner) {
+            self.set_present(owner.clone());
+        }
+        self.pair(&owner).await;
+        self.session_now()
+    }
+
+    /// Runs a token-bearing call; on `AccessDenied`, re-pairs once and
+    /// retries once.
+    async fn authorized<T, F, Fut>(&self, f: F) -> Result<T, CaptureError>
+    where
+        F: Fn(Session) -> Fut,
+        Fut: Future<Output = Result<T, CaptureError>>,
+    {
+        let session = self.session().await?;
+        match f(session).await {
+            Err(CaptureError::AccessDenied) => {
+                tracing::warn!("WorkLens extension denied access; pairing again");
+                let session = self.repair().await?;
+                f(session).await
+            }
+            other => other,
+        }
+    }
+}
+
+fn validate(req: &CaptureRequest) -> Result<(), CaptureError> {
+    // Fields are public, so `CaptureRequest::new` may have been bypassed.
+    CaptureRequest::new(req.include_cursor, req.scale_percent, req.jpeg_quality).map(|_| ())
+}
+
+/// A channel receiver as a stream.
+struct ChannelStream<T>(mpsc::Receiver<T>);
+
+impl<T> futures_core::Stream for ChannelStream<T> {
+    type Item = T;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<T>> {
+        self.get_mut().0.poll_recv(cx)
+    }
+}
+
+/// Hands out the receiver once; later calls get a stream that ends at once.
+fn take_stream<T: Send + 'static>(
+    slot: &Mutex<Option<mpsc::Receiver<T>>>,
+    what: &str,
+) -> BoxStream<'static, T> {
+    let rx = lock(slot).take().unwrap_or_else(|| {
+        tracing::warn!("{what} stream already taken; returning an empty stream");
+        mpsc::channel(1).1
+    });
+    Box::pin(ChannelStream(rx))
+}
+
+impl Platform for GnomePlatform {
+    /// Single consumer: the first call takes the stream.
+    fn events(&self) -> BoxStream<'static, PlatformEvent> {
+        take_stream(&self.events, "events")
+    }
+
+    fn capture_focused<'a>(
+        &'a self,
+        req: CaptureRequest,
+    ) -> BoxFuture<'a, Result<CapturedFrame, CaptureError>> {
+        Box::pin(async move {
+            validate(&req)?;
+            let shared = &self.shared;
+            let jpeg = shared
+                .authorized(|s| async move {
+                    let args: wire::CaptureArgs<'_> = (
+                        s.token.expose().as_str(),
+                        req.include_cursor,
+                        req.scale_percent,
+                        req.jpeg_quality,
+                    );
+                    shared
+                        .call::<wire::CaptureReply>(&s.owner, method::CAPTURE_FOCUSED, &args)
+                        .await
+                })
+                .await?;
+            if jpeg.is_empty() {
+                return Err(CaptureError::Backend(
+                    "extension returned an empty frame".into(),
+                ));
+            }
+            Ok(CapturedFrame {
+                jpeg,
+                captured_at_ms: now_ms(),
+            })
+        })
+    }
+
+    fn pick_window<'a>(&'a self) -> BoxFuture<'a, Result<String, CaptureError>> {
+        Box::pin(async move {
+            let shared = &self.shared;
+            shared
+                .authorized(|s| async move {
+                    let args: wire::PickArgs<'_> = (s.token.expose().as_str(),);
+                    shared
+                        .call::<wire::PickReply>(&s.owner, method::PICK_WINDOW, &args)
+                        .await
+                })
+                .await
+        })
+    }
+
+    fn keystore(&self) -> &dyn Keystore {
+        &self.keystore
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        if self.status() == LinkStatus::Paired {
+            Capabilities {
+                focus: true,
+                capture: true,
+                picker: true,
+            }
+        } else {
+            Capabilities::default()
+        }
+    }
+
+    fn set_tray<'a>(&'a self, state: &'a TrayState) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let shared = &self.shared;
+            let (status, label) = protocol::tray_status(state);
+            let result = shared
+                .authorized(|s| async move {
+                    let args: wire::SetStatusArgs<'_> = (s.token.expose().as_str(), status, label);
+                    shared
+                        .call::<wire::SetStatusReply>(&s.owner, method::SET_STATUS, &args)
+                        .await
+                })
+                .await;
+            match result {
+                Ok(()) => {}
+                Err(
+                    e @ (CaptureError::ExtensionGone
+                    | CaptureError::ExtensionTooOld { .. }
+                    | CaptureError::NotPaired),
+                ) => tracing::debug!("tray not updated: {e}"),
+                Err(e) => tracing::warn!("SetStatus failed: {e}"),
+            }
+        })
+    }
+
+    /// Single consumer: the first call takes the stream.
+    fn tray_actions(&self) -> BoxStream<'static, TrayAction> {
+        take_stream(&self.tray, "tray actions")
+    }
+}
