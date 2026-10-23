@@ -251,9 +251,11 @@ Spec: LLM pipeline (lines 332-350), prompt injection rule (lines 298-301), Secti
 
 Spec: LLM pipeline (lines 334-335, 344), BadIndices rescue (line 1402: clamp to batch range). Port
 `WorkLens/Services/Llm/TimelineBuilder.cs` into `core::llm::timeline`: `TimelineEntry { start_ms, end_ms, title,
-category, apps, details, confidence }`, `build(summary: &LlmSummary, frames: &[BatchFrame{ index, captured_at_ms }],
-batch_end_ms) -> Vec<TimelineEntry>` with V1's frame-index mapping, time-string fallback, clamping, sorting and merge
-rules; `combine_overviews`; `normalize_whitespace`; and `merge_incremental(existing: &mut Vec<TimelineEntry>, new:
+category, apps, details, confidence }`, `build(summary: &LlmSummary, frames: &[BatchFrame{ index, captured_at_ms,
+app: Option<String> }], batch_end_ms) -> Vec<TimelineEntry>` with V1's frame-index mapping, time-string fallback,
+clamping, sorting and merge rules; when the model gives no apps, a task's apps default to the distinct `app` values of
+the frames it covers (V1 behaviour); when an index had to be clamped (raw value outside the batch) and the model's
+`startTime`/`endTime` parses, the time string wins over the clamped frame (amended after review); `combine_overviews`; `normalize_whitespace`; and `merge_incremental(existing: &mut Vec<TimelineEntry>, new:
 Vec<TimelineEntry>)` that applies V1's adjacent-merge rule across batch boundaries (pass 1 runs per batch, spec line
 344). Pass-1 annotation timestamps are UTC (Task 4), so V1's time-string fallback parses `startTime`/`endTime` as
 UTC wall-clock on the batch's UTC date (never local time), with a test for a +08:00 machine offset not shifting tasks.
@@ -287,7 +289,8 @@ Spec: Section 2 rescue rows (lines 1396-1402), batch state machine (lines 1265-1
 `core::llm::summarise_batch(client: &dyn LlmClient, store: &Store, clock: &dyn Clock, sleeper: &dyn Sleeper, input:
 &BatchInput, policy: &RetryPolicy) -> Result<BatchOutcome, BatchFailure>` where `BatchInput { batch_id: i64,
 frames: Vec<Pass1Frame>, context: BatchContext, batch_end_ms: Millis, model: String, fallback_models: Vec<String>,
-never_include: Vec<String> }` (Task 4's `Pass1Frame`; map each to Task 5's `BatchFrame { index, captured_at_ms }` for the builder):
+never_include: Vec<String> }` (Task 4's `Pass1Frame`; map each to Task 5's `BatchFrame { index, captured_at_ms, app }` for the
+builder):
 - `RetryPolicy` default: delays `[1500, 4000, 9000]` ms (V1), max 3 attempts for retryable errors.
 - `Unauthorized`/`NoCredits` → stop immediately, `BatchFailure::Stopped(err)`.
 - Retryable errors → retry per policy, then `BatchFailure::Failed(err)` (caller spills frames).
