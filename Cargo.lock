@@ -5503,6 +5503,7 @@ dependencies = [
  "tracing-subscriber",
  "wiremock",
  "worklens-core",
+ "zeroize",
 ]
 
 [[package]]

@@ -19,7 +19,7 @@ const T0: Millis = 1_800_000_000_000;
 const MIN: Millis = 60_000;
 
 fn key() -> FrameKey {
-    Secret::new([9u8; 32])
+    FrameKey::from_secret(&Secret::new([9u8; 32]))
 }
 
 /// Distinct, recognisable bytes per frame.
@@ -368,34 +368,46 @@ async fn ten_minutes_after_the_first_frame_a_two_frame_batch_is_sent() {
 }
 
 impl Harness {
-    /// `(id, bytes_encrypted)` of every spilled frame, by id.
-    async fn blobs(&self) -> Vec<(i64, Vec<u8>)> {
+    /// `(aad, bytes_encrypted)` of every spilled frame, by id.
+    async fn blobs(&self) -> Vec<(envelope::FrameAad, Vec<u8>)> {
         let guard = self.lock().await;
         let mut stmt = guard
             .store
             .conn()
-            .prepare("SELECT id, bytes_encrypted FROM frames WHERE state = 'spilled' ORDER BY id")
+            .prepare(
+                "SELECT id, event_id, captured_at, bytes_encrypted FROM frames
+                 WHERE state = 'spilled' ORDER BY id",
+            )
             .unwrap();
-        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-            .unwrap()
-            .map(Result::unwrap)
-            .collect()
+        stmt.query_map([], |r| {
+            Ok((
+                envelope::FrameAad {
+                    frame_id: r.get(0)?,
+                    event_id: r.get(1)?,
+                    captured_at_ms: r.get(2)?,
+                },
+                r.get(3)?,
+            ))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
     }
 }
 
 /// Privacy invariant: every spilled blob starts with the envelope header,
 /// never equals (or contains) its plaintext, and opens back to it.
-fn assert_envelopes(blobs: &[(i64, Vec<u8>)], plaintexts: &[Vec<u8>]) {
+fn assert_envelopes(blobs: &[(envelope::FrameAad, Vec<u8>)], plaintexts: &[Vec<u8>]) {
     assert_eq!(blobs.len(), plaintexts.len());
-    for ((id, blob), plain) in blobs.iter().zip(plaintexts) {
-        assert_eq!(&blob[..4], b"WLF1", "frame {id}");
+    for ((aad, blob), plain) in blobs.iter().zip(plaintexts) {
+        assert_eq!(&blob[..4], b"WLF1", "frame {}", aad.frame_id);
         assert_eq!(
             blob.len(),
             envelope::HEADER_LEN + plain.len() + envelope::TAG_LEN
         );
         assert_ne!(blob, plain);
         assert!(!blob.windows(plain.len()).any(|w| w == plain.as_slice()));
-        assert_eq!(&envelope::open(&key(), *id, blob).unwrap(), plain);
+        assert_eq!(&envelope::open(&key(), aad, blob).unwrap(), plain);
     }
 }
 

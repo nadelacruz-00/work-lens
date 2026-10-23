@@ -21,6 +21,7 @@ sha2.workspace = true
 thiserror.workspace = true
 tokio = { version = "1", features = ["time", "sync", "rt", "macros"], optional = true }
 tracing = "0.1.44"
+zeroize.workspace = true
 
 [dev-dependencies]
 # Self dev-dependency: `cargo test -p worklens-core` builds core with its

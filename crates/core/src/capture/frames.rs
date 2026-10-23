@@ -83,7 +83,7 @@ use tokio::sync::Mutex;
 use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 
 use super::CaptureError;
-use super::envelope::{self, FrameKey};
+use super::envelope::{self, FrameAad, FrameKey};
 use super::policy::{Frame, FrameSink};
 use crate::BoxFuture;
 use crate::llm::client::LlmClient;
@@ -260,6 +260,16 @@ struct MemFrame {
     event_id: i64,
     captured_at_ms: Millis,
     jpeg: Vec<u8>,
+}
+
+impl MemFrame {
+    fn aad(&self) -> FrameAad {
+        FrameAad {
+            frame_id: self.id,
+            event_id: self.event_id,
+            captured_at_ms: self.captured_at_ms,
+        }
+    }
 }
 
 /// The batch collecting frames.
@@ -457,10 +467,10 @@ impl FrameStore {
             tracing::info!("queue closed: spilled frames not retried");
             return Ok(0);
         }
-        let Some(key) = self.key.clone() else {
+        if self.key.is_none() {
             tracing::warn!("frame key unavailable: spilled frames not retried");
             return Ok(0);
-        };
+        }
         let states = match scope {
             RetryScope::Failed => "('failed')",
             RetryScope::FailedAndPermanent => "('failed', 'failed_permanent')",
@@ -491,10 +501,18 @@ impl FrameStore {
                     Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
                 })?
                 .collect::<Result<_, _>>()?;
+            let Some(key) = self.key.as_ref() else {
+                return Ok(sent);
+            };
             let mut plain = Vec::with_capacity(rows.len());
             let mut unreadable = 0;
             for (id, event_id, captured_at_ms, blob) in rows {
-                match envelope::open(&key, id, &blob) {
+                let aad = FrameAad {
+                    frame_id: id,
+                    event_id,
+                    captured_at_ms,
+                };
+                match envelope::open(key, &aad, &blob) {
                     Ok(jpeg) => plain.push((event_id, captured_at_ms, jpeg)),
                     Err(e) => {
                         tracing::error!(frame_id = id, error = %e, "spilled frame unreadable; purged");
@@ -863,7 +881,7 @@ impl FrameStore {
             match self
                 .key
                 .as_ref()
-                .map(|key| envelope::seal(key, f.id, &f.jpeg))
+                .map(|key| envelope::seal(key, &f.aad(), &f.jpeg))
             {
                 Some(Ok(blob)) => sealed.push((f.id, blob)),
                 Some(Err(e)) => {
