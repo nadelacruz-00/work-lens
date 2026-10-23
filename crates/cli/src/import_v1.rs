@@ -70,22 +70,26 @@ fn resolved(path: &Path) -> std::io::Result<PathBuf> {
     }
 }
 
-/// True when a directory on the parent chain of `out` is named `private`.
-fn in_private_dir(out: &Path) -> std::io::Result<bool> {
+/// True when the output file's immediate parent directory, with symlinks
+/// resolved, ends in the two components `fixtures/private`. An ancestor named
+/// `private` elsewhere (macOS `/private/var/...`) does not count.
+fn in_fixtures_private(out: &Path) -> std::io::Result<bool> {
     let full = resolved(out)?;
-    Ok(full
-        .parent()
-        .is_some_and(|p| p.components().any(|c| c.as_os_str() == "private")))
+    let Some(parent) = full.parent() else {
+        return Ok(false);
+    };
+    let mut last = parent.components().rev().map(|c| c.as_os_str());
+    Ok(last.next().is_some_and(|c| c == "private") && last.next().is_some_and(|c| c == "fixtures"))
 }
 
 pub fn run(args: ImportV1) -> Result<(), Failure> {
     if !args.anonymise {
-        let private = in_private_dir(&args.out).map_err(|e| fail(1, e))?;
+        let private = in_fixtures_private(&args.out).map_err(|e| fail(1, e))?;
         if !private {
             return Err(fail(
                 2,
                 format!(
-                    "raw V1 exports hold client data and may only be written inside a directory named `private` (use fixtures/private/); \
+                    "raw V1 exports hold client data and may only be written directly inside a `fixtures/private/` directory; \
                      refusing {}. Pass --anonymise to write a committable copy.",
                     args.out.display()
                 ),

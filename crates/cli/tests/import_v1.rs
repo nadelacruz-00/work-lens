@@ -61,15 +61,58 @@ fn private_check_is_on_directory_names_not_the_file_name() {
         Some(2)
     );
     // `..` cannot smuggle a path out of a private directory.
-    std::fs::create_dir_all(tmp.path().join("private")).ok();
+    std::fs::create_dir_all(tmp.path().join("fixtures/private")).ok();
     std::fs::remove_file(&out).ok();
-    let sneaky = tmp.path().join("private/../day.json");
+    let sneaky = tmp.path().join("fixtures/private/../day.json");
     assert_eq!(
         run(&["--db", s(&db), "--session", "1", "--out", s(&sneaky)])
             .status
             .code(),
         Some(2)
     );
+}
+
+#[test]
+fn ancestor_named_private_is_not_enough() {
+    // Simulates macOS, where temp dirs canonicalise to `/private/var/...`:
+    // only an immediate parent of `fixtures/private` counts.
+    let tmp = tempfile::tempdir().unwrap();
+    let db = make_db(tmp.path());
+    for rel in [
+        "private/var/folders/day.json",
+        "private/day.json",
+        "fixtures/private/nested/day.json",
+        "other/private/day.json",
+    ] {
+        let out = tmp.path().join(rel);
+        let o = run(&["--db", s(&db), "--session", "1", "--out", s(&out)]);
+        assert_eq!(o.status.code(), Some(2), "{rel} must be rejected");
+        assert!(String::from_utf8_lossy(&o.stderr).contains("fixtures/private/"));
+        assert!(!out.exists(), "{rel}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn private_check_uses_the_parent_real_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = make_db(tmp.path());
+    // A link to a real `fixtures/private` directory is accepted...
+    let real = tmp.path().join("real/fixtures/private");
+    std::fs::create_dir_all(&real).unwrap();
+    std::os::unix::fs::symlink(&real, tmp.path().join("link")).unwrap();
+    let out = tmp.path().join("link/day.json");
+    let o = run(&["--db", s(&db), "--session", "1", "--out", s(&out)]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    // ...but a `fixtures/private` that links elsewhere is not.
+    let elsewhere = tmp.path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::create_dir_all(tmp.path().join("fake/fixtures")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, tmp.path().join("fake/fixtures/private")).unwrap();
+    let out = tmp.path().join("fake/fixtures/private/day.json");
+    let o = run(&["--db", s(&db), "--session", "1", "--out", s(&out)]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(!elsewhere.join("day.json").exists());
 }
 
 #[test]

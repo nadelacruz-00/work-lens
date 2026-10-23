@@ -65,7 +65,7 @@ cargo run -p worklens-cli -- import-v1 --db worklens.db --session 12 --session 1
 cargo run -p worklens-cli -- import-v1 --db worklens.db --session 12 --session 13 --out fixtures/days/2026-03-02.json --anonymise --seed 1
 ```
 
-Without `--anonymise` the output path must lie inside a directory named `private`; otherwise the command exits with status 2. The anonymiser replaces titles, window titles, details, overviews and project names with the same number of fake words, app names with `app-<word>`, and URLs with `https://<word>.example/` plus fake path segments. Timestamps, counts, costs and order are unchanged, and categories outside the standard list become `Other`. The same seed gives the same output.
+Without `--anonymise` the output file must sit directly inside a `fixtures/private/` directory (checked on its real path, so an ancestor such as macOS `/private/var` does not count); otherwise the command exits with status 2. The anonymiser replaces titles, window titles, details, overviews and project names with the same number of fake words, app names with `app-<word>`, and URLs with `https://<word>.example/` plus fake path segments. Timestamps, counts, costs and order are unchanged, and categories outside the standard list become `Other`. The same seed gives the same output.
 
 Before committing an anonymised day, add the real client and project names to the denylist so the leak guard catches anything the anonymiser missed. Add entries with spaces: `worklens denylist-hash "acme corp"` matches both "Acme Corp" and `acme-corp`, but an entry written with a joiner (`acme-corp`) does not match the spaced form "Acme Corp".
 
