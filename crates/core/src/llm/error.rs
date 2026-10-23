@@ -24,6 +24,8 @@ pub enum LlmError {
     Empty,
     #[error("model returned invalid frame indices")]
     BadIndices,
+    #[error("request rejected (HTTP {0})")]
+    Rejected(u16),
     #[error("network error: {0}")]
     Network(String),
 }
@@ -58,6 +60,7 @@ mod tests {
             LlmError::Refusal,
             LlmError::Empty,
             LlmError::BadIndices,
+            LlmError::Rejected(400),
         ];
         assert!(retryable.iter().all(LlmError::is_retryable));
         assert!(fatal.iter().all(|e| !e.is_retryable()));

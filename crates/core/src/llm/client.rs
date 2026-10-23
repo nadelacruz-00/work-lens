@@ -107,7 +107,7 @@ impl OpenRouterClient {
     }
 
     async fn key_info_impl(&self) -> Result<KeyInfo, LlmError> {
-        let url = self.endpoint("auth/key");
+        let url = self.endpoint("key");
         let (status, text) = self.send_json(self.http.get(url)).await?;
         if !(200..300).contains(&status) {
             return Err(map_status(status));
@@ -157,7 +157,7 @@ fn map_status(status: u16) -> LlmError {
         404 => LlmError::ModelUnavailable,
         429 => LlmError::RateLimited,
         500..=599 => LlmError::Server(status),
-        other => LlmError::Network(format!("unexpected HTTP status {other}")),
+        other => LlmError::Rejected(other),
     }
 }
 
@@ -567,26 +567,56 @@ mod tests {
         )
         .await;
         let err = client(&server).complete(&request()).await.unwrap_err();
-        assert!(matches!(err, LlmError::Network(_)), "{err:?}");
+        assert_eq!(err, LlmError::Rejected(400));
         assert_eq!(server.received_requests().await.unwrap().len(), 2);
     }
 
     #[tokio::test]
-    async fn other_400_does_not_retry() {
+    async fn other_4xx_is_rejected_after_one_request() {
+        for status in [400, 403, 413] {
+            let server = MockServer::start().await;
+            mount_chat(
+                &server,
+                ResponseTemplate::new(status).set_body_string("bad prompt"),
+            )
+            .await;
+            let err = client(&server).complete(&request()).await.unwrap_err();
+            assert_eq!(err, LlmError::Rejected(status), "status {status}");
+            assert!(!err.is_retryable());
+            assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn error_code_in_200_body_below_500_is_rejected() {
         let server = MockServer::start().await;
         mount_chat(
             &server,
-            ResponseTemplate::new(400).set_body_string("bad prompt"),
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"error": {"code": 400, "message": "bad"}})),
         )
         .await;
-        assert!(client(&server).complete(&request()).await.is_err());
-        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        assert_eq!(
+            client(&server).complete(&request()).await.unwrap_err(),
+            LlmError::Rejected(400)
+        );
+        let server = MockServer::start().await;
+        mount_chat(
+            &server,
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"error": {"code": 503, "message": "down"}})),
+        )
+        .await;
+        assert_eq!(
+            client(&server).complete(&request()).await.unwrap_err(),
+            LlmError::Server(503)
+        );
     }
 
     async fn key_server(resp: ResponseTemplate) -> MockServer {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
-            .and(path("/api/v1/auth/key"))
+            .and(path("/api/v1/key"))
             .and(header("authorization", format!("Bearer {KEY}").as_str()))
             .respond_with(resp)
             .mount(&server)
