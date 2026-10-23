@@ -351,7 +351,9 @@ Spec: D10 FIXTURES (lines 1655-1690), T4, T27, Next Step 2 (lines 695-704). V1 s
   `fixtures/private/`). Output is pretty JSON with a trailing newline.
 - Replace spec T27's PowerShell export: README section "Exporting V1 days" says to copy V1's
   `%LOCALAPPDATA%\WorkLens\worklens.db` (check `AppPaths.cs` for the exact folder) to this machine and run
-  `import-v1` twice: raw into `fixtures/private/`, anonymised into `fixtures/days/`.
+  `import-v1` twice: raw into `fixtures/private/`, anonymised into `fixtures/days/`. The same section tells users to
+  add denylist entries with spaces (`denylist-hash "acme corp"` matches both "Acme Corp" and `acme-corp`; a joiner
+  entry like `acme-corp` does not match the spaced form).
 Tests: build a V1-schema SQLite DB in a temp dir with the V1 `CREATE TABLE` statements and a few rows containing the
 phrase `worklens canary never commit` in a title, a detail and a URL; `read_v1` maps every field and timestamp; the
 anonymised output (a) is identical for the same seed, (b) differs for another seed, (c) produces zero hits when scanned
