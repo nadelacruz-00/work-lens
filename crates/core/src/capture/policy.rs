@@ -520,17 +520,19 @@ async fn run_timer<H: CaptureHost>(
     }
 }
 
-/// One capture attempt; returns whether the timer keeps running.
+/// One capture attempt; returns whether the timer keeps running. The state
+/// is held strongly only while locked: across the capture await the tick
+/// keeps just the `Weak`, so dropping the session frees it at once.
 async fn tick<H: CaptureHost>(
     shared: &Weak<Mutex<H>>,
     capturer: &dyn Capturer,
     token: u64,
     kind: Tick,
 ) -> bool {
-    let Some(state) = shared.upgrade() else {
-        return false;
-    };
     let pause_epoch = {
+        let Some(state) = shared.upgrade() else {
+            return false;
+        };
         let mut guard = state.lock().await;
         let parts = guard.capture_parts();
         match parts.policy.begin_capture(token, kind, parts.gate) {
@@ -543,6 +545,10 @@ async fn tick<H: CaptureHost>(
         let hash = dhash_jpeg(&image.jpeg)?;
         Ok((image, hash))
     });
+    let Some(state) = shared.upgrade() else {
+        tracing::debug!("frame dropped: the session ended during the capture");
+        return false;
+    };
     let mut guard = state.lock().await;
     let parts = guard.capture_parts();
     parts

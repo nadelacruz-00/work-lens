@@ -83,10 +83,13 @@ impl Capturer for FakeCapturer {
 struct RecordingSink {
     frames: Vec<Frame>,
     errors: Vec<(i64, CaptureError)>,
+    /// Accepted frames, observable after the state is gone.
+    accepted: Arc<AtomicUsize>,
 }
 
 impl FrameSink for RecordingSink {
     fn accept(&mut self, frame: Frame) {
+        self.accepted.fetch_add(1, Ordering::SeqCst);
         self.frames.push(frame);
     }
     fn capture_error(&mut self, event_id: i64, error: &CaptureError) {
@@ -859,4 +862,41 @@ async fn pause_and_resume_during_an_in_flight_capture_drop_the_frame() {
     hold.add_permits(1);
     h.advance(60_000).await;
     assert_eq!(h.frames().await.len(), 1, "the next tick captures again");
+}
+
+/// The tick holds only a `Weak` to the state while the capture is in
+/// flight: dropping the session frees the state at once and the frame that
+/// comes back later is discarded.
+#[tokio::test]
+async fn dropping_the_session_during_a_held_capture_frees_the_state() {
+    let hold = Arc::new(Semaphore::new(0));
+    let h = harness_with(vec![plain(), stripes()], Some(hold.clone()));
+    let accepted = h.shared.lock().await.sink.accepted.clone();
+    h.focus(1).await;
+    h.advance(1_500).await;
+    assert_eq!(h.capturer.calls(), 1, "capture in flight");
+    let Harness {
+        shared,
+        timer,
+        capturer,
+    } = h;
+    let weak = Arc::downgrade(&shared);
+    drop(shared);
+    run_ready().await;
+    assert!(
+        weak.upgrade().is_none(),
+        "the in-flight tick does not keep the session state alive"
+    );
+    hold.add_permits(1);
+    run_ready().await;
+    assert_eq!(timer.armed(), 0, "the timer ended with the session");
+    timer.advance_ms(60_000);
+    run_ready().await;
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        0,
+        "the frame was discarded"
+    );
+    assert_eq!(capturer.calls(), 1);
+    assert_eq!(timer.armed(), 0);
 }
