@@ -3,7 +3,7 @@
 use crate::import_v1::Failure;
 use clap::Args;
 use std::path::PathBuf;
-use worklens_core::events::render_day;
+use worklens_core::events::{EventError, render_day};
 use worklens_core::fixtures::synth::parse_day;
 use worklens_core::store::Store;
 use worklens_core::time::SystemClock;
@@ -28,13 +28,22 @@ pub fn run(args: Day) -> Result<(), Failure> {
         .map(parse_day)
         .transpose()
         .map_err(|message| Failure { code: 2, message })?;
+    if !args.db.is_file() {
+        return Err(Failure {
+            code: 1,
+            message: format!("{}: database not found", args.db.display()),
+        });
+    }
     let store = Store::open(&args.db).map_err(|e| Failure {
         code: 1,
         message: format!("{}: {e}", args.db.display()),
     })?;
     let text =
         render_day(&store, date, args.tz_offset_minutes, &SystemClock).map_err(|e| Failure {
-            code: 2,
+            code: match e {
+                EventError::Validation(_) => 2,
+                EventError::Store(_) => 1,
+            },
             message: e.to_string(),
         })?;
     print!("{text}");

@@ -111,3 +111,40 @@ fn an_empty_day_prints_nothing() {
     assert!(out.status.success());
     assert!(out.stdout.is_empty());
 }
+
+#[test]
+fn a_missing_db_is_an_error_and_is_never_created() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("absent.db");
+    let out = day(&["--db", db.to_str().unwrap(), "--date", "2026-10-22"]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        err.starts_with("worklens: ") && err.contains("absent.db") && err.contains("not found"),
+        "{err}"
+    );
+    assert!(!db.exists());
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn validation_errors_exit_2_and_store_errors_exit_1() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("w.db");
+    build(&db);
+    let out = day(&[
+        "--db",
+        db.to_str().unwrap(),
+        "--date",
+        "2026-10-22",
+        "--tz-offset-minutes",
+        "99999",
+    ]);
+    assert_eq!(out.status.code(), Some(2));
+    // A file that is not a database is a store error.
+    let junk = dir.path().join("junk.db");
+    std::fs::write(&junk, vec![b'x'; 4096]).unwrap();
+    let out = day(&["--db", junk.to_str().unwrap(), "--date", "2026-10-22"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).starts_with("worklens: "));
+}

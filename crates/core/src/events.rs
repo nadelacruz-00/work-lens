@@ -99,7 +99,11 @@ pub enum SessionOutcome {
     GapOpened { event_id: i64, closed: Option<i64> },
     /// The open AFK gap was closed; nothing was reopened.
     GapClosed { event_id: i64 },
-    /// Repeated away signal, or a resume with no gap open.
+    /// A stronger away signal raised the open gap's cause.
+    GapUpgraded { event_id: i64 },
+    /// A resume signal that does not end the open gap (e.g. Active while locked).
+    StillAway,
+    /// Repeated or weaker away signal, or a resume with no gap open.
     Unchanged,
 }
 
@@ -127,6 +131,42 @@ pub fn truncate_utf8(s: &str, max: usize) -> &str {
         end -= 1;
     }
     &s[..end]
+}
+
+/// Why the user is away; the order is the precedence of causes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AfkReason {
+    Idle,
+    Sleep,
+    Locked,
+}
+
+impl AfkReason {
+    fn rank(self) -> u8 {
+        self as u8
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Sleep => "sleep",
+            Self::Locked => "locked",
+        }
+    }
+
+    fn parse(s: Option<&str>) -> Self {
+        match s {
+            Some("locked") => Self::Locked,
+            Some("sleep") => Self::Sleep,
+            _ => Self::Idle,
+        }
+    }
+}
+
+struct OpenGap {
+    id: i64,
+    started_at: Millis,
+    reason: AfkReason,
 }
 
 struct OpenRow {
@@ -253,25 +293,40 @@ impl EventLog {
         Ok(FocusOutcome::Opened { event_id, closed })
     }
 
-    /// Apply a lock/idle/sleep signal at `ts_ms`. Locked, Idle and Sleep close
-    /// the open work row and open an `afk = 1` gap (a repeat while a gap is
-    /// open changes nothing); Unlocked, Active and Wake close the gap and
-    /// reopen nothing, so the next focus starts work time again. Any resume
-    /// signal ends the gap, whichever away signal started it.
+    /// Apply a lock/idle/sleep signal at `ts_ms`.
+    ///
+    /// Locked, Idle and Sleep close the open work row and open an `afk = 1`
+    /// gap whose `afk_reason` is the dominant cause (locked > sleep > idle). A
+    /// stronger away signal on an open gap raises its cause
+    /// ([`SessionOutcome::GapUpgraded`]); an equal or weaker one changes
+    /// nothing. Resume signals close only the gaps they match: a locked gap
+    /// ends on Unlocked alone (Active fires on the lock screen while typing the
+    /// password), a sleep gap on Wake or Unlocked, an idle (or legacy,
+    /// reasonless) gap on Active or Unlocked. Nothing is reopened; the next
+    /// focus starts work time again.
     pub fn on_session(
         &mut self,
         store: &Store,
         signal: SessionSignal,
         ts_ms: Millis,
     ) -> Result<SessionOutcome, EventError> {
-        let away = matches!(
-            signal,
-            SessionSignal::Locked | SessionSignal::Idle | SessionSignal::Sleep
-        );
         let gap = self.open_gap(store)?;
-        if away {
-            if gap.is_some() {
-                return Ok(SessionOutcome::Unchanged);
+        let cause = match signal {
+            SessionSignal::Locked => Some(AfkReason::Locked),
+            SessionSignal::Sleep => Some(AfkReason::Sleep),
+            SessionSignal::Idle => Some(AfkReason::Idle),
+            _ => None,
+        };
+        if let Some(cause) = cause {
+            if let Some(g) = gap {
+                if cause.rank() <= g.reason.rank() {
+                    return Ok(SessionOutcome::Unchanged);
+                }
+                store.conn().execute(
+                    "UPDATE events SET afk_reason = ?1 WHERE id = ?2",
+                    params![cause.as_str(), g.id],
+                )?;
+                return Ok(SessionOutcome::GapUpgraded { event_id: g.id });
             }
             let open = self.open_shell_row(store)?;
             let tx = store.conn().unchecked_transaction()?;
@@ -287,35 +342,51 @@ impl EventLog {
                 None => (None, ts_ms),
             };
             tx.execute(
-                "INSERT INTO events (source, started_at, afk) VALUES ('shell', ?1, 1)",
-                params![at],
+                "INSERT INTO events (source, started_at, afk, afk_reason)
+                 VALUES ('shell', ?1, 1, ?2)",
+                params![at, cause.as_str()],
             )?;
             let event_id = tx.last_insert_rowid();
             tx.commit()?;
             self.open_window = None;
-            Ok(SessionOutcome::GapOpened { event_id, closed })
-        } else {
-            let Some((id, started)) = gap else {
-                return Ok(SessionOutcome::Unchanged);
-            };
-            store.conn().execute(
-                "UPDATE events SET ended_at = ?1 WHERE id = ?2",
-                params![ts_ms.max(started), id],
-            )?;
-            Ok(SessionOutcome::GapClosed { event_id: id })
+            return Ok(SessionOutcome::GapOpened { event_id, closed });
         }
+        let Some(g) = gap else {
+            return Ok(SessionOutcome::Unchanged);
+        };
+        let closes = signal == SessionSignal::Unlocked
+            || match g.reason {
+                AfkReason::Locked => false,
+                AfkReason::Sleep => signal == SessionSignal::Wake,
+                AfkReason::Idle => signal == SessionSignal::Active,
+            };
+        if !closes {
+            return Ok(SessionOutcome::StillAway);
+        }
+        store.conn().execute(
+            "UPDATE events SET ended_at = ?1 WHERE id = ?2",
+            params![ts_ms.max(g.started_at), g.id],
+        )?;
+        Ok(SessionOutcome::GapClosed { event_id: g.id })
     }
 
-    /// The open AFK gap, as `(id, started_at)`.
-    fn open_gap(&self, store: &Store) -> Result<Option<(i64, Millis)>, EventError> {
+    /// The open AFK gap. Gaps stored before `afk_reason` existed count as idle.
+    fn open_gap(&self, store: &Store) -> Result<Option<OpenGap>, EventError> {
         Ok(store
             .conn()
             .query_row(
-                "SELECT id, started_at FROM events
+                "SELECT id, started_at, afk_reason FROM events
                  WHERE source = 'shell' AND afk = 1 AND ended_at IS NULL
                  ORDER BY started_at DESC, id DESC LIMIT 1",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| {
+                    let reason: Option<String> = r.get(2)?;
+                    Ok(OpenGap {
+                        id: r.get(0)?,
+                        started_at: r.get(1)?,
+                        reason: AfkReason::parse(reason.as_deref()),
+                    })
+                },
             )
             .optional()?)
     }
@@ -1016,38 +1087,12 @@ mod tests {
             2
         );
     }
-}
-
-#[cfg(test)]
-mod afk_tests {
-    use super::*;
-    use crate::time::FakeClock;
-
-    fn setup() -> (Store, EventLog, FakeClock) {
-        let clock = FakeClock::new(0);
-        let store = Store::open_in_memory().unwrap();
-        (store, EventLog::new(Arc::new(clock.clone())), clock)
-    }
-
-    fn focus(class: &str, id: u64, ts: Millis) -> ShellFocus {
-        ShellFocus {
-            wm_class: Some(class.into()),
-            title: Some("t".into()),
-            window_id: Some(id),
-            hidden: false,
-            hidden_reason: None,
-            ts_ms: ts,
-        }
-    }
-
-    fn n(store: &Store, sql: &str) -> i64 {
-        store.conn().query_row(sql, [], |r| r.get(0)).unwrap()
-    }
 
     #[test]
     fn locked_closes_work_row_and_opens_an_afk_gap() {
-        let (store, mut log, _) = setup();
-        log.on_shell_focus(&store, &focus("code", 1, 1000)).unwrap();
+        let (store, mut log, _) = log_at(0);
+        log.on_shell_focus(&store, &focus("code", "t", 1, 1000))
+            .unwrap();
         let out = log.on_session(&store, SessionSignal::Locked, 5000).unwrap();
         assert!(matches!(
             out,
@@ -1056,7 +1101,10 @@ mod afk_tests {
                 ..
             }
         ));
-        assert_eq!(n(&store, "SELECT ended_at FROM events WHERE afk = 0"), 5000);
+        assert_eq!(
+            count(&store, "SELECT ended_at FROM events WHERE afk = 0"),
+            5000
+        );
         let row: (String, i64, i64, Option<i64>) = store
             .conn()
             .query_row(
@@ -1070,7 +1118,7 @@ mod afk_tests {
             ("shell", 0, 5000, None)
         );
         assert_eq!(
-            n(
+            count(
                 &store,
                 "SELECT count(*) FROM events WHERE afk = 1 AND app_id IS NULL AND title IS NULL AND url IS NULL"
             ),
@@ -1080,23 +1128,28 @@ mod afk_tests {
 
     #[test]
     fn unlocked_closes_the_gap_and_reopens_nothing() {
-        let (store, mut log, _) = setup();
-        log.on_shell_focus(&store, &focus("code", 1, 1000)).unwrap();
+        let (store, mut log, _) = log_at(0);
+        log.on_shell_focus(&store, &focus("code", "t", 1, 1000))
+            .unwrap();
         log.on_session(&store, SessionSignal::Locked, 5000).unwrap();
         let out = log
             .on_session(&store, SessionSignal::Unlocked, 9000)
             .unwrap();
         assert!(matches!(out, SessionOutcome::GapClosed { .. }));
-        assert_eq!(n(&store, "SELECT ended_at FROM events WHERE afk = 1"), 9000);
-        assert_eq!(n(&store, "SELECT count(*) FROM events"), 2);
         assert_eq!(
-            n(&store, "SELECT count(*) FROM events WHERE ended_at IS NULL"),
+            count(&store, "SELECT ended_at FROM events WHERE afk = 1"),
+            9000
+        );
+        assert_eq!(count(&store, "SELECT count(*) FROM events"), 2);
+        assert_eq!(
+            count(&store, "SELECT count(*) FROM events WHERE ended_at IS NULL"),
             0
         );
         // The next focus reopens work time.
-        log.on_shell_focus(&store, &focus("code", 1, 9500)).unwrap();
+        log.on_shell_focus(&store, &focus("code", "t", 1, 9500))
+            .unwrap();
         assert_eq!(
-            n(
+            count(
                 &store,
                 "SELECT started_at FROM events WHERE ended_at IS NULL"
             ),
@@ -1106,8 +1159,9 @@ mod afk_tests {
 
     #[test]
     fn repeated_lock_signals_are_idempotent() {
-        let (store, mut log, _) = setup();
-        log.on_shell_focus(&store, &focus("code", 1, 1000)).unwrap();
+        let (store, mut log, _) = log_at(0);
+        log.on_shell_focus(&store, &focus("code", "t", 1, 1000))
+            .unwrap();
         log.on_session(&store, SessionSignal::Locked, 5000).unwrap();
         for s in [
             SessionSignal::Locked,
@@ -1119,21 +1173,28 @@ mod afk_tests {
                 SessionOutcome::Unchanged
             );
         }
-        assert_eq!(n(&store, "SELECT count(*) FROM events WHERE afk = 1"), 1);
         assert_eq!(
-            n(&store, "SELECT started_at FROM events WHERE afk = 1"),
+            count(&store, "SELECT count(*) FROM events WHERE afk = 1"),
+            1
+        );
+        assert_eq!(
+            count(&store, "SELECT started_at FROM events WHERE afk = 1"),
             5000
         );
     }
 
     #[test]
     fn sleep_without_locked_behaves_like_locked_and_wake_ends_it() {
-        let (store, mut log, _) = setup();
-        log.on_shell_focus(&store, &focus("code", 1, 1000)).unwrap();
+        let (store, mut log, _) = log_at(0);
+        log.on_shell_focus(&store, &focus("code", "t", 1, 1000))
+            .unwrap();
         log.on_session(&store, SessionSignal::Sleep, 4000).unwrap();
-        assert_eq!(n(&store, "SELECT ended_at FROM events WHERE afk = 0"), 4000);
         assert_eq!(
-            n(
+            count(&store, "SELECT ended_at FROM events WHERE afk = 0"),
+            4000
+        );
+        assert_eq!(
+            count(
                 &store,
                 "SELECT count(*) FROM events WHERE afk = 1 AND ended_at IS NULL"
             ),
@@ -1141,21 +1202,22 @@ mod afk_tests {
         );
         log.on_session(&store, SessionSignal::Wake, 90_000).unwrap();
         assert_eq!(
-            n(&store, "SELECT ended_at FROM events WHERE afk = 1"),
+            count(&store, "SELECT ended_at FROM events WHERE afk = 1"),
             90_000
         );
     }
 
     #[test]
     fn idle_then_active_makes_a_gap() {
-        let (store, mut log, _) = setup();
-        log.on_shell_focus(&store, &focus("code", 1, 1000)).unwrap();
+        let (store, mut log, _) = log_at(0);
+        log.on_shell_focus(&store, &focus("code", "t", 1, 1000))
+            .unwrap();
         log.on_session(&store, SessionSignal::Idle, 301_000)
             .unwrap();
         log.on_session(&store, SessionSignal::Active, 400_000)
             .unwrap();
         assert_eq!(
-            n(
+            count(
                 &store,
                 "SELECT ended_at - started_at FROM events WHERE afk = 1"
             ),
@@ -1165,7 +1227,7 @@ mod afk_tests {
 
     #[test]
     fn resume_signal_without_a_gap_is_a_no_op() {
-        let (store, mut log, _) = setup();
+        let (store, mut log, _) = log_at(0);
         for s in [
             SessionSignal::Unlocked,
             SessionSignal::Active,
@@ -1176,12 +1238,12 @@ mod afk_tests {
                 SessionOutcome::Unchanged
             );
         }
-        assert_eq!(n(&store, "SELECT count(*) FROM events"), 0);
+        assert_eq!(count(&store, "SELECT count(*) FROM events"), 0);
     }
 
     #[test]
     fn lock_with_nothing_open_still_opens_a_gap() {
-        let (store, mut log, _) = setup();
+        let (store, mut log, _) = log_at(0);
         let out = log.on_session(&store, SessionSignal::Locked, 100).unwrap();
         assert!(matches!(
             out,
@@ -1191,29 +1253,38 @@ mod afk_tests {
 
     #[test]
     fn focus_during_a_gap_is_ignored_and_after_resume_opens() {
-        let (store, mut log, _) = setup();
+        let (store, mut log, _) = log_at(0);
         log.on_session(&store, SessionSignal::Locked, 100).unwrap();
-        let out = log.on_shell_focus(&store, &focus("gdm", 7, 200)).unwrap();
+        let out = log
+            .on_shell_focus(&store, &focus("gdm", "t", 7, 200))
+            .unwrap();
         assert_eq!(out, FocusOutcome::Ignored);
-        assert_eq!(n(&store, "SELECT count(*) FROM events WHERE afk = 0"), 0);
+        assert_eq!(
+            count(&store, "SELECT count(*) FROM events WHERE afk = 0"),
+            0
+        );
         log.on_session(&store, SessionSignal::Unlocked, 300)
             .unwrap();
-        let out = log.on_shell_focus(&store, &focus("code", 1, 400)).unwrap();
+        let out = log
+            .on_shell_focus(&store, &focus("code", "t", 1, 400))
+            .unwrap();
         assert!(matches!(out, FocusOutcome::Opened { closed: None, .. }));
     }
 
     #[test]
     fn no_work_interval_overlaps_the_locked_span() {
-        let (store, mut log, _) = setup();
-        log.on_shell_focus(&store, &focus("code", 1, 1000)).unwrap();
+        let (store, mut log, _) = log_at(0);
+        log.on_shell_focus(&store, &focus("code", "t", 1, 1000))
+            .unwrap();
         log.on_session(&store, SessionSignal::Locked, 5000).unwrap();
-        log.on_shell_focus(&store, &focus("lockscreen", 2, 6000))
+        log.on_shell_focus(&store, &focus("lockscreen", "t", 2, 6000))
             .unwrap();
         log.on_session(&store, SessionSignal::Unlocked, 9000)
             .unwrap();
-        log.on_shell_focus(&store, &focus("code", 1, 9000)).unwrap();
+        log.on_shell_focus(&store, &focus("code", "t", 1, 9000))
+            .unwrap();
         assert_eq!(
-            n(
+            count(
                 &store,
                 "SELECT count(*) FROM events
                  WHERE afk = 0 AND started_at < 9000 AND coalesce(ended_at, 9223372036854775807) > 5000"
@@ -1224,27 +1295,382 @@ mod afk_tests {
 
     #[test]
     fn stale_lock_signal_is_clamped_to_the_open_rows_start() {
-        let (store, mut log, clock) = setup();
-        log.on_shell_focus(&store, &focus("code", 1, 8000)).unwrap();
+        let (store, mut log, clock) = log_at(0);
+        log.on_shell_focus(&store, &focus("code", "t", 1, 8000))
+            .unwrap();
         clock.set_ms(9500);
         log.on_session(&store, SessionSignal::Locked, 7000).unwrap();
-        assert_eq!(n(&store, "SELECT ended_at FROM events WHERE afk = 0"), 9500);
         assert_eq!(
-            n(&store, "SELECT started_at FROM events WHERE afk = 1"),
+            count(&store, "SELECT ended_at FROM events WHERE afk = 0"),
+            9500
+        );
+        assert_eq!(
+            count(&store, "SELECT started_at FROM events WHERE afk = 1"),
             9500
         );
     }
 
     #[test]
     fn gap_rows_satisfy_the_privacy_invariant() {
-        let (store, mut log, _) = setup();
+        let (store, mut log, _) = log_at(0);
         log.on_session(&store, SessionSignal::Locked, 1).unwrap();
         assert_eq!(
-            n(
+            count(
                 &store,
                 "SELECT count(*) FROM events WHERE hidden = 1 AND (title IS NOT NULL OR url IS NOT NULL)"
             ),
             0
         );
+    }
+
+    /// Spec assertion 5: no work interval overlaps (from, to).
+    fn assert_no_work_inside(store: &Store, from: Millis, to: Millis) {
+        assert_eq!(
+            count(
+                store,
+                &format!(
+                    "SELECT count(*) FROM events WHERE afk = 0 AND started_at < {to}
+                     AND coalesce(ended_at, 9223372036854775807) > {from}"
+                )
+            ),
+            0
+        );
+    }
+
+    fn reason(store: &Store) -> Option<String> {
+        store
+            .conn()
+            .query_row("SELECT afk_reason FROM events WHERE afk = 1", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn active_during_lock_does_not_end_the_gap() {
+        let (store, mut log, _) = log_at(0);
+        log.on_shell_focus(&store, &focus("code", "t", 1, 1000))
+            .unwrap();
+        log.on_session(&store, SessionSignal::Locked, 5000).unwrap();
+        assert_eq!(reason(&store).as_deref(), Some("locked"));
+        // Typing the password fires Active before Unlocked.
+        assert_eq!(
+            log.on_session(&store, SessionSignal::Active, 6000).unwrap(),
+            SessionOutcome::StillAway
+        );
+        assert_eq!(
+            log.on_shell_focus(&store, &focus("code", "t", 1, 6500))
+                .unwrap(),
+            FocusOutcome::Ignored
+        );
+        assert!(matches!(
+            log.on_session(&store, SessionSignal::Unlocked, 7000)
+                .unwrap(),
+            SessionOutcome::GapClosed { .. }
+        ));
+        assert_eq!(
+            count(&store, "SELECT ended_at FROM events WHERE afk = 1"),
+            7000
+        );
+        assert_no_work_inside(&store, 5000, 7000);
+    }
+
+    #[test]
+    fn idle_then_locked_upgrades_and_active_no_longer_ends_it() {
+        let (store, mut log, _) = log_at(0);
+        log.on_shell_focus(&store, &focus("code", "t", 1, 1000))
+            .unwrap();
+        log.on_session(&store, SessionSignal::Idle, 4000).unwrap();
+        assert_eq!(reason(&store).as_deref(), Some("idle"));
+        let out = log.on_session(&store, SessionSignal::Locked, 5000).unwrap();
+        assert!(matches!(out, SessionOutcome::GapUpgraded { .. }));
+        assert_eq!(reason(&store).as_deref(), Some("locked"));
+        assert_eq!(
+            count(&store, "SELECT count(*) FROM events WHERE afk = 1"),
+            1
+        );
+        assert_eq!(
+            count(&store, "SELECT started_at FROM events WHERE afk = 1"),
+            4000
+        );
+        assert_eq!(
+            log.on_session(&store, SessionSignal::Active, 6000).unwrap(),
+            SessionOutcome::StillAway
+        );
+        assert_eq!(
+            count(&store, "SELECT count(*) FROM events WHERE ended_at IS NULL"),
+            1
+        );
+        log.on_session(&store, SessionSignal::Unlocked, 8000)
+            .unwrap();
+        assert_no_work_inside(&store, 4000, 8000);
+    }
+
+    #[test]
+    fn locked_sleep_wake_stays_away_until_unlocked() {
+        let (store, mut log, _) = log_at(0);
+        log.on_shell_focus(&store, &focus("code", "t", 1, 1000))
+            .unwrap();
+        log.on_session(&store, SessionSignal::Locked, 2000).unwrap();
+        // Sleep under a lock does not downgrade the cause.
+        assert_eq!(
+            log.on_session(&store, SessionSignal::Sleep, 3000).unwrap(),
+            SessionOutcome::Unchanged
+        );
+        assert_eq!(reason(&store).as_deref(), Some("locked"));
+        assert_eq!(
+            log.on_session(&store, SessionSignal::Wake, 90_000).unwrap(),
+            SessionOutcome::StillAway
+        );
+        assert_eq!(
+            log.on_shell_focus(&store, &focus("gdm", "t", 9, 91_000))
+                .unwrap(),
+            FocusOutcome::Ignored
+        );
+        log.on_session(&store, SessionSignal::Unlocked, 95_000)
+            .unwrap();
+        assert_no_work_inside(&store, 2000, 95_000);
+    }
+
+    #[test]
+    fn sleep_wake_without_lock_closes_and_idle_gap_ignores_wake() {
+        let (store, mut log, _) = log_at(0);
+        log.on_shell_focus(&store, &focus("code", "t", 1, 1000))
+            .unwrap();
+        log.on_session(&store, SessionSignal::Sleep, 2000).unwrap();
+        assert_eq!(reason(&store).as_deref(), Some("sleep"));
+        assert!(matches!(
+            log.on_session(&store, SessionSignal::Wake, 9000).unwrap(),
+            SessionOutcome::GapClosed { .. }
+        ));
+        assert_no_work_inside(&store, 2000, 9000);
+        // Sleep gap does not close on Active; idle gap does not close on Wake.
+        log.on_session(&store, SessionSignal::Sleep, 10_000)
+            .unwrap();
+        assert_eq!(
+            log.on_session(&store, SessionSignal::Active, 11_000)
+                .unwrap(),
+            SessionOutcome::StillAway
+        );
+        log.on_session(&store, SessionSignal::Wake, 12_000).unwrap();
+        log.on_session(&store, SessionSignal::Idle, 13_000).unwrap();
+        assert_eq!(
+            log.on_session(&store, SessionSignal::Wake, 14_000).unwrap(),
+            SessionOutcome::StillAway
+        );
+        assert_eq!(
+            log.on_session(&store, SessionSignal::Sleep, 15_000)
+                .unwrap(),
+            SessionOutcome::GapUpgraded { event_id: 4 }
+        );
+    }
+
+    #[test]
+    fn idle_gap_closes_on_unlocked_and_sleep_gap_on_unlocked() {
+        let (store, mut log, _) = log_at(0);
+        log.on_session(&store, SessionSignal::Idle, 100).unwrap();
+        assert!(matches!(
+            log.on_session(&store, SessionSignal::Unlocked, 200)
+                .unwrap(),
+            SessionOutcome::GapClosed { .. }
+        ));
+        log.on_session(&store, SessionSignal::Sleep, 300).unwrap();
+        assert!(matches!(
+            log.on_session(&store, SessionSignal::Unlocked, 400)
+                .unwrap(),
+            SessionOutcome::GapClosed { .. }
+        ));
+    }
+
+    #[test]
+    fn legacy_gap_without_a_reason_closes_on_active() {
+        let (store, mut log, _) = log_at(0);
+        store
+            .conn()
+            .execute(
+                "INSERT INTO events (source, started_at, afk) VALUES ('shell', 10, 1)",
+                [],
+            )
+            .unwrap();
+        assert!(matches!(
+            log.on_session(&store, SessionSignal::Active, 50).unwrap(),
+            SessionOutcome::GapClosed { .. }
+        ));
+    }
+
+    const D: i64 = 1_792_627_200_000; // 2026-10-22T00:00:00Z
+    const H: i64 = 3_600_000;
+
+    fn d22() -> Option<NaiveDate> {
+        NaiveDate::from_ymd_opt(2026, 10, 22)
+    }
+
+    fn raw(
+        store: &Store,
+        source: &str,
+        app: Option<&str>,
+        title: Option<&str>,
+        s: i64,
+        e: Option<i64>,
+    ) {
+        store
+            .conn()
+            .execute(
+                "INSERT INTO events (source, app_id, title, started_at, ended_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![source, app, title, s, e],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn render_day_clips_rows_crossing_midnight_both_ways() {
+        let (store, _, clock) = log_at(D + 30 * H);
+        raw(
+            &store,
+            "shell",
+            Some("code"),
+            Some("a"),
+            D - 2 * H,
+            Some(D + H),
+        );
+        raw(
+            &store,
+            "shell",
+            Some("vim"),
+            Some("b"),
+            D + 23 * H,
+            Some(D + 26 * H),
+        );
+        raw(
+            &store,
+            "shell",
+            Some("old"),
+            Some("c"),
+            D - 5 * H,
+            Some(D - 4 * H),
+        );
+        raw(
+            &store,
+            "shell",
+            Some("next"),
+            Some("d"),
+            D + 24 * H,
+            Some(D + 25 * H),
+        );
+        let out = render_day(&store, d22(), 0, &clock).unwrap();
+        assert_eq!(
+            out,
+            "00:00\u{2013}01:00  code  a\n23:00\u{2013}00:00  vim  b\n"
+        );
+    }
+
+    #[test]
+    fn render_day_open_row_is_clipped_to_now_and_to_day_end() {
+        let (store, _, clock) = log_at(D + 10 * H);
+        raw(&store, "shell", Some("code"), Some("a"), D + 9 * H, None);
+        assert_eq!(
+            render_day(&store, d22(), 0, &clock).unwrap(),
+            "09:00\u{2013}10:00  code  a\n"
+        );
+        clock.set_ms(D + 40 * H);
+        assert_eq!(
+            render_day(&store, d22(), 0, &clock).unwrap(),
+            "09:00\u{2013}00:00  code  a\n"
+        );
+    }
+
+    #[test]
+    fn render_day_labels_manual_unknown_and_never_shows_hidden_titles() {
+        let (store, _, clock) = log_at(D + 20 * H);
+        raw(
+            &store,
+            "manual",
+            None,
+            Some("Standup"),
+            D + H,
+            Some(D + 2 * H),
+        );
+        raw(&store, "shell", None, Some("t"), D + 2 * H, Some(D + 3 * H));
+        raw(
+            &store,
+            "shell",
+            Some("code"),
+            None,
+            D + 3 * H,
+            Some(D + 4 * H),
+        );
+        let out = render_day(&store, d22(), 0, &clock).unwrap();
+        assert_eq!(
+            out,
+            "01:00\u{2013}02:00  Manual  Standup\n02:00\u{2013}03:00  unknown  t\n03:00\u{2013}04:00  code  \n"
+        );
+    }
+
+    #[test]
+    fn render_day_defaults_to_today_in_the_offset() {
+        let (store, _, clock) = log_at(D + 23 * H + 30 * 60_000);
+        raw(
+            &store,
+            "shell",
+            Some("code"),
+            Some("a"),
+            D + H,
+            Some(D + 2 * H),
+        );
+        raw(
+            &store,
+            "shell",
+            Some("vim"),
+            Some("b"),
+            D + 25 * H,
+            Some(D + 26 * H),
+        );
+        // UTC: today is the 22nd.
+        assert_eq!(
+            render_day(&store, None, 0, &clock).unwrap(),
+            "01:00\u{2013}02:00  code  a\n"
+        );
+        // +60 min: it is already the 23rd.
+        assert_eq!(
+            render_day(&store, None, 60, &clock).unwrap(),
+            "02:00\u{2013}03:00  vim  b\n"
+        );
+    }
+
+    #[test]
+    fn render_day_offsets_move_the_day_boundary_and_the_clock_times() {
+        let (store, _, clock) = log_at(D + 48 * H);
+        raw(&store, "shell", Some("a"), Some("x"), D - H, Some(D + H));
+        // -300 min: local day is [D+5h, D+29h).
+        assert_eq!(render_day(&store, d22(), -300, &clock).unwrap(), "",);
+        raw(
+            &store,
+            "shell",
+            Some("b"),
+            Some("y"),
+            D + 6 * H,
+            Some(D + 7 * H),
+        );
+        assert_eq!(
+            render_day(&store, d22(), -300, &clock).unwrap(),
+            "01:00\u{2013}02:00  b  y\n"
+        );
+        // +840 min (UTC+14): local day is [D-14h, D+10h): row a and b show.
+        assert_eq!(
+            render_day(&store, d22(), 840, &clock).unwrap(),
+            "13:00\u{2013}15:00  a  x\n20:00\u{2013}21:00  b  y\n"
+        );
+    }
+
+    #[test]
+    fn render_day_rejects_out_of_range_offsets() {
+        let (store, _, clock) = log_at(D);
+        for m in [24 * 60, -24 * 60, i32::MAX, i32::MIN] {
+            assert!(matches!(
+                render_day(&store, d22(), m, &clock),
+                Err(EventError::Validation("time zone offset out of range"))
+            ));
+        }
+        assert!(render_day(&store, d22(), 23 * 60 + 59, &clock).is_ok());
     }
 }
