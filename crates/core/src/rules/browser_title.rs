@@ -22,6 +22,11 @@ const BROWSER_APPS: &[&str] = &[
 ];
 
 const BROWSER_SUFFIXES: &[&str] = &[
+    // Linux: Firefox and Zen join title parts with an em dash (U+2014).
+    " \u{2014} Mozilla Firefox",
+    " \u{2014} Mozilla Firefox Private Browsing",
+    " \u{2014} Zen Browser",
+    " \u{2014} Zen",
     " - Google Chrome",
     " - Microsoft Edge",
     " - Mozilla Firefox",
@@ -58,7 +63,10 @@ pub fn sanitize_title_pattern(app: &str, title: &str, max_len: usize) -> String 
             let remainder = trimmed_end[..cut].trim();
             // A window titled only " - Google Chrome" is the browser itself, so match that.
             pattern = if remainder.is_empty() {
-                suffix.trim_start_matches([' ', '-']).trim().to_string()
+                suffix
+                    .trim_start_matches([' ', '-', '\u{2014}'])
+                    .trim()
+                    .to_string()
             } else {
                 remainder.to_string()
             };
@@ -162,6 +170,71 @@ mod tests {
             sanitize_title_pattern("chrome", &title, 80).chars().count(),
             80
         );
+    }
+
+    // Linux window-title suffixes, one test per suffix. Sources (cited in the
+    // S4 task-3 report): Firefox joins title parts with " — " and its brand is
+    // "Mozilla Firefox"; Zen keeps Firefox's join and brands itself
+    // "Zen Browser"; Chromium, Brave and Chrome use "$1 - <brand>".
+
+    fn linux(app: &str, title: &str) -> String {
+        sanitize_title_pattern(app, title, 80)
+    }
+
+    #[test]
+    fn strips_firefox_em_dash_suffix() {
+        assert_eq!(linux("firefox", "Gmail — Mozilla Firefox"), "Gmail");
+    }
+
+    #[test]
+    fn strips_firefox_hyphen_suffix() {
+        assert_eq!(
+            linux("org.mozilla.firefox", "Gmail - Mozilla Firefox"),
+            "Gmail"
+        );
+    }
+
+    #[test]
+    fn strips_firefox_private_em_dash_suffix() {
+        assert_eq!(
+            linux("firefox", "Gmail — Mozilla Firefox Private Browsing"),
+            "Gmail"
+        );
+    }
+
+    #[test]
+    fn strips_zen_browser_em_dash_suffix() {
+        assert_eq!(linux("app.zen_browser.zen", "Gmail — Zen Browser"), "Gmail");
+    }
+
+    #[test]
+    fn strips_zen_em_dash_suffix() {
+        assert_eq!(linux("zen", "Gmail — Zen"), "Gmail");
+    }
+
+    #[test]
+    fn strips_chromium_suffix() {
+        assert_eq!(linux("chromium", "Gmail - Chromium"), "Gmail");
+    }
+
+    #[test]
+    fn strips_brave_suffix() {
+        assert_eq!(linux("brave-browser", "Gmail - Brave"), "Gmail");
+    }
+
+    #[test]
+    fn strips_google_chrome_suffix() {
+        assert_eq!(linux("google-chrome", "Gmail - Google Chrome"), "Gmail");
+    }
+
+    #[test]
+    fn em_dash_suffix_alone_keeps_the_brand() {
+        assert_eq!(linux("firefox", " — Mozilla Firefox"), "Mozilla Firefox");
+    }
+
+    #[test]
+    fn em_dash_suffix_is_not_stripped_for_non_browsers() {
+        assert_eq!(linux("code", "notes — Zen"), "notes — Zen");
     }
 
     #[test]
