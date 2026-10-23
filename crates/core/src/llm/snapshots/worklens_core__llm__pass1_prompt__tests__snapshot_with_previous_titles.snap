@@ -1,0 +1,5 @@
+---
+source: crates/core/src/llm/pass1_prompt.rs
+expression: user
+---
+"SESSION CONTEXT\n- Session start (UTC): 21:56\n- Batch date (UTC): 2023-11-14\n- This is batch 2 of the session.\n- Screenshots in this batch: 3.\n\nSCREENSHOT LIST (one JSON object per line: frame index, UTC capture time, foreground app, window title)\n{\"frame\":0,\"timestamp\":\"22:13:20\",\"app\":\"Editor\",\"window\":\"main.rs\"}\n{\"frame\":1,\"timestamp\":\"22:14:20\",\"app\":\"Browser\",\"window\":\"Docs\"}\n{\"frame\":2,\"timestamp\":\"22:15:20\",\"app\":\"unknown\",\"window\":\"Terminal\"}\n\nThe images that follow are in exactly the same order as the list above.\nDescribe what was being worked on, group it into tasks, and use the listed frame indices in fromFrame/toFrame.\nOnly describe what is visible in this batch. Other batches cover the rest of the session.\nOngoing work from earlier batches may continue here; use the same task title if it clearly continues one of these:\nTask titles so far: [\"Fix login redirect\",\"Write status report\"]\n"

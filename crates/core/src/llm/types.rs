@@ -8,9 +8,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 pub struct LlmTask {
     pub title: Option<String>,
     pub category: Option<String>,
-    #[serde(deserialize_with = "null_as_default")]
+    #[serde(deserialize_with = "strings_lenient")]
     pub apps: Vec<String>,
-    #[serde(deserialize_with = "null_as_default")]
+    #[serde(deserialize_with = "strings_lenient")]
     pub details: Vec<String>,
     pub from_frame: Option<i32>,
     pub to_frame: Option<i32>,
@@ -79,12 +79,9 @@ pub struct LlmCompletion {
     pub usage: LlmUsage,
 }
 
-fn null_as_default<'de, D, T>(d: D) -> Result<T, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Default + Deserialize<'de>,
-{
-    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
+fn strings_lenient<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    let raw = Option::<Vec<Option<String>>>::deserialize(d)?;
+    Ok(raw.unwrap_or_default().into_iter().flatten().collect())
 }
 
 fn tasks_lenient<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<LlmTask>, D::Error> {
