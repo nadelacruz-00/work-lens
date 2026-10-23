@@ -12,6 +12,6 @@ pub mod protocol;
 #[cfg(feature = "test-util")]
 pub mod testing;
 
-pub use client::{BusTarget, GnomeConfig, GnomePlatform, LinkStatus};
+pub use client::{BusTarget, DEFAULT_RELINK_INTERVAL, GnomeConfig, GnomePlatform, LinkStatus};
 pub use keystore::SecretServiceKeystore;
 pub use pair_file::{default_pair_file, default_pair_file_from_env, ensure_pair_file};

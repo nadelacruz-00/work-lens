@@ -83,16 +83,15 @@ pub fn run(args: Probe) -> Result<(), Failure> {
     if args.interval_ms == 0 {
         return Err(fail(2, "the interval must be positive"));
     }
-    let config = GnomeConfig {
-        pair_file: match args.pair_file {
+    let config = GnomeConfig::new(
+        match args.pair_file {
             Some(p) => p,
             None => worklens_platform_linux_gnome::default_pair_file_from_env()
                 .ok_or_else(|| fail(2, "cannot find the pair file: set HOME or XDG_DATA_HOME"))?,
         },
-        bus: args
-            .bus_address
+        args.bus_address
             .map_or(BusTarget::Session, BusTarget::Address),
-    };
+    );
     ensure_private_dir(&out)?;
     let cfg = ProbeConfig {
         duration,

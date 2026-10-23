@@ -559,6 +559,11 @@ impl FakeExtension {
         lock(&self.state).failures.push_back((method, failure));
     }
 
+    /// Holds every later `Pair` reply this long (`None`: reply at once).
+    pub fn set_pair_delay(&self, delay: Option<Duration>) {
+        lock(&self.state).opts.pair_delay = delay;
+    }
+
     /// What `PickWindow` returns.
     pub fn set_pick_result(&self, wm_class: &str) {
         lock(&self.state).pick_result = wm_class.to_owned();

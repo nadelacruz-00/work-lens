@@ -44,10 +44,17 @@ impl Env {
     }
 
     fn config(&self) -> GnomeConfig {
-        GnomeConfig {
-            pair_file: self.pair.clone(),
-            bus: BusTarget::Address(self.bus.address().to_owned()),
-        }
+        GnomeConfig::new(
+            self.pair.clone(),
+            BusTarget::Address(self.bus.address().to_owned()),
+        )
+    }
+
+    /// Like [`Self::connect`], with a short on-demand relink interval.
+    async fn connect_with_interval(&self, interval: Duration) -> GnomePlatform {
+        let mut config = self.config();
+        config.relink_interval = interval;
+        GnomePlatform::connect(config).await.unwrap()
     }
 
     fn opts(&self) -> FakeOptions {
@@ -737,24 +744,55 @@ async fn transient_get_info_failure_is_retried_by_the_next_pick() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn on_demand_relink_is_rate_limited_to_once_per_5_s() {
+async fn on_demand_relink_is_rate_limited_to_once_per_interval() {
     let env = env_or_skip!();
     let fake = env.fake().await;
     for _ in 0..3 {
         fake.fail_next("Pair", FakeFailure::AccessDenied);
     }
-    let p = env.connect().await;
+    let interval = Duration::from_millis(1_000);
+    let p = env.connect_with_interval(interval).await;
     let req = CaptureRequest::default();
 
-    // First capture retries (and fails again); the next ones within 5 s do not.
+    // First capture retries (and fails again); the next ones within the
+    // interval do not.
     assert_eq!(p.capture_focused(req).await, Err(CaptureError::NotPaired));
     assert_eq!(fake.count("Pair"), 2);
     assert_eq!(p.capture_focused(req).await, Err(CaptureError::NotPaired));
     assert_eq!(p.pick_window().await, Err(CaptureError::NotPaired));
     assert_eq!(fake.count("Pair"), 2);
 
-    tokio::time::sleep(Duration::from_millis(5_100)).await;
+    tokio::time::sleep(interval + Duration::from_millis(100)).await;
     assert_eq!(p.capture_focused(req).await, Err(CaptureError::NotPaired));
     assert_eq!(fake.count("Pair"), 3);
     assert_eq!(fake.count("CaptureFocused"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_capture_cancelled_mid_relink_leaves_the_link_retryable() {
+    let env = env_or_skip!();
+    let fake = env.fake().await;
+    fake.fail_next("GetInfo", FakeFailure::BadArgs);
+    let interval = Duration::from_millis(100);
+    let p = env.connect_with_interval(interval).await;
+    assert_eq!(p.status(), LinkStatus::NotPaired);
+    assert_eq!(fake.count("Pair"), 0);
+
+    // The capture relinks on demand, and is dropped while Pair is pending
+    // (a consumer bounding capture latency with a timeout).
+    fake.set_pair_delay(Some(Duration::from_millis(1_000)));
+    let bounded = tokio::time::timeout(
+        Duration::from_millis(300),
+        p.capture_focused(CaptureRequest::default()),
+    )
+    .await;
+    assert!(bounded.is_err(), "capture finished early: {bounded:?}");
+    assert_eq!(fake.count("Pair"), 1);
+
+    // A later capture relinks again and succeeds.
+    fake.set_pair_delay(None);
+    tokio::time::sleep(interval + Duration::from_millis(50)).await;
+    assert!(p.capture_focused(CaptureRequest::default()).await.is_ok());
+    assert_eq!(fake.count("Pair"), 2);
+    assert_eq!(p.status(), LinkStatus::Paired);
 }

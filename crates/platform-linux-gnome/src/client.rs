@@ -36,8 +36,8 @@ use crate::protocol::{
 
 /// Longer than the extension's 30 s window-pick timeout.
 const METHOD_TIMEOUT: Duration = Duration::from_secs(40);
-/// At most one on-demand relink (from a capture or pick) per interval.
-const RETRY_INTERVAL: Duration = Duration::from_secs(5);
+/// Production rate limit of on-demand relinks (from a capture or pick).
+pub const DEFAULT_RELINK_INTERVAL: Duration = Duration::from_secs(5);
 /// Events buffered for a slow (or not yet attached) consumer.
 const QUEUE: usize = 256;
 
@@ -50,22 +50,32 @@ pub enum BusTarget {
     Address(String),
 }
 
-/// Where the pair file lives and which bus to use.
+/// Where the pair file lives, which bus to use and how often a capture or
+/// pick may relink after a transient failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GnomeConfig {
     pub pair_file: PathBuf,
     pub bus: BusTarget,
+    /// At most one on-demand relink (from a capture or pick) per interval.
+    /// Production uses [`DEFAULT_RELINK_INTERVAL`]; tests shorten it.
+    pub relink_interval: Duration,
 }
 
 impl GnomeConfig {
+    /// `pair_file` on `bus`, with the production relink interval.
+    pub fn new(pair_file: PathBuf, bus: BusTarget) -> Self {
+        Self {
+            pair_file,
+            bus,
+            relink_interval: DEFAULT_RELINK_INTERVAL,
+        }
+    }
+
     /// Production: the session bus and the default pair file
     /// (`$XDG_DATA_HOME` or `~/.local/share` + `gnome-shell/worklens/pair`).
     /// `None` when neither `XDG_DATA_HOME` nor `HOME` is usable.
     pub fn session_default() -> Option<Self> {
-        Some(Self {
-            pair_file: default_pair_file_from_env()?,
-            bus: BusTarget::Session,
-        })
+        Some(Self::new(default_pair_file_from_env()?, BusTarget::Session))
     }
 }
 
@@ -113,6 +123,7 @@ struct Shared {
     conn: Connection,
     dbus: zbus::fdo::DBusProxy<'static>,
     pair_file: PathBuf,
+    relink_interval: Duration,
     state: Mutex<State>,
     /// Serialises (re)pairing; held across `GetInfo`/`Pair` so captures wait
     /// for a pairing in progress instead of failing.
@@ -189,6 +200,7 @@ impl GnomePlatform {
             conn,
             dbus,
             pair_file: config.pair_file,
+            relink_interval: config.relink_interval,
             state: Mutex::new(State {
                 status: LinkStatus::ExtensionGone,
                 owner: None,
@@ -455,7 +467,9 @@ impl Shared {
         let due = st.status == LinkStatus::NotPaired
             && st.transient
             && st.owner.is_some()
-            && st.last_retry.is_none_or(|t| t.elapsed() >= RETRY_INTERVAL);
+            && st
+                .last_retry
+                .is_none_or(|t| t.elapsed() >= self.relink_interval);
         if due {
             st.last_retry = Some(Instant::now());
         }
@@ -513,8 +527,16 @@ impl Shared {
         self.relink_locked().await;
     }
 
-    /// [`Self::relink`]; the caller holds the relink lock.
+    /// [`Self::relink`]; the caller holds the relink lock. Cancel-safe: if
+    /// the future is dropped before the link settles, the link is left
+    /// NotPaired and transient so a later capture or pick relinks again.
     async fn relink_locked(&self) {
+        let guard = Unsettled(Some(self));
+        self.relink_steps().await;
+        guard.disarm();
+    }
+
+    async fn relink_steps(&self) {
         let Some(owner) = self.verified_owner().await else {
             self.set_gone();
             return;
@@ -605,8 +627,10 @@ impl Shared {
 
     /// After `AccessDenied`: re-verify the owner and pair again.
     async fn repair(&self) -> Result<Session, CaptureError> {
-        let _guard = self.relink.lock().await;
+        let _lock = self.relink.lock().await;
+        let guard = Unsettled(Some(self));
         let Some(owner) = self.verified_owner().await else {
+            guard.disarm();
             self.set_gone();
             return Err(CaptureError::ExtensionGone);
         };
@@ -614,7 +638,20 @@ impl Shared {
             self.set_present(owner.clone());
         }
         self.pair(&owner).await;
+        guard.disarm();
         self.session_now()
+    }
+
+    /// A relink or re-pair was cancelled before the link settled.
+    fn set_unsettled(&self) {
+        let mut st = lock(&self.state);
+        // Without a verified owner there is nothing to retry; owner changes
+        // relink from the supervisor.
+        if st.owner.is_some() {
+            st.status = LinkStatus::NotPaired;
+            st.token = None;
+            st.transient = true;
+        }
     }
 
     /// Runs a token-bearing call; on `AccessDenied`, re-pairs once and
@@ -633,6 +670,28 @@ impl Shared {
                 f(session).await
             }
             other => other,
+        }
+    }
+}
+
+/// Armed while a relink or re-pair awaits the bus. Dropped armed (the
+/// caller's future was cancelled mid-call), it marks the link transient so
+/// `take_retry` fires again instead of leaving it NotPaired for good.
+struct Unsettled<'a>(Option<&'a Shared>);
+
+impl Unsettled<'_> {
+    /// The link settled (Paired, too old, refused, gone or a transient
+    /// failure already recorded): nothing to undo.
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Unsettled<'_> {
+    fn drop(&mut self) {
+        if let Some(shared) = self.0.take() {
+            tracing::warn!("WorkLens link check cancelled; it will be retried");
+            shared.set_unsettled();
         }
     }
 }
@@ -768,6 +827,13 @@ mod tests {
     use super::*;
     use LinkStatus::{ExtensionGone, ExtensionTooOld, NotPaired, Paired};
     use OwnerAction::{Gone, Ignore, Relink};
+
+    #[test]
+    fn the_production_relink_interval_is_5_s() {
+        assert_eq!(DEFAULT_RELINK_INTERVAL, Duration::from_secs(5));
+        let c = GnomeConfig::new(PathBuf::from("/p"), BusTarget::Session);
+        assert_eq!(c.relink_interval, Duration::from_secs(5));
+    }
 
     #[test]
     fn worklens_name_changes() {
