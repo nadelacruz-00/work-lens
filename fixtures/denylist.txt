@@ -1,5 +1,7 @@
 # Leak guard for committed fixtures (design doc D10).
-# One entry per line: sha256 of the lowercased, whitespace-collapsed phrase.
+# Digests stop casual reading only: anyone who guesses a name can confirm it
+# by hashing it, so treat this file as obfuscation, not secrecy.
+# One entry per line: sha256 of the phrase's lowercased words joined by single spaces (max 4 words).
 # Never write a real client name, host or person here in plain text.
 # Add entries with:  worklens denylist-hash "Client Name"   (prints the line)
 #
