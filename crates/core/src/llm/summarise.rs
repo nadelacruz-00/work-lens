@@ -87,7 +87,7 @@ impl Default for RetryPolicy {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct BatchInput {
     pub batch_id: i64,
     pub frames: Vec<Pass1Frame>,
@@ -96,6 +96,22 @@ pub struct BatchInput {
     pub model: String,
     pub fallback_models: Vec<String>,
     pub never_include: Vec<String>,
+}
+
+/// Written out field by field so a future byte-carrying field cannot leak
+/// into logs through a derive; frames print `jpeg_len`, not their bytes.
+impl std::fmt::Debug for BatchInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BatchInput")
+            .field("batch_id", &self.batch_id)
+            .field("frames", &self.frames)
+            .field("context", &self.context)
+            .field("batch_end_ms", &self.batch_end_ms)
+            .field("model", &self.model)
+            .field("fallback_models", &self.fallback_models)
+            .field("never_include", &self.never_include)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -846,6 +862,19 @@ mod tests {
             BatchFailure::Permanent(LlmError::Refusal).into_error(),
             LlmError::Refusal
         );
+    }
+
+    #[test]
+    fn batch_input_debug_shows_jpeg_length_not_bytes() {
+        let mut inp = input();
+        inp.frames[0].jpeg = vec![0xAB; 9];
+        let out = format!("{inp:?}");
+        assert!(
+            out.contains("jpeg_len: 9") && out.contains("jpeg_len: 3"),
+            "{out}"
+        );
+        assert!(!out.contains("171"), "{out}");
+        assert!(out.contains("batch_id: 7") && out.contains("model: \"m-main\""));
     }
 
     #[tokio::test]

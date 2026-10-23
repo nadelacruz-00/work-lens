@@ -11,13 +11,27 @@ const SYSTEM_PROMPT: &str = include_str!("prompts/pass1.md");
 pub const MAX_PREVIOUS_TITLES: usize = 10;
 
 /// One captured frame of a batch; `index` is 0-based within the batch.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Pass1Frame {
     pub index: u32,
     pub captured_at_ms: Millis,
     pub jpeg: Vec<u8>,
     pub app: String,
     pub window: String,
+}
+
+/// Shows the JPEG length, never the bytes, so logging a frame (or a
+/// [`super::BatchInput`]) cannot dump image data.
+impl std::fmt::Debug for Pass1Frame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Pass1Frame")
+            .field("index", &self.index)
+            .field("captured_at_ms", &self.captured_at_ms)
+            .field("jpeg_len", &self.jpeg.len())
+            .field("app", &self.app)
+            .field("window", &self.window)
+            .finish()
+    }
 }
 
 /// Session-level context for one batch.
@@ -239,6 +253,16 @@ mod tests {
         assert_eq!(list[8], "Task 10");
         assert_eq!(list[9], evil);
         assert!(!list.contains(&"Task 0".to_string()) && !list.contains(&"Task 1".to_string()));
+    }
+
+    #[test]
+    fn debug_shows_jpeg_length_not_bytes() {
+        let mut f = frame(4, 0, "code", "w");
+        f.jpeg = vec![0xAB; 7];
+        let out = format!("{f:?}");
+        assert!(out.contains("jpeg_len: 7"), "{out}");
+        assert!(!out.contains("171"), "{out}");
+        assert!(out.contains("index: 4") && out.contains("app: \"code\""));
     }
 
     #[test]
