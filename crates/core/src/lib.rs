@@ -3,8 +3,11 @@
 use std::future::Future;
 use std::pin::Pin;
 
+pub mod anonymise;
 pub mod capture;
+pub mod fixtures;
 pub mod format;
+pub mod import_v1;
 pub mod leak;
 pub mod llm;
 pub mod rules;

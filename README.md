@@ -52,6 +52,23 @@ cargo run -p worklens-cli -- denylist-hash "Client Name"
 
 and append the printed line to `fixtures/denylist.txt`. Phrases may have at most 4 words; add several shorter entries for longer names. Digests deter casual reading but a guessed name can still be confirmed by hashing it.
 
+## Exporting V1 days
+
+Tests run against "fixture days": JSON files describing one day of sessions, frames, tasks and events. Real days come from the V1 (Windows) database, so raw exports never leave `fixtures/private/` (gitignored); only anonymised copies are committed to `fixtures/days/`.
+
+1. Copy V1's database to this machine. V1 keeps it at `%APPDATA%\WorkLens\worklens.db` (the Roaming application-data folder, `AppPaths.cs`). Close V1 first so the copy is consistent.
+2. Find the session ids of the day you want (they are the `id` column of the `sessions` table; all sessions must start on the same local day).
+3. Run `import-v1` twice, once raw and once anonymised:
+
+```sh
+cargo run -p worklens-cli -- import-v1 --db worklens.db --session 12 --session 13 --out fixtures/private/2026-03-02.json
+cargo run -p worklens-cli -- import-v1 --db worklens.db --session 12 --session 13 --out fixtures/days/2026-03-02.json --anonymise --seed 1
+```
+
+Without `--anonymise` the output path must lie inside a directory named `private`; otherwise the command exits with status 2. The anonymiser replaces titles, window titles, details, overviews and project names with the same number of fake words, app names with `app-<word>`, and URLs with `https://<word>.example/` plus fake path segments. Timestamps, counts, costs and order are unchanged, and categories outside the standard list become `Other`. The same seed gives the same output.
+
+Before committing an anonymised day, add the real client and project names to the denylist so the leak guard catches anything the anonymiser missed. Add entries with spaces: `worklens denylist-hash "acme corp"` matches both "Acme Corp" and `acme-corp`, but an entry written with a joiner (`acme-corp`) does not match the spaced form "Acme Corp".
+
 ## Before you push
 
 `tools/pre-push.sh` runs the leak-guard test and the format check. Install it as a git hook (optional, not installed automatically):

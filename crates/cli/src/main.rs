@@ -1,5 +1,7 @@
 use clap::Parser;
 
+mod import_v1;
+
 /// WorkLens command-line tools.
 #[derive(Debug, Parser)]
 #[command(name = "worklens", version, about, arg_required_else_help = true)]
@@ -16,6 +18,8 @@ enum Command {
         #[arg(required = true, num_args = 1..)]
         phrase: Vec<String>,
     },
+    /// Export V1 sessions as a fixture day (raw into `fixtures/private/`, or anonymised).
+    ImportV1(import_v1::ImportV1),
 }
 
 fn main() {
@@ -27,6 +31,12 @@ fn main() {
                     eprintln!("worklens: {err}");
                     std::process::exit(2);
                 }
+            }
+        }
+        Some(Command::ImportV1(args)) => {
+            if let Err(f) = import_v1::run(args) {
+                eprintln!("worklens: {}", f.message);
+                std::process::exit(f.code);
             }
         }
         None => {}
