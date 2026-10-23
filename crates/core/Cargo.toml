@@ -21,6 +21,9 @@ tokio = { version = "1", features = ["time", "sync", "rt"], optional = true }
 tracing = "0.1.44"
 
 [dev-dependencies]
+# Self dev-dependency: `cargo test -p worklens-core` builds core with its
+# `tokio` and `test-util` features, so the capture policy tests always run.
+worklens-core = { path = ".", features = ["tokio", "test-util"] }
 insta = { version = "1.49.0", features = ["json", "yaml"] }
 tempfile.workspace = true
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread"] }
