@@ -1,7 +1,7 @@
 import {describe, it, assert} from './harness.js';
 import {
     focusPayload, idleTransition, idleThresholdMs, infoJson, lockState, lockTransition, shouldEmitFocus,
-    TITLE_DEBOUNCE_MS, pairAnnouncements,
+    TITLE_DEBOUNCE_MS, pairAnnouncements, captureLogLine,
 } from '../lib/signals.js';
 
 describe('focusPayload', () => {
@@ -167,5 +167,13 @@ describe('pairAnnouncements', () => {
             for (const idle of [false, true])
                 assert.equal(pairAnnouncements({locked, idle}).signals.length, 2);
         }
+    });
+});
+
+describe('captureLogLine', () => {
+    it('reports size and whole milliseconds only', () => {
+        assert.equal(captureLogLine(12345, 23456), 'WorkLens: capture 12345 B in 23 ms');
+        assert.equal(captureLogLine(1, 499), 'WorkLens: capture 1 B in 0 ms');
+        assert.equal(captureLogLine(1, 500), 'WorkLens: capture 1 B in 1 ms');
     });
 });

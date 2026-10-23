@@ -12,7 +12,7 @@ import {
 } from './lib/policy.js';
 import {
     focusPayload, shouldEmitFocus, idleTransition, idleThresholdMs, infoJson, lockState, lockTransition,
-    pairAnnouncements, TITLE_DEBOUNCE_MS,
+    pairAnnouncements, TITLE_DEBOUNCE_MS, captureLogLine,
 } from './lib/signals.js';
 import {INTERFACE_XML} from './lib/dbus-interface.js';
 import {WorkLensService} from './lib/dbus-service.js';
@@ -157,7 +157,7 @@ export default class WorkLensExtension extends Extension {
         try {
             const started = GLib.get_monotonic_time();
             const jpeg = await captureWindowJpeg(win, {includeCursor, scalePercent: scale, quality});
-            console.debug(`WorkLens: capture ${jpeg.length} B in ${(GLib.get_monotonic_time() - started) / 1000} ms`);
+            console.log(captureLogLine(jpeg.length, GLib.get_monotonic_time() - started));
             return {ok: true, value: jpeg};
         } catch (e) {
             console.warn(`WorkLens: capture failed: ${e.message}`);

@@ -101,3 +101,15 @@ export function pairAnnouncements({locked, idle}) {
         focus: !locked,
     };
 }
+
+/**
+ * The journal line for one capture: size and duration only, never a title or
+ * class. Logged with console.log (shown by default in
+ * `journalctl /usr/bin/gnome-shell`) so the live check can read capture cost.
+ *
+ * @param {number} bytes JPEG size
+ * @param {number} micros duration in microseconds (GLib monotonic time)
+ */
+export function captureLogLine(bytes, micros) {
+    return `WorkLens: capture ${bytes} B in ${Math.round(micros / 1000)} ms`;
+}
