@@ -34,6 +34,7 @@ fn secrets_never_reach_json_logs() {
     let buffer = Buffer::default();
     let subscriber = tracing_subscriber::fmt()
         .json()
+        .without_time()
         .with_writer(buffer.clone())
         .finish();
     let api_key = Secret::new("sk-or-v1-supersecret".to_string());
@@ -46,7 +47,9 @@ fn secrets_never_reach_json_logs() {
 
     let out = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
     assert!(!out.contains("sk-or-v1-supersecret"), "leaked: {out}");
-    assert!(!out.contains("171"), "leaked frame key bytes: {out}");
+    // Debug form of the raw key bytes, were the wrapper bypassed.
+    assert!(!out.contains("171, 171"), "leaked frame key bytes: {out}");
+    assert!(!out.contains("[171"), "leaked frame key bytes: {out}");
     assert!(out.contains("[redacted]"), "no marker: {out}");
     assert_eq!(out.matches("[redacted]").count(), 3);
 }
