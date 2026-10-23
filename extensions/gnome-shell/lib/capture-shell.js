@@ -1,6 +1,8 @@
-// Focused-window capture (spec T19 / eng review D5): GNOME's own window-capture
-// path. Callers decide *whether* to capture (lib/policy.js capturePlan); this
-// file only turns a Meta.Window into JPEG bytes.
+// Focused-window capture through GNOME's own window-capture path (the
+// compositor actor's texture, composited by Shell.Screenshot), so no portal
+// or permission dialog is involved. Callers decide *whether* to capture
+// (lib/policy.js capturePlan); this file only turns a Meta.Window into JPEG
+// bytes.
 import Gio from 'gi://Gio';
 import Shell from 'gi://Shell';
 
@@ -33,7 +35,7 @@ export async function captureWindowJpeg(window, {includeCursor, scalePercent, qu
     const stream = Gio.MemoryOutputStream.new_resizable();
     let pixbuf;
     try {
-        // Spec call shape: (texture, x, y, w, h, scale, cursor, cx, cy, cursorScale, stream).
+        // Call shape: (texture, x, y, w, h, scale, cursor, cx, cy, cursorScale, stream).
         // ASSUMPTION: cursor_scale 1 with the hotspot and position in texture pixels.
         pixbuf = await Shell.Screenshot.composite_to_stream(
             texture, 0, 0, -1, -1, bufferScale,

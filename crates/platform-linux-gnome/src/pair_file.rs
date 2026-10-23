@@ -1,4 +1,4 @@
-//! The pair file: the only place the pairing token lives (T23). The app
+//! The pair file: the only place the pairing token lives. The app
 //! creates it; the extension reads it on every `Pair` call. Directory 0700,
 //! file 0600, 32 random bytes hex-encoded (64 ASCII characters, no newline).
 //! The token is never logged.

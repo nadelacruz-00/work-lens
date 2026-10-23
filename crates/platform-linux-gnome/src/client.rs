@@ -1,6 +1,6 @@
 //! `GnomePlatform`: the WorkLens extension's D-Bus client.
 //!
-//! Lifecycle (spec F5): on connect, and whenever the extension's name
+//! Lifecycle: on connect, and whenever the extension's name
 //! reappears, the client checks that the WorkLens name and `org.gnome.Shell`
 //! have the same owner (token-theft guard), asks `GetInfo` for the interface
 //! version, ensures the pair file and sends `Pair(token)`. Every token-bearing

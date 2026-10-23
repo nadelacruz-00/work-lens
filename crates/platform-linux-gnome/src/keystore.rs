@@ -132,7 +132,7 @@ mod tests {
     use worklens_platform::ensure_frame_key;
 
     #[test]
-    fn attributes_match_the_spec() {
+    fn attributes_name_the_app_and_the_item() {
         assert_eq!(
             attributes(SecretItem::FrameKey),
             [
