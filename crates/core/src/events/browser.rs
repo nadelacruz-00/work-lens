@@ -17,6 +17,9 @@ use crate::time::Millis;
 pub const STALE_MS: Millis = 10 * 60_000;
 /// Stored URLs are cut to this many bytes (on a char boundary).
 pub const MAX_URL_BYTES: usize = 2048;
+/// Events dated more than this after the clock's now are "future-dated":
+/// stored as point rows, never used for row bounds or by the gate.
+pub const MAX_FUTURE_MS: Millis = 100;
 
 /// What the extension saw.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,12 +47,18 @@ impl BrowserEvent {
     pub fn is_stale(&self, now_ms: Millis) -> bool {
         now_ms.saturating_sub(self.ts_ms) > STALE_MS
     }
+
+    /// Dated more than [`MAX_FUTURE_MS`] after `now_ms`.
+    pub fn is_future(&self, now_ms: Millis) -> bool {
+        self.ts_ms > now_ms.saturating_add(MAX_FUTURE_MS)
+    }
 }
 
 /// What an [`EventLog::on_browser`] call did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BrowserOutcome {
-    /// An approved focus event was written. `for_gate` is false when stale.
+    /// An approved focus event was written. `for_gate` is false when stale or
+    /// future-dated.
     Stored { event_id: i64, for_gate: bool },
     /// The same (profile, title, url, ts) is already stored: nothing written.
     Duplicate { event_id: i64 },
@@ -108,13 +117,21 @@ impl EventLog {
     /// * Unapproved token → [`BrowserOutcome::PairingRequest`]; nothing stored.
     /// * Approved focus → a `source = 'browser'` row from `ts_ms`, open until
     ///   the profile's next focus or blur; the profile's previous open row ends
-    ///   at `ts_ms`. A focus older than that open row (reordered delivery) is
-    ///   stored as a point row and leaves the open row alone. Re-delivery of the
-    ///   same (profile, title, url, ts) is [`BrowserOutcome::Duplicate`].
+    ///   at `ts_ms`. Re-delivery of the same (profile, title, url, ts) is
+    ///   [`BrowserOutcome::Duplicate`].
     /// * Approved blur → not stored; ends the profile's open row.
     ///
-    /// Staleness (older than [`STALE_MS`] at the clock's now) only clears
-    /// `for_gate`; stale events are still stored (ruling R2).
+    /// Only an in-order event bounds rows. An event is out of order when it is
+    /// future-dated (more than [`MAX_FUTURE_MS`] past the clock) or when one of
+    /// the profile's span rows starts or ends after it (reordered or late
+    /// delivery). An out-of-order focus is stored as a point row
+    /// (`ended_at = started_at`) and an out-of-order blur closes nothing, so a
+    /// skewed or late event can never leave a row open indefinitely. Point
+    /// rows are ignored when ordering, so one future-dated event does not make
+    /// later in-order events look late.
+    ///
+    /// Stale (older than [`STALE_MS`]) and future-dated events clear
+    /// `for_gate`; both are still stored (ruling R2).
     pub fn on_browser(
         &mut self,
         store: &Store,
@@ -129,7 +146,18 @@ impl EventLog {
                 profile: profile.to_owned(),
             });
         }
-        let for_gate = !ev.is_stale(self.clock.now_ms());
+        let now = self.clock.now_ms();
+        let future = ev.is_future(now);
+        let for_gate = !ev.is_stale(now) && !future;
+        // The latest edge (start, or end once closed) of the profile's span rows.
+        let latest_edge: Option<Millis> = store.conn().query_row(
+            "SELECT max(coalesce(ended_at, started_at)) FROM events
+             WHERE source = 'browser' AND profile = ?1
+               AND (ended_at IS NULL OR ended_at > started_at)",
+            params![profile],
+            |r| r.get(0),
+        )?;
+        let in_order = !future && latest_edge.is_none_or(|edge| ev.ts_ms >= edge);
         let open: Option<(i64, Millis)> = store
             .conn()
             .query_row(
@@ -140,8 +168,8 @@ impl EventLog {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        // Only an event at or after the open row's start may end it.
-        let ends_open = open.filter(|&(_, started)| ev.ts_ms >= started);
+        // Only an in-order event may end the open row.
+        let ends_open = open.filter(|_| in_order);
 
         match ev.kind {
             BrowserKind::Blur => {
@@ -180,8 +208,8 @@ impl EventLog {
                         params![ev.ts_ms, id],
                     )?;
                 }
-                // Reordered (older than the open row): a point row.
-                let ended_at = (open.is_some() && ends_open.is_none()).then_some(ev.ts_ms);
+                // Out of order: a point row.
+                let ended_at = (!in_order).then_some(ev.ts_ms);
                 tx.execute(
                     "INSERT INTO events (source, profile, url, title, started_at, ended_at)
                      VALUES ('browser', ?1, ?2, ?3, ?4, ?5)",
@@ -483,7 +511,9 @@ mod tests {
 
     #[test]
     fn focus_and_blur_bound_the_profiles_open_row() {
-        let (store, mut log, _) = setup();
+        let (store, mut log, clock) = setup();
+        // Every event below has already happened (none is future-dated).
+        clock.set_ms(NOW + 5_000);
         let a = stored_id(
             &log.on_browser(&store, &focus("Work", "A", "", NOW))
                 .unwrap(),
@@ -537,6 +567,83 @@ mod tests {
         // A blur older than the open row does not end it before its start.
         log.on_browser(&store, &blur("Work", NOW - 1)).unwrap();
         assert_eq!(row(&store, open).5, None);
+    }
+
+    fn open_rows(store: &Store) -> i64 {
+        count(
+            store,
+            "SELECT count(*) FROM events WHERE source = 'browser' AND ended_at IS NULL",
+        )
+    }
+
+    #[test]
+    fn future_dated_focus_is_a_point_row_that_never_reaches_the_gate() {
+        let (store, mut log, clock) = setup();
+        let a = stored_id(
+            &log.on_browser(&store, &focus("Work", "A", "", NOW))
+                .unwrap(),
+        );
+        // Dated 30 s ahead of the clock: stored as a point, not for the gate.
+        let f = log
+            .on_browser(&store, &focus("Work", "Future", "", NOW + 30_000))
+            .unwrap();
+        assert!(!f.for_gate(), "{f:?}");
+        let fr = row(&store, stored_id(&f));
+        assert_eq!((fr.4, fr.5), (NOW + 30_000, Some(NOW + 30_000)));
+        assert_eq!(row(&store, a).5, None, "the open row is untouched");
+        // Within the 100 ms tolerance is not future.
+        let near = log
+            .on_browser(&store, &focus("Work", "Near", "", NOW + 100))
+            .unwrap();
+        assert!(near.for_gate(), "{near:?}");
+        assert_eq!(row(&store, a).5, Some(NOW + 100));
+        let near_id = stored_id(&near);
+        // The future point row does not make later normal events "late".
+        clock.set_ms(NOW + 1_000);
+        let b = stored_id(
+            &log.on_browser(&store, &focus("Work", "B", "", NOW + 1_000))
+                .unwrap(),
+        );
+        assert_eq!(row(&store, near_id).5, Some(NOW + 1_000));
+        assert_eq!(row(&store, b).5, None);
+        // A future blur closes nothing and is not for the gate.
+        let fb = log.on_browser(&store, &blur("Work", NOW + 30_000)).unwrap();
+        assert_eq!(
+            fb,
+            BrowserOutcome::Blur {
+                closed: None,
+                for_gate: false
+            }
+        );
+        // A real blur still ends the open row.
+        clock.set_ms(NOW + 2_000);
+        log.on_browser(&store, &blur("Work", NOW + 2_000)).unwrap();
+        assert_eq!(row(&store, b).5, Some(NOW + 2_000));
+        assert_eq!(open_rows(&store), 0);
+    }
+
+    #[test]
+    fn late_focus_after_a_blur_is_a_point_row_not_an_open_row() {
+        let (store, mut log, clock) = setup();
+        clock.set_ms(NOW + 2_000);
+        let a = stored_id(
+            &log.on_browser(&store, &focus("Work", "A", "", NOW))
+                .unwrap(),
+        );
+        log.on_browser(&store, &blur("Work", NOW + 1_000)).unwrap();
+        assert_eq!(row(&store, a).5, Some(NOW + 1_000));
+        // Dated inside A's span, delivered after the blur.
+        let late = stored_id(
+            &log.on_browser(&store, &focus("Work", "Late", "", NOW + 500))
+                .unwrap(),
+        );
+        let r = row(&store, late);
+        assert_eq!((r.4, r.5), (NOW + 500, Some(NOW + 500)));
+        assert_eq!(open_rows(&store), 0);
+        // Other profiles are unaffected by Work's later rows.
+        log.on_browser(&store, &focus("Other", "O", "", NOW + 500))
+            .unwrap();
+        assert_eq!(open_rows(&store), 1);
     }
 
     #[test]
