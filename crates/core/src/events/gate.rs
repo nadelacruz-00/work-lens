@@ -13,25 +13,38 @@
 //!
 //! Everything runs under the session mutex; the gate never sleeps or polls.
 //!
-//! 1. On every shell focus call [`Gate::decide`]. Act on the answer:
+//! 1. On every shell focus call [`Gate::decide`]. A re-announced identical
+//!    focus (same window id, class, title and hidden state) keeps the current
+//!    state. Act on the answer:
 //!    * [`GateDecision::Allow`] → write the row with
 //!      [`GateDecision::shell_row`] and hand the decision to the capture
-//!      policy (first capture after the settle delay; periodic captures only
-//!      while [`GateDecision::periodic_allowed`]).
+//!      policy (settle capture; periodic captures only while
+//!      [`GateDecision::periodic_allowed`]).
 //!    * [`GateDecision::Deny`] → write the hidden row from `shell_row` (its
 //!      `hidden_reason` is the deny reason, the title is dropped); no capture.
 //!    * [`GateDecision::Wait`] → write nothing yet (`shell_row` is `None`; the
 //!      row keeps the focus timestamp when written later) and arm one timer
 //!      for `until_ms`, owned by the pending focus.
-//! 2. For every browser event, ingest it with `EventLog::on_browser`; when
+//!    * [`GateDecision::NoFocus`] → hand `shell_row` to the log (it closes the
+//!      open row and opens nothing); no capture.
+//! 2. **Settle capture:** when the policy's settle timer fires it re-checks
+//!    [`Gate::current`] under the session lock immediately before capturing
+//!    and captures only on Allow, then calls [`Gate::on_capture`]. Until then
+//!    an Allow can still be revoked (step 3).
+//! 3. For every browser event, ingest it with `EventLog::on_browser`; when
 //!    `BrowserOutcome::for_gate` holds, call [`Gate::on_browser_event`]. A
-//!    `Some(decision)` is a change for the current focus — a pending wait
-//!    resolved to Allow, or `Allow { periodic_allowed: false }` after the
-//!    allowing profile blurred — and is acted on as in step 1 (rows are
-//!    written once per focus; a later change only updates the capture policy).
-//! 3. When the timer fires, call [`Gate::decide`] again with the same focus;
-//!    at or after `until_ms` it never returns `Wait`, so a timer fires at most
-//!    once per focus. A new focus replaces the pending one (cancel its timer).
+//!    `Some(decision)` is a change for the current focus, acted on as in step
+//!    1: a pending wait resolved to Allow (write the row now); a revoked Allow
+//!    (`Deny`, a blur from the allowing profile before the first capture) →
+//!    hide the already written row with `EventLog::hide_shell_row` and cancel
+//!    the settle timer; or `Allow { periodic_allowed: false }` → stop
+//!    periodic captures.
+//! 4. When the wait timer fires, call [`Gate::decide`] again with the same
+//!    focus; at or after `until_ms` it never returns `Wait`, so a timer fires at
+//!    most once per focus. A new focus replaces the pending one (cancel its
+//!    timer).
+//! 5. When the last native host disconnects, call
+//!    [`Gate::on_helper_disconnected`] and act on a returned change as above.
 //!
 //! A periodic tick re-checks [`Gate::periodic_allowed`] under the lock.
 
@@ -55,13 +68,15 @@ const MAX_RECENT: usize = 1024;
 /// The gate's answer for the focused window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GateDecision {
-    /// Capture this window. `periodic_allowed` turns false once the allowing
-    /// profile reports a blur; the first capture may still have been taken.
+    /// Capture this window. `periodic_allowed` turns false when the allowing
+    /// profile blurs after the first capture, or the helper disconnects.
     Allow { periodic_allowed: bool },
     /// Never capture; store the shell row hidden with `reason`.
     Deny { reason: HiddenReason },
     /// No answer yet; decide again at `until_ms` unless an event resolves it.
     Wait { until_ms: Millis },
+    /// No window is focused (desktop/overview): nothing to capture.
+    NoFocus,
 }
 
 impl GateDecision {
@@ -87,6 +102,8 @@ impl GateDecision {
                 ..shell.clone()
             }),
             Self::Wait { .. } => None,
+            // EventLog closes the open row and opens nothing (ruling R1).
+            Self::NoFocus => Some(shell.clone()),
         }
     }
 }
@@ -101,8 +118,11 @@ enum State {
         /// window; `None` for windows that needed no event.
         by: Option<(String, Millis)>,
         periodic: bool,
+        /// The caller reported a capture for this focus ([`Gate::on_capture`]).
+        captured: bool,
     },
     Denied(HiddenReason),
+    NoFocus,
 }
 
 impl State {
@@ -115,6 +135,7 @@ impl State {
                 periodic_allowed: *periodic,
             },
             Self::Denied(reason) => GateDecision::Deny { reason: *reason },
+            Self::NoFocus => GateDecision::NoFocus,
         }
     }
 }
@@ -159,7 +180,10 @@ impl Gate {
     /// browser window without a buffered match is denied at once as
     /// `helper_offline`, otherwise as `no_work_signal` after the wait.
     pub fn decide(&mut self, shell: &ShellFocus, helper_connected: bool) -> GateDecision {
-        let same = self.current.as_ref().is_some_and(|c| c.shell == *shell);
+        let same = self
+            .current
+            .as_ref()
+            .is_some_and(|c| same_focus(&c.shell, shell));
         if !same {
             let class = shell
                 .wm_class
@@ -170,10 +194,13 @@ impl Gate {
                 State::Denied(HiddenReason::SelfApp)
             } else if shell.hidden {
                 State::Denied(shell.hidden_reason.unwrap_or(HiddenReason::HiddenApp))
+            } else if class.is_none() && shell.window_id.is_none() {
+                State::NoFocus
             } else if !class.is_some_and(is_browser) {
                 State::Allowed {
                     by: None,
                     periodic: true,
+                    captured: false,
                 }
             } else {
                 State::Pending {
@@ -206,6 +233,7 @@ impl Gate {
             State::Allowed {
                 by: Some(by),
                 periodic: true,
+                captured: false,
             }
         } else if helper_connected == Some(false) {
             State::Denied(HiddenReason::HelperOffline)
@@ -235,7 +263,7 @@ impl Gate {
         for r in self
             .recent
             .iter()
-            .filter(|r| r.ts_ms >= from && r.arrived_ms <= until_ms)
+            .filter(|r| r.ts_ms >= from && r.ts_ms <= until_ms && r.arrived_ms <= until_ms)
         {
             match latest.iter_mut().find(|l| l.profile == r.profile) {
                 Some(l) if (r.ts_ms, r.seq) > (l.ts_ms, l.seq) => *l = r,
@@ -258,15 +286,21 @@ impl Gate {
     }
 
     /// Feed a fresh, approved event (the caller checks
-    /// `BrowserOutcome::for_gate`; unapproved, profileless and stale events are
+    /// `BrowserOutcome::for_gate`; unapproved, profileless, stale and
+    /// future-dated events — more than `MAX_FUTURE_MS` past the clock — are
     /// ignored here too). Returns the new decision for the current focus when
-    /// it changed: a pending wait resolved to Allow (only if the event arrives
-    /// by `until_ms`), or periodic capture stopped by a blur from the profile
-    /// that allowed the window.
+    /// it changed:
+    /// * a pending wait resolved to Allow (only if the event arrives by
+    ///   `until_ms`);
+    /// * a blur from the profile that allowed the window, before the first
+    ///   capture: the Allow is revoked → `Deny(no_work_signal)` (an in-skew
+    ///   work event can belong to the window the user just left, 4a);
+    /// * the same blur after the first capture: `Allow { periodic_allowed:
+    ///   false }`.
     pub fn on_browser_event(&mut self, ev: &BrowserEvent) -> Option<GateDecision> {
         let now = self.clock.now_ms();
         let profile = ev.profile.trim();
-        if !ev.token_ok || profile.is_empty() || ev.is_stale(now) {
+        if !ev.token_ok || profile.is_empty() || ev.is_stale(now) || ev.is_future(now) {
             return None;
         }
         self.seq += 1;
@@ -292,17 +326,58 @@ impl Gate {
             }
             State::Allowed {
                 by: Some((p, since)),
-                periodic: true,
+                periodic,
+                captured,
             } if ev.kind == BrowserKind::Blur && p == profile && ev.ts_ms >= since => {
-                let c = self.current.as_mut()?;
-                c.state = State::Allowed {
-                    by: Some((p, since)),
-                    periodic: false,
+                let next = if !captured {
+                    State::Denied(HiddenReason::NoWorkSignal)
+                } else if periodic {
+                    State::Allowed {
+                        by: Some((p, since)),
+                        periodic: false,
+                        captured,
+                    }
+                } else {
+                    return None;
                 };
+                let c = self.current.as_mut()?;
+                c.state = next;
                 Some(c.state.decision())
             }
             _ => None,
         }
+    }
+
+    /// The caller took a capture for the current focus (Task 4 calls this
+    /// after the settle capture). From then on a blur from the allowing
+    /// profile only stops periodic capture instead of revoking the Allow.
+    pub fn on_capture(&mut self) {
+        if let Some(Current {
+            state: State::Allowed { captured, .. },
+            ..
+        }) = &mut self.current
+        {
+            *captured = true;
+        }
+    }
+
+    /// Every native host disconnected from the IPC socket. A pending browser
+    /// focus is denied at once as `helper_offline` (no event can arrive); an
+    /// event-allowed browser window keeps its Allow but loses periodic capture
+    /// (no blur could reach us). Non-browser windows are unaffected. Returns
+    /// the changed decision, if any.
+    pub fn on_helper_disconnected(&mut self) -> Option<GateDecision> {
+        let c = self.current.as_mut()?;
+        match &mut c.state {
+            State::Pending { .. } => c.state = State::Denied(HiddenReason::HelperOffline),
+            State::Allowed {
+                by: Some(_),
+                periodic,
+                ..
+            } if *periodic => *periodic = false,
+            _ => return None,
+        }
+        Some(c.state.decision())
     }
 
     /// The decision for the current focus, if any.
@@ -316,11 +391,21 @@ impl Gate {
     }
 }
 
+/// A re-announced focus (same window, class, title and hidden state; the
+/// timestamp may differ) keeps the gate's current state.
+fn same_focus(a: &ShellFocus, b: &ShellFocus) -> bool {
+    a.window_id == b.window_id
+        && a.wm_class == b.wm_class
+        && a.title == b.title
+        && a.hidden == b.hidden
+        && a.hidden_reason == b.hidden_reason
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::events::browser::{BrowserKind, BrowserOutcome};
-    use crate::events::{EventLog, OWN_APP_ID};
+    use crate::events::{EventLog, FocusOutcome, OWN_APP_ID};
     use crate::store::Store;
     use crate::time::FakeClock;
 
@@ -338,6 +423,10 @@ mod tests {
         connected: bool,
         focused: Option<ShellFocus>,
         written: bool,
+        /// The shell row written for the current focus.
+        row_id: Option<i64>,
+        /// Window ids captured at settle time.
+        captures: Vec<Option<u64>>,
         /// (window id, decision) for every decision the session acted on.
         decisions: Vec<(Option<u64>, GateDecision)>,
     }
@@ -354,6 +443,8 @@ mod tests {
                 connected: true,
                 focused: None,
                 written: false,
+                row_id: None,
+                captures: Vec::new(),
                 decisions: Vec::new(),
             }
         }
@@ -363,6 +454,7 @@ mod tests {
             self.clock.set_ms(arrive);
             self.focused = Some(f.clone());
             self.written = false;
+            self.row_id = None;
             let d = self.gate.decide(&f, self.connected);
             self.act(d);
             d
@@ -403,12 +495,40 @@ mod tests {
             let f = self.focused.clone().unwrap();
             self.decisions.push((f.window_id, d));
             if self.written {
+                // A revoked Allow: the row already written must be hidden.
+                if let (GateDecision::Deny { reason }, Some(id)) = (d, self.row_id) {
+                    self.log.hide_shell_row(&self.store, id, reason).unwrap();
+                }
                 return;
             }
             if let Some(row) = d.shell_row(&f) {
-                self.log.on_shell_focus(&self.store, &row).unwrap();
+                let out = self.log.on_shell_focus(&self.store, &row).unwrap();
+                self.row_id = match out {
+                    FocusOutcome::Opened { event_id, .. } | FocusOutcome::Extended { event_id } => {
+                        Some(event_id)
+                    }
+                    _ => None,
+                };
                 self.written = true;
             }
+        }
+
+        /// Task 4's settle timer fired 1.5 s after the focus: under the lock it
+        /// re-checks `gate.current()` and captures only on Allow.
+        fn settle(&mut self) -> bool {
+            let f = self.focused.clone().unwrap();
+            self.clock.set_ms(f.ts_ms + 1_500);
+            if matches!(self.gate.current(), Some(GateDecision::Allow { .. })) {
+                self.gate.on_capture();
+                self.captures.push(f.window_id);
+                true
+            } else {
+                false
+            }
+        }
+
+        fn captures(&self, window: u64) -> usize {
+            self.captures.iter().filter(|w| **w == Some(window)).count()
         }
 
         /// Capture-authorising decisions for a window.
@@ -622,10 +742,13 @@ mod tests {
         // Even if a caller hands it on, the gate ignores it.
         assert_eq!(h.gate.on_browser_event(&ev), None);
         // A shell focus from the same (old) instant, delivered now.
-        h.shell_at(firefox("Gmail", WORK_WIN, old), T0);
-        if matches!(h.decisions.last(), Some((_, GateDecision::Wait { .. }))) {
-            h.expire();
-        }
+        let d = h.shell_at(firefox("Gmail", WORK_WIN, old), T0);
+        assert_eq!(
+            d,
+            GateDecision::Deny {
+                reason: HiddenReason::NoWorkSignal
+            }
+        );
         assert_eq!(h.allows(WORK_WIN), 0, "{:?}", h.decisions);
         h.assert_privacy();
     }
@@ -766,11 +889,12 @@ mod tests {
     }
 
     #[test]
-    fn blur_from_the_allowing_profile_stops_periodic_capture() {
+    fn blur_after_the_first_capture_stops_periodic_capture() {
         let mut h = H::new();
         work_new_tab_allowed(&mut h, T0);
+        assert!(h.settle());
         // A blur from another profile changes nothing.
-        assert_eq!(h.browser(blur_ev("Other", T0 + 1_000), T0 + 1_000), None);
+        assert_eq!(h.browser(blur_ev("Other", T0 + 1_600), T0 + 1_600), None);
         assert!(h.gate.periodic_allowed());
         // A blur older than the allowing event is reordered noise.
         assert_eq!(h.gate.on_browser_event(&blur_ev(WORK, T0 + 79)), None);
@@ -796,6 +920,8 @@ mod tests {
             None
         );
         assert!(!h.gate.periodic_allowed());
+        // The captured work row stays visible.
+        assert_eq!(h.shell_row(T0).0, 0);
         h.assert_privacy();
     }
 
@@ -944,5 +1070,260 @@ mod tests {
     #[test]
     fn generic_browser_ids_fail_closed() {
         assert_fails_closed(&["thorium-browser", "mullvad-browser"]);
+    }
+
+    // ---- fix round 1, item 3: future-dated events ----
+
+    #[test]
+    fn future_dated_event_is_ignored_and_a_later_blur_still_stops_periodic() {
+        let mut h = H::new();
+        h.shell(firefox("New Tab", WORK_WIN, T0));
+        // Dated 30 s ahead, handed straight to the gate: ignored.
+        h.clock.set_ms(T0 + 50);
+        assert_eq!(
+            h.gate
+                .on_browser_event(&focus_ev(WORK, "New Tab", T0 + 30_000)),
+            None
+        );
+        assert_eq!(
+            h.gate.current(),
+            Some(GateDecision::Wait { until_ms: T0 + 500 })
+        );
+        // Through ingest it never reaches the gate either.
+        assert_eq!(
+            h.browser(focus_ev(WORK, "New Tab", T0 + 30_001), T0 + 60),
+            None
+        );
+        // A genuine event allows; a later blur still stops periodic capture.
+        h.browser(focus_ev(WORK, "New Tab", T0 + 80), T0 + 80);
+        assert_eq!(h.allows(WORK_WIN), 1);
+        assert!(h.settle());
+        let d = h.browser(blur_ev(WORK, T0 + 2_000), T0 + 2_000);
+        assert_eq!(
+            d,
+            Some(GateDecision::Allow {
+                periodic_allowed: false
+            })
+        );
+        assert!(!h.gate.periodic_allowed());
+        h.assert_privacy();
+    }
+
+    #[test]
+    fn future_dated_work_event_cannot_outrank_the_work_blur() {
+        let mut h = H::new();
+        h.clock.set_ms(T0 - 2_000);
+        assert_eq!(
+            h.gate
+                .on_browser_event(&focus_ev(WORK, "New Tab", T0 + 30_000)),
+            None
+        );
+        h.shell(firefox("New Tab", PERSONAL_WIN, T0));
+        h.browser(blur_ev(WORK, T0 + 5), T0 + 5);
+        if matches!(h.gate.current(), Some(GateDecision::Wait { .. })) {
+            h.expire();
+        }
+        assert_eq!(h.allows(PERSONAL_WIN), 0, "{:?}", h.decisions);
+        assert_eq!(
+            h.gate.current(),
+            Some(GateDecision::Deny {
+                reason: HiddenReason::NoWorkSignal
+            })
+        );
+        h.assert_privacy();
+    }
+
+    #[test]
+    fn event_dated_after_the_deadline_does_not_match() {
+        let mut h = H::new();
+        h.shell(firefox("Gmail", WORK_WIN, T0));
+        // Within the 100 ms future tolerance on arrival, but dated after until_ms.
+        assert_eq!(h.browser(focus_ev(WORK, "Gmail", T0 + 550), T0 + 480), None);
+        h.expire();
+        assert_eq!(h.allows(WORK_WIN), 0, "{:?}", h.decisions);
+        h.assert_privacy();
+    }
+
+    // ---- item 4: in-skew blur before the first capture revokes the Allow ----
+
+    /// A work "New Tab" window focused at T0 - 300 whose focus event is dated
+    /// T0 - 50 (inside the personal window's skew allowance).
+    fn work_window_with_in_skew_event(h: &mut H, event_arrives: Option<Millis>) {
+        h.shell(firefox("New Tab", WORK_WIN, T0 - 300));
+        if let Some(at) = event_arrives {
+            h.browser(focus_ev(WORK, "New Tab", T0 - 50), at);
+        }
+    }
+
+    fn assert_personal_never_captured(h: &mut H) {
+        assert!(!h.settle(), "settle saw {:?}", h.gate.current());
+        assert_eq!(h.captures(PERSONAL_WIN), 0);
+        assert_eq!(
+            h.gate.current(),
+            Some(GateDecision::Deny {
+                reason: HiddenReason::NoWorkSignal
+            })
+        );
+        assert_eq!(h.shell_row(T0), (1, Some("no_work_signal".into()), None));
+        h.assert_privacy();
+    }
+
+    #[test]
+    fn in_skew_work_event_with_blur_at_120ms_is_revoked_before_settle() {
+        for event_first in [true, false] {
+            let mut h = H::new();
+            if event_first {
+                work_window_with_in_skew_event(&mut h, Some(T0 - 50));
+                h.shell(firefox("New Tab", PERSONAL_WIN, T0));
+            } else {
+                work_window_with_in_skew_event(&mut h, None);
+                h.shell(firefox("New Tab", PERSONAL_WIN, T0));
+                h.browser(focus_ev(WORK, "New Tab", T0 - 50), T0 + 60);
+            }
+            let d = h.browser(blur_ev(WORK, T0 + 120), T0 + 120);
+            assert_eq!(
+                d,
+                Some(GateDecision::Deny {
+                    reason: HiddenReason::NoWorkSignal
+                }),
+                "event_first={event_first}"
+            );
+            assert_personal_never_captured(&mut h);
+        }
+    }
+
+    #[test]
+    fn in_skew_work_event_with_blur_at_5ms_is_never_captured() {
+        for blur_first in [false, true] {
+            let mut h = H::new();
+            work_window_with_in_skew_event(&mut h, Some(T0 - 50));
+            if blur_first {
+                h.browser(blur_ev(WORK, T0 + 5), T0 + 5);
+                h.shell_at(firefox("New Tab", PERSONAL_WIN, T0), T0 + 6);
+                h.expire();
+            } else {
+                h.shell(firefox("New Tab", PERSONAL_WIN, T0));
+                h.browser(blur_ev(WORK, T0 + 5), T0 + 5);
+            }
+            assert_personal_never_captured(&mut h);
+        }
+    }
+
+    // ---- item 5: identical re-announced focus ----
+
+    #[test]
+    fn identical_reannounced_focus_keeps_the_gate_state() {
+        let mut h = H::new();
+        work_new_tab_allowed(&mut h, T0);
+        // Same window, class, title and hidden; only the timestamp differs.
+        assert_eq!(
+            h.shell(firefox("New Tab", WORK_WIN, T0 + 1_000)),
+            GateDecision::Allow {
+                periodic_allowed: true
+            }
+        );
+        h.focused = Some(firefox("New Tab", WORK_WIN, T0));
+        assert!(h.settle());
+        h.browser(blur_ev(WORK, T0 + 2_000), T0 + 2_000);
+        assert_eq!(
+            h.shell(firefox("New Tab", WORK_WIN, T0 + 3_000)),
+            GateDecision::Allow {
+                periodic_allowed: false
+            }
+        );
+        // A pending focus keeps its deadline when re-announced.
+        assert_eq!(
+            h.shell(firefox("Inbox", WORK_WIN, T0 + 5_000)),
+            GateDecision::Wait {
+                until_ms: T0 + 5_500
+            }
+        );
+        assert_eq!(
+            h.shell(firefox("Inbox", WORK_WIN, T0 + 5_200)),
+            GateDecision::Wait {
+                until_ms: T0 + 5_500
+            }
+        );
+        h.assert_privacy();
+    }
+
+    // ---- item 6: helper disconnect and no focus ----
+
+    #[test]
+    fn helper_disconnect_after_allow_stops_periodic_capture() {
+        let mut h = H::new();
+        work_new_tab_allowed(&mut h, T0);
+        assert!(h.settle());
+        assert_eq!(
+            h.gate.on_helper_disconnected(),
+            Some(GateDecision::Allow {
+                periodic_allowed: false
+            })
+        );
+        assert!(!h.gate.periodic_allowed());
+        assert_eq!(h.gate.on_helper_disconnected(), None);
+        h.assert_privacy();
+    }
+
+    #[test]
+    fn helper_disconnect_while_waiting_denies_as_helper_offline() {
+        let mut h = H::new();
+        h.shell(firefox("Gmail", WORK_WIN, T0));
+        h.clock.set_ms(T0 + 100);
+        h.connected = false;
+        let d = h.gate.on_helper_disconnected();
+        assert_eq!(
+            d,
+            Some(GateDecision::Deny {
+                reason: HiddenReason::HelperOffline
+            })
+        );
+        h.act(d.unwrap());
+        assert_eq!(h.shell_row(T0), (1, Some("helper_offline".into()), None));
+        h.assert_privacy();
+    }
+
+    #[test]
+    fn helper_disconnect_leaves_non_browser_windows_alone() {
+        let mut h = H::new();
+        h.shell(win("org.gnome.Terminal", "make", 9, T0));
+        assert_eq!(h.gate.on_helper_disconnected(), None);
+        assert!(h.gate.periodic_allowed());
+        h.assert_privacy();
+    }
+
+    #[test]
+    fn no_focused_window_is_an_explicit_non_capturing_decision() {
+        let mut h = H::new();
+        work_new_tab_allowed(&mut h, T0);
+        let none = ShellFocus {
+            wm_class: None,
+            title: None,
+            window_id: None,
+            hidden: false,
+            hidden_reason: None,
+            ts_ms: T0 + 1_000,
+        };
+        let d = h.shell(none);
+        assert_eq!(d, GateDecision::NoFocus);
+        assert!(!d.periodic_allowed());
+        assert_eq!(
+            h.browser(focus_ev(WORK, "New Tab", T0 + 1_050), T0 + 1_050),
+            None
+        );
+        assert_eq!(h.gate.on_helper_disconnected(), None);
+        assert!(!h.settle());
+        // The work row was closed and nothing opened.
+        let open: i64 = h
+            .store
+            .conn()
+            .query_row(
+                "SELECT count(*) FROM events WHERE source = 'shell' AND ended_at IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(open, 0);
+        h.assert_privacy();
     }
 }

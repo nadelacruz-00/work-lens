@@ -425,6 +425,24 @@ impl EventLog {
         Ok(store.conn().last_insert_rowid())
     }
 
+    /// Hide an already written shell row (the browser gate revoked its
+    /// Allow): set `hidden` and the reason, drop title, URL and app id. Only
+    /// work-time shell rows are touched; returns whether a row changed.
+    pub fn hide_shell_row(
+        &mut self,
+        store: &Store,
+        event_id: i64,
+        reason: HiddenReason,
+    ) -> Result<bool, EventError> {
+        let n = store.conn().execute(
+            "UPDATE events SET hidden = 1, hidden_reason = ?1, title = NULL, url = NULL,
+                    app_id = NULL
+             WHERE id = ?2 AND source = 'shell' AND afk = 0",
+            params![reason.as_str(), event_id],
+        )?;
+        Ok(n > 0)
+    }
+
     /// Close every open event at `at_ms` (never before its own start).
     pub fn close_open(&mut self, store: &Store, at_ms: Millis) -> Result<usize, EventError> {
         Ok(store.conn().execute(
@@ -692,6 +710,54 @@ mod tests {
         assert_eq!(
             (hidden, reason.as_str(), title, app),
             (1, "helper_offline", None, None)
+        );
+        assert_privacy(&store);
+    }
+
+    #[test]
+    fn hide_shell_row_drops_title_and_app_and_keeps_the_row_open() {
+        let (store, mut log, _) = log_at(0);
+        let FocusOutcome::Opened { event_id, .. } = log
+            .on_shell_focus(&store, &focus("firefox", "Bank — Mozilla Firefox", 1, 1000))
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert!(
+            log.hide_shell_row(&store, event_id, HiddenReason::NoWorkSignal)
+                .unwrap()
+        );
+        type Row = (
+            i64,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+        );
+        let r: Row = store
+            .conn()
+            .query_row(
+                "SELECT hidden, hidden_reason, title, app_id, ended_at FROM events WHERE id = ?1",
+                [event_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(r, (1, Some("no_work_signal".into()), None, None, None));
+        assert_privacy(&store);
+        // The hidden focus re-announced extends the hidden row.
+        let mut again = focus("firefox", "Bank — Mozilla Firefox", 1, 2000);
+        again.hidden = true;
+        again.hidden_reason = Some(HiddenReason::NoWorkSignal);
+        assert_eq!(
+            log.on_shell_focus(&store, &again).unwrap(),
+            FocusOutcome::Extended { event_id }
+        );
+        // Manual rows are never touched.
+        let day = DayRange::in_zone(NaiveDate::from_ymd_opt(1970, 1, 1).unwrap(), &Utc);
+        let m = log.add_manual_task(&store, "Standup", 15, &day, 0).unwrap();
+        assert!(
+            !log.hide_shell_row(&store, m, HiddenReason::NoWorkSignal)
+                .unwrap()
         );
         assert_privacy(&store);
     }
