@@ -77,11 +77,7 @@ impl Env {
     async fn connect_paired(&self) -> (GnomePlatform, BoxStream<'static, PlatformEvent>) {
         let p = self.connect().await;
         let mut events = p.events();
-        let initial = drain(&mut events).await;
-        assert!(
-            initial.contains(&PlatformEvent::Link(Link::Paired)),
-            "{initial:?}"
-        );
+        assert_link_then_state_only(drain(&mut events).await);
         (p, events)
     }
 }
@@ -95,6 +91,19 @@ async fn next<T: std::fmt::Debug>(s: &mut BoxStream<'static, T>) -> T {
         .await
         .expect("timed out waiting for a stream item")
         .expect("stream ended")
+}
+
+/// `Link(Paired)`, then the state the fake re-announces by default
+/// (unlocked, active, no focus), in that order.
+fn assert_link_then_state_only(events: Vec<PlatformEvent>) {
+    assert_eq!(
+        events,
+        [
+            PlatformEvent::Link(Link::Paired),
+            PlatformEvent::Session(SessionSignal::Unlocked),
+            PlatformEvent::Session(SessionSignal::Active),
+        ]
+    );
 }
 
 /// Every item until the stream has been quiet for [`QUIET`].
@@ -237,21 +246,15 @@ async fn restart_emits_gone_then_back_and_repairs() {
     assert_eq!(next(&mut events).await, PlatformEvent::ExtensionBack);
     // Back is sent once the link has settled.
     assert_eq!(p.capabilities(), ALL);
-    assert_eq!(next(&mut events).await, PlatformEvent::Link(Link::Paired));
     wait_until("re-paired", || {
         fake.count("Pair") == 2 && fake.bound_sender() == p.unique_name()
     })
     .await;
     wait_until("status paired", || p.status() == LinkStatus::Paired).await;
     assert!(p.capture_focused(CaptureRequest::default()).await.is_ok());
-    // Exactly one Gone/Back pair, then the re-pair's re-announced state; no
-    // further Pair.
-    let rest = drain(&mut events).await;
-    assert!(
-        rest.iter()
-            .all(|e| matches!(e, PlatformEvent::Session(_) | PlatformEvent::Focus(_))),
-        "{rest:?}"
-    );
+    // Exactly one Gone/Back pair, then Link(Paired) and the re-announced
+    // state (in either order); no further Pair.
+    assert_link_then_state_only(drain(&mut events).await);
     assert_eq!(fake.count("Pair"), 2);
 }
 
@@ -440,11 +443,11 @@ async fn squatter_taking_over_never_receives_pair() {
     // The squatter leaves; the queued real extension owns the name again.
     squatter.release_name().await.unwrap();
     assert_eq!(next(&mut events).await, PlatformEvent::ExtensionBack);
-    assert_eq!(next(&mut events).await, PlatformEvent::Link(Link::Paired));
     wait_until("re-paired with the real extension", || {
         p.status() == LinkStatus::Paired && fake.bound_sender() == p.unique_name()
     })
     .await;
+    assert_link_then_state_only(drain(&mut events).await);
     assert!(squatter.calls().is_empty(), "{:?}", squatter.calls());
 }
 
@@ -502,14 +505,17 @@ async fn signals_are_unicast_to_the_paired_client_only() {
     );
 }
 
-/// What pairing re-announces, without the settled link (which races it).
+/// What pairing re-announces, after the settled link (which comes first).
 async fn announced(p: &GnomePlatform) -> Vec<PlatformEvent> {
     let mut events = p.events();
-    let got = drain(&mut events).await;
-    assert!(got.contains(&PlatformEvent::Link(Link::Paired)), "{got:?}");
-    got.into_iter()
-        .filter(|e| !matches!(e, PlatformEvent::Link(_)))
-        .collect()
+    let mut got = drain(&mut events).await;
+    assert_eq!(
+        got.first(),
+        Some(&PlatformEvent::Link(Link::Paired)),
+        "{got:?}"
+    );
+    got.remove(0);
+    got
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -678,19 +684,12 @@ async fn absent_at_start_then_appearing_pairs() {
     assert_eq!(next(&mut events).await, PlatformEvent::ExtensionBack);
     // Back is sent once the link has settled.
     assert_eq!(p.capabilities(), ALL);
-    assert_eq!(next(&mut events).await, PlatformEvent::Link(Link::Paired));
     wait_until("status paired", || p.status() == LinkStatus::Paired).await;
     assert_eq!(fake.bound_sender(), p.unique_name());
     assert!(p.capture_focused(CaptureRequest::default()).await.is_ok());
     // org.gnome.Shell and the WorkLens name appear back to back: one Pair,
-    // and no second Back or Link.
-    let rest = drain(&mut events).await;
-    assert!(
-        !rest
-            .iter()
-            .any(|e| matches!(e, PlatformEvent::ExtensionBack | PlatformEvent::Link(_))),
-        "{rest:?}"
-    );
+    // one Link and no second Back.
+    assert_link_then_state_only(drain(&mut events).await);
     assert_eq!(fake.count("Pair"), 1, "{:?}", fake.calls());
 }
 

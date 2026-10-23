@@ -10,6 +10,7 @@
 //! verified owner are accepted. Subscriptions exist before the first `Pair`,
 //! because the extension re-announces lock/idle/focus right after it.
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -380,10 +381,35 @@ fn owner_action(
 }
 
 /// Turns extension signals from the verified owner into events.
+///
+/// Reads the stream continuously, but dispatches only while no (re)pairing
+/// holds the relink lock: the state the extension re-announces right after
+/// `Pair` then follows the `ExtensionBack`/`Link` events of that pairing, and
+/// is checked against the owner it settled on.
 async fn pump_signals(shared: Arc<Shared>, mut stream: MessageStream) {
-    while let Some(msg) = next_message(&mut stream).await {
-        let Ok(msg) = msg else { continue };
-        shared.dispatch_signal(&msg);
+    let mut pending: VecDeque<Message> = VecDeque::new();
+    loop {
+        if pending.is_empty() {
+            match next_message(&mut stream).await {
+                Some(Ok(msg)) => pending.push_back(msg),
+                Some(Err(_)) => {}
+                None => return,
+            }
+            continue;
+        }
+        tokio::select! {
+            biased;
+            _idle = shared.relink.lock() => {
+                for msg in pending.drain(..) {
+                    shared.dispatch_signal(&msg);
+                }
+            }
+            msg = next_message(&mut stream) => match msg {
+                Some(Ok(msg)) => pending.push_back(msg),
+                Some(Err(_)) => {}
+                None => return,
+            },
+        }
     }
 }
 

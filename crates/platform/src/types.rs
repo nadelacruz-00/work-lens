@@ -63,7 +63,9 @@ pub enum PlatformEvent {
     /// read on receipt are current. A [`PlatformEvent::Link`] follows.
     ExtensionBack,
     /// The settled link changed: on connect, after the helper comes back,
-    /// and whenever a relink or re-pair ends in a different state.
+    /// and whenever a relink or re-pair ends in a different state. It comes
+    /// before the state the helper re-announces on that pairing (session,
+    /// focus), so a consumer may reset its view of that state on receipt.
     Link(LinkStatus),
 }
 
