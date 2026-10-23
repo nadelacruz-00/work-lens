@@ -860,4 +860,89 @@ mod tests {
         assert_eq!(h.allows(WORK_WIN), 1);
         h.assert_privacy();
     }
+
+    // ---- R15: unrecognised browsers fail closed (no event → never Allow) ----
+
+    fn assert_fails_closed(ids: &[&str]) {
+        for (i, id) in ids.iter().enumerate() {
+            let mut h = H::new();
+            let w = 100 + i as u64;
+            let d = h.shell(win(id, "Gmail", w, T0));
+            assert_eq!(d, GateDecision::Wait { until_ms: T0 + 500 }, "{id}");
+            assert_eq!(
+                h.expire(),
+                GateDecision::Deny {
+                    reason: HiddenReason::NoWorkSignal
+                },
+                "{id}"
+            );
+            assert_eq!(h.allows(w), 0, "{id}");
+            assert_eq!(h.shell_row(T0), (1, Some("no_work_signal".into()), None));
+            h.assert_privacy();
+        }
+    }
+
+    #[test]
+    fn firefox_family_fails_closed() {
+        assert_fails_closed(&[
+            "firefox-esr",
+            "org.mozilla.firefox_beta",
+            "firefox-developer-edition",
+        ]);
+    }
+
+    #[test]
+    fn chromium_family_fails_closed() {
+        assert_fails_closed(&["ungoogled-chromium", "com.github.Eloston.UngoogledChromium"]);
+    }
+
+    #[test]
+    fn chrome_family_fails_closed() {
+        assert_fails_closed(&["com.google.Chrome", "google-chrome-beta"]);
+    }
+
+    #[test]
+    fn brave_family_fails_closed() {
+        assert_fails_closed(&["Brave-Origin", "brave-browser-nightly"]);
+    }
+
+    #[test]
+    fn edge_family_fails_closed() {
+        assert_fails_closed(&["microsoft-edge", "microsoft-edge-dev", "com.microsoft.Edge"]);
+    }
+
+    #[test]
+    fn vivaldi_family_fails_closed() {
+        assert_fails_closed(&["vivaldi-stable", "com.vivaldi.Vivaldi"]);
+    }
+
+    #[test]
+    fn opera_family_fails_closed() {
+        assert_fails_closed(&["opera-beta", "com.opera.Opera"]);
+    }
+
+    #[test]
+    fn librewolf_family_fails_closed() {
+        assert_fails_closed(&["librewolf", "io.gitlab.librewolf-community"]);
+    }
+
+    #[test]
+    fn zen_family_fails_closed() {
+        assert_fails_closed(&["zen-twilight", "zen-alpha"]);
+    }
+
+    #[test]
+    fn pwa_windows_fail_closed() {
+        assert_fails_closed(&[
+            "crx_mjoklplbddabcmpepnokjaffbmgbkkgg",
+            "chrome-mjoklplbddabcmpepnokjaffbmgbkkgg-Default",
+            "brave-mjoklplbddabcmpepnokjaffbmgbkkgg-Default",
+            "FFPWA-01HZX8Q4W8K6M2N3P4R5S6T7V8",
+        ]);
+    }
+
+    #[test]
+    fn generic_browser_ids_fail_closed() {
+        assert_fails_closed(&["thorium-browser", "mullvad-browser"]);
+    }
 }

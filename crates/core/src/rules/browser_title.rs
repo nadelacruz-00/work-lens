@@ -19,6 +19,45 @@ const BROWSER_APPS: &[&str] = &[
     "zen",
     "app.zen_browser.zen",
     "google-chrome",
+    // R15 Linux/Flatpak ids.
+    "firefox-esr",
+    "librewolf",
+    "com.google.Chrome",
+    "com.microsoft.Edge",
+    "com.vivaldi.Vivaldi",
+    "io.gitlab.librewolf-community",
+];
+
+/// Lower-case id prefixes that are browsers: Edge, Vivaldi, Zen and Opera
+/// channels, and Chromium (`crx_*`) and Firefox (`FFPWA-*`) PWA windows.
+const BROWSER_PREFIXES: &[&str] = &[
+    "microsoft-edge",
+    "vivaldi",
+    "zen",
+    "opera",
+    "crx_",
+    "ffpwa-",
+];
+
+/// Lower-case fragments that mark an unrecognised id as a browser, so it is
+/// gated rather than waved through (R15: a false positive only costs an
+/// extension check). They also cover `chrome-*-Default` and `brave-*-Default`
+/// PWA windows. The last four go beyond R15: GNOME Web, Falkon, Waterfox and
+/// Floorp.
+const BROWSER_FRAGMENTS: &[&str] = &[
+    "firefox",
+    "chrom",
+    "brave",
+    "vivaldi",
+    "edge",
+    "librewolf",
+    "zen-",
+    "opera",
+    "browser",
+    "epiphany",
+    "falkon",
+    "waterfox",
+    "floorp",
 ];
 
 const BROWSER_SUFFIXES: &[&str] = &[
@@ -38,10 +77,21 @@ const BROWSER_SUFFIXES: &[&str] = &[
     " - Chromium",
 ];
 
-/// True when `app` (process name or app id, case-insensitive, trimmed) is a known browser.
+/// True when `app` (process name, app id or window class; case-insensitive,
+/// trimmed) is or may be a browser. Fails closed: besides the explicit list,
+/// known prefixes and browser-like fragments count, so an unrecognised browser
+/// goes through the browser gate instead of being captured unchecked.
 pub fn is_browser(app: &str) -> bool {
     let app = app.trim();
-    !app.is_empty() && BROWSER_APPS.iter().any(|b| b.eq_ignore_ascii_case(app))
+    if app.is_empty() {
+        return false;
+    }
+    if BROWSER_APPS.iter().any(|b| b.eq_ignore_ascii_case(app)) {
+        return true;
+    }
+    let lower = app.to_ascii_lowercase();
+    BROWSER_PREFIXES.iter().any(|p| lower.starts_with(p))
+        || BROWSER_FRAGMENTS.iter().any(|f| lower.contains(f))
 }
 
 /// Turns a window title into a rule pattern: drops the browser's own suffix (for browsers),
@@ -115,8 +165,96 @@ mod tests {
     }
 
     #[test]
+    fn recognises_linux_and_flatpak_ids_from_the_r15_list() {
+        for id in [
+            "firefox-esr",
+            "librewolf",
+            "chromium-browser",
+            "org.mozilla.firefox",
+            "org.chromium.Chromium",
+            "com.google.Chrome",
+            "com.brave.Browser",
+            "com.microsoft.Edge",
+            "com.vivaldi.Vivaldi",
+            "io.gitlab.librewolf-community",
+            "app.zen_browser.zen",
+        ] {
+            assert!(is_browser(id), "{id}");
+        }
+    }
+
+    #[test]
+    fn recognises_prefix_families() {
+        for id in [
+            "microsoft-edge",
+            "Microsoft-edge-beta",
+            "vivaldi-stable",
+            "vivaldi-snapshot",
+            "zen-twilight",
+            "zen-alpha",
+            "opera",
+            "opera-beta",
+        ] {
+            assert!(is_browser(id), "{id}");
+        }
+    }
+
+    #[test]
+    fn unrecognised_browser_ids_fail_closed_by_substring() {
+        for id in [
+            "firefox-developer-edition",
+            "org.mozilla.firefox_beta",
+            "ungoogled-chromium",
+            "com.github.Eloston.UngoogledChromium",
+            "thorium-browser",
+            "mullvad-browser",
+            "Brave-Origin",
+            "LibreWolf-Nightly",
+            "msedge-dev",
+            "my-zen-build",
+            "com.opera.Opera",
+        ] {
+            assert!(is_browser(id), "{id}");
+        }
+    }
+
+    #[test]
+    fn recognises_other_linux_browsers_beyond_r15() {
+        for id in [
+            "org.gnome.Epiphany",
+            "epiphany",
+            "org.kde.falkon",
+            "net.waterfox.waterfox",
+            "one.ablaze.floorp",
+        ] {
+            assert!(is_browser(id), "{id}");
+        }
+    }
+
+    #[test]
+    fn pwa_window_ids_are_browsers() {
+        for id in [
+            "crx_mjoklplbddabcmpepnokjaffbmgbkkgg",
+            "chrome-mjoklplbddabcmpepnokjaffbmgbkkgg-Default",
+            "brave-mjoklplbddabcmpepnokjaffbmgbkkgg-Default",
+            "FFPWA-01HZX8Q4W8K6M2N3P4R5S6T7V8",
+        ] {
+            assert!(is_browser(id), "{id}");
+        }
+    }
+
+    #[test]
     fn does_not_treat_other_apps_as_browsers() {
-        for n in ["Code", "notepad", "", "   "] {
+        for n in [
+            "Code",
+            "notepad",
+            "",
+            "   ",
+            "org.gnome.Terminal",
+            "org.keepassxc.KeePassXC",
+            "Slack",
+            "org.gnome.Nautilus",
+        ] {
             assert!(!is_browser(n), "{n:?}");
         }
     }
