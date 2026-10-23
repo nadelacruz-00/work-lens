@@ -18,5 +18,6 @@ pub use summarise::RecordingSleeper;
 #[cfg(feature = "tokio")]
 pub use summarise::TokioSleeper;
 pub use summarise::{
-    BatchFailure, BatchInput, BatchOutcome, RetryPolicy, Sleeper, summarise_batch,
+    BatchFailure, BatchInput, BatchOutcome, LlmCallRecord, RetryPolicy, Sleeper, SummariseReport,
+    record_calls, summarise_batch,
 };

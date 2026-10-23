@@ -116,8 +116,24 @@ pub enum BatchFailure {
     /// Deterministic failure: retrying the same batch will not help.
     #[error("batch failed permanently: {0}")]
     Permanent(LlmError),
-    #[error("could not record llm call: {0}")]
-    Store(#[from] StoreError),
+}
+
+fn call_record(
+    clock: &dyn Clock,
+    batch_id: i64,
+    model: &str,
+    usage: &LlmUsage,
+    status: &'static str,
+) -> LlmCallRecord {
+    LlmCallRecord {
+        batch_id,
+        model: model.to_string(),
+        prompt_tokens: usage.prompt_tokens,
+        completion_tokens: usage.completion_tokens,
+        cost_usd: usage.cost_usd,
+        status,
+        created_at: clock.now_ms(),
+    }
 }
 
 fn status_name(err: &LlmError) -> &'static str {
@@ -137,27 +153,44 @@ fn status_name(err: &LlmError) -> &'static str {
     }
 }
 
-fn record_call(
-    store: &Store,
-    clock: &dyn Clock,
-    batch_id: i64,
-    model: &str,
-    usage: &LlmUsage,
-    status: &str,
-) -> Result<(), StoreError> {
-    store.conn().execute(
-        "INSERT INTO llm_calls(kind, batch_id, model, prompt_tokens, completion_tokens, cost_usd, status, created_at)
-         VALUES ('pass1', ?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        rusqlite::params![
-            batch_id,
-            model,
-            usage.prompt_tokens,
-            usage.completion_tokens,
-            usage.cost_usd,
-            status,
-            clock.now_ms()
-        ],
-    )?;
+/// One attempt's audit record; persisted by [`record_calls`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct LlmCallRecord {
+    pub batch_id: i64,
+    pub model: String,
+    pub prompt_tokens: u32,
+    pub completion_tokens: u32,
+    pub cost_usd: Option<f64>,
+    pub status: &'static str,
+    pub created_at: Millis,
+}
+
+/// Outcome of [`summarise_batch`]; `calls` is returned on success and failure.
+#[derive(Debug)]
+pub struct SummariseReport {
+    pub result: Result<BatchOutcome, BatchFailure>,
+    pub calls: Vec<LlmCallRecord>,
+}
+
+/// Persist call records as `llm_calls` rows (`kind = 'pass1'`) in one transaction.
+pub fn record_calls(store: &Store, calls: &[LlmCallRecord]) -> Result<(), StoreError> {
+    let tx = store.conn().unchecked_transaction()?;
+    for c in calls {
+        tx.execute(
+            "INSERT INTO llm_calls(kind, batch_id, model, prompt_tokens, completion_tokens, cost_usd, status, created_at)
+             VALUES ('pass1', ?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            rusqlite::params![
+                c.batch_id,
+                c.model,
+                c.prompt_tokens,
+                c.completion_tokens,
+                c.cost_usd,
+                c.status,
+                c.created_at
+            ],
+        )?;
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -170,11 +203,23 @@ fn record_call(
 /// `llm_calls` row.
 pub async fn summarise_batch(
     client: &dyn LlmClient,
-    store: &Store,
     clock: &dyn Clock,
     sleeper: &dyn Sleeper,
     input: &BatchInput,
     policy: &RetryPolicy,
+) -> SummariseReport {
+    let mut calls = Vec::new();
+    let result = run_attempts(client, clock, sleeper, input, policy, &mut calls).await;
+    SummariseReport { result, calls }
+}
+
+async fn run_attempts(
+    client: &dyn LlmClient,
+    clock: &dyn Clock,
+    sleeper: &dyn Sleeper,
+    input: &BatchInput,
+    policy: &RetryPolicy,
+    calls: &mut Vec<LlmCallRecord>,
 ) -> Result<BatchOutcome, BatchFailure> {
     let (system_prompt, user_text, images) =
         build_pass1(&input.frames, &input.context, &input.never_include);
@@ -204,7 +249,13 @@ pub async fn summarise_batch(
         let err = match client.complete(&req).await {
             Ok(done) => match parse_summary(Some(&done.content)) {
                 Ok(summary) if !summary.tasks.is_empty() => {
-                    record_call(store, clock, input.batch_id, &done.model, &done.usage, "ok")?;
+                    calls.push(call_record(
+                        clock,
+                        input.batch_id,
+                        &done.model,
+                        &done.usage,
+                        "ok",
+                    ));
                     return Ok(BatchOutcome {
                         entries: build(&summary, &batch_frames, input.batch_end_ms),
                         overview: summary.overview,
@@ -213,38 +264,35 @@ pub async fn summarise_batch(
                     });
                 }
                 Ok(_) => {
-                    record_call(
-                        store,
+                    calls.push(call_record(
                         clock,
                         input.batch_id,
                         &done.model,
                         &done.usage,
                         status_name(&LlmError::Empty),
-                    )?;
+                    ));
                     LlmError::Empty
                 }
                 Err(e) => {
-                    record_call(
-                        store,
+                    calls.push(call_record(
                         clock,
                         input.batch_id,
                         &done.model,
                         &done.usage,
                         status_name(&e),
-                    )?;
+                    ));
                     e
                 }
             },
             Err(e) => {
                 let usage = LlmUsage::default();
-                record_call(
-                    store,
+                calls.push(call_record(
                     clock,
                     input.batch_id,
                     &req.model,
                     &usage,
                     status_name(&e),
-                )?;
+                ));
                 e
             }
         };
@@ -343,6 +391,7 @@ mod tests {
 
     struct Run {
         result: Result<BatchOutcome, BatchFailure>,
+        calls: Vec<LlmCallRecord>,
         client: FakeLlmClient,
         sleeper: RecordingSleeper,
         store: Store,
@@ -356,17 +405,12 @@ mod tests {
         let sleeper = RecordingSleeper::new();
         let store = store();
         let clock = FakeClock::new(5_000);
-        let result = summarise_batch(
-            &client,
-            &store,
-            &clock,
-            &sleeper,
-            &input(),
-            &RetryPolicy::default(),
-        )
-        .await;
+        let report =
+            summarise_batch(&client, &clock, &sleeper, &input(), &RetryPolicy::default()).await;
+        record_calls(&store, &report.calls).unwrap();
         Run {
-            result,
+            result: report.result,
+            calls: report.calls,
             client,
             sleeper,
             store,
@@ -625,5 +669,45 @@ mod tests {
     #[tokio::test]
     async fn tokio_sleeper_completes() {
         TokioSleeper.sleep_ms(1).await;
+    }
+
+    #[test]
+    fn summarise_future_is_send() {
+        fn assert_send<T: Send>(_: &T) {}
+        let client = FakeLlmClient::new();
+        let clock = FakeClock::new(0);
+        let sleeper = RecordingSleeper::new();
+        let inp = input();
+        let policy = RetryPolicy::default();
+        let fut = summarise_batch(&client, &clock, &sleeper, &inp, &policy);
+        assert_send(&fut);
+    }
+
+    #[tokio::test]
+    async fn calls_returned_on_failure_and_stamped_per_attempt() {
+        let client = FakeLlmClient::new();
+        client.push_complete(Err(LlmError::Server(503)));
+        client.push_complete(Err(LlmError::Unauthorized));
+        let clock = FakeClock::new(10);
+        let sleeper = RecordingSleeper::new();
+        let report =
+            summarise_batch(&client, &clock, &sleeper, &input(), &RetryPolicy::default()).await;
+        assert!(matches!(report.result, Err(BatchFailure::Stopped(_))));
+        let st: Vec<_> = report.calls.iter().map(|c| c.status).collect();
+        assert_eq!(st, vec!["server", "unauthorized"]);
+        assert!(
+            report
+                .calls
+                .iter()
+                .all(|c| c.batch_id == 7 && c.created_at == 10)
+        );
+    }
+
+    #[tokio::test]
+    async fn run_exposes_calls_matching_rows() {
+        let r = run(vec![Ok(completion(GOOD, Some(0.5)))]).await;
+        assert_eq!(r.calls.len(), 1);
+        assert_eq!(r.calls[0].cost_usd, Some(0.5));
+        assert_eq!(rows(&r.store).len(), 1);
     }
 }
