@@ -39,25 +39,115 @@ fn all_items(draft: &EodDraft) -> impl Iterator<Item = &worklens_core::eod::mode
         .chain(&draft.up_next)
 }
 
-/// Words of 5+ letters, lowercased.
-fn long_words(text: &str) -> Vec<String> {
+const STOP_WORDS: [&str; 10] = [
+    "progress", "next", "done", "today", "tomorrow", "work", "with", "from", "working", "continue",
+];
+
+/// Pending titles of a yesterday reference ("In progress" and "Up next" parts), labels stripped.
+fn pending_titles(yesterday_ref: &str) -> Vec<String> {
+    let mut titles = Vec::new();
+    for part in yesterday_ref.split(';') {
+        let part = part.trim();
+        let Some((label, rest)) = part.split_once(':') else {
+            continue;
+        };
+        let label = label.trim().to_lowercase();
+        if label == "in progress" || label == "up next" {
+            titles.extend(
+                rest.split(',')
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .map(String::from),
+            );
+        }
+    }
+    titles
+}
+
+/// Distinct lowercase words of 4+ letters, minus stop words.
+fn key_words(text: &str) -> std::collections::BTreeSet<String> {
     text.split(|c: char| !c.is_alphabetic())
-        .filter(|w| w.chars().count() >= 5)
+        .filter(|w| w.chars().count() >= 4)
         .map(str::to_lowercase)
+        .filter(|w| !STOP_WORDS.contains(&w.as_str()))
         .collect()
 }
 
-/// The "In progress" and "Up next" parts of a yesterday reference.
-fn pending_part(yesterday_ref: &str) -> String {
-    yesterday_ref
-        .split(';')
-        .map(str::trim)
-        .filter(|p| {
-            let l = p.to_lowercase();
-            l.starts_with("in progress") || l.starts_with("up next")
+/// Pending titles that no Done or In Progress item of `draft` addresses: an item addresses a
+/// title when it shares at least two distinct key words with it (all of them if the title has fewer).
+fn unaddressed_pending(yesterday_ref: &str, draft: &EodDraft) -> Vec<String> {
+    let items: Vec<_> = draft.done.iter().chain(&draft.in_progress).collect();
+    pending_titles(yesterday_ref)
+        .into_iter()
+        .filter(|title| {
+            let words = key_words(title);
+            let needed = words.len().min(2).max(1);
+            !items
+                .iter()
+                .any(|i| key_words(&i.text).intersection(&words).count() >= needed)
         })
-        .collect::<Vec<_>>()
-        .join(" ")
+        .collect()
+}
+
+#[cfg(test)]
+mod rubric_tests {
+    use super::*;
+    use worklens_core::eod::model::EodItem;
+
+    const REF: &str = "Done: Alpha Gadget; In progress: River Fossil Spinach Horizon; Up next: Lemon Lamp Cucumber";
+
+    fn item(text: &str) -> EodItem {
+        EodItem {
+            text: text.into(),
+            project_id: None,
+        }
+    }
+
+    fn draft(done: &[&str], in_progress: &[&str]) -> EodDraft {
+        EodDraft {
+            done: done.iter().map(|t| item(t)).collect(),
+            in_progress: in_progress.iter().map(|t| item(t)).collect(),
+            up_next: vec![],
+        }
+    }
+
+    #[test]
+    fn titles_strip_labels_and_skip_done() {
+        assert_eq!(
+            pending_titles(REF),
+            vec!["River Fossil Spinach Horizon", "Lemon Lamp Cucumber"]
+        );
+    }
+
+    #[test]
+    fn generic_progress_fails() {
+        let d = draft(
+            &["Made progress on several things"],
+            &["Work in progress today"],
+        );
+        assert_eq!(unaddressed_pending(REF, &d).len(), 2);
+    }
+
+    #[test]
+    fn every_title_with_two_words_passes() {
+        let d = draft(
+            &["Reviewed River Fossil findings"],
+            &["Lemon cucumber clean-up"],
+        );
+        assert!(unaddressed_pending(REF, &d).is_empty());
+    }
+
+    #[test]
+    fn one_of_two_titles_fails() {
+        let d = draft(&["Reviewed River Fossil findings"], &[]);
+        assert_eq!(unaddressed_pending(REF, &d), vec!["Lemon Lamp Cucumber"]);
+    }
+
+    #[test]
+    fn single_shared_word_is_not_enough() {
+        let d = draft(&["Reviewed the horizon"], &["Lemon tea break"]);
+        assert_eq!(unaddressed_pending(REF, &d).len(), 2);
+    }
 }
 
 #[tokio::test]
@@ -106,12 +196,13 @@ async fn real_model_meets_rubric() {
 
         // (3) day-c addresses yesterday's pending items.
         if name == "day-c" {
-            let pending = long_words(&pending_part(input.yesterday_ref.as_deref().unwrap_or("")));
-            assert!(!pending.is_empty(), "day-c fixture lost its pending items");
-            let addressed =
-                all_items(&draft).any(|i| long_words(&i.text).iter().any(|w| pending.contains(w)));
-            if !addressed {
-                failures.push("day-c: no item references yesterday's pending items".into());
+            let yref = input.yesterday_ref.as_deref().unwrap_or("");
+            assert!(
+                !pending_titles(yref).is_empty(),
+                "day-c fixture lost its pending items"
+            );
+            for title in unaddressed_pending(yref, &draft) {
+                failures.push(format!("day-c: pending item not addressed: {title}"));
             }
         }
     }
