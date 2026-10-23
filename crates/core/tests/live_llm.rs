@@ -81,7 +81,7 @@ fn unaddressed_pending(yesterday_ref: &str, draft: &EodDraft) -> Vec<String> {
         .into_iter()
         .filter(|title| {
             let words = key_words(title);
-            let needed = words.len().min(2).max(1);
+            let needed = words.len().clamp(1, 2);
             !items
                 .iter()
                 .any(|i| key_words(&i.text).intersection(&words).count() >= needed)
