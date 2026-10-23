@@ -437,6 +437,12 @@ summarised per project), prompt injection (lines 298-301), Section 2 `core::eod:
 - `run_pass2(client, &Pass2Input, model, fallback_models) -> Result<Option<(EodDraft, LlmCompletion)>, LlmError>`:
   no work minutes and no tasks → `Ok(None)` with no client call; strict parse (lenient extraction from Task 4 allowed,
   then exact schema); a `projectId` not in the input becomes `None`; zero items in all three lists → `Empty`.
+Amended after review: (1) minutes come from shell and manual events only, as the union of their intervals per
+project (no double counting); browser events add `top_titles` and, for a browser shell event with no stored project,
+supply the project of the overlapping approved browser event with the largest overlap before rules are tried; they never
+add minutes. (2) `parse_draft` scrubs clock times from every item's text (`\b\d{1,2}[:.]\d{2}(:\d{2})?\s?([AaPp]\.?[Mm]\.?)?\b`
+and the leftover "at"/"@" before it), collapses whitespace, and drops an item that becomes empty; the Client renderer
+(Task 14) still asserts the absence. (3) Tasks in the data block carry `minutes` instead of `startMs`/`endMs`.
 Tests (FakeLlmClient): zero-events fixture → no call; happy fixture → draft parsed; refusal/empty/bad JSON → errors;
 unknown projectId nulled; `insta` snapshots of the prompt for `day-c` (with yesterday ref) and `injected-title`
 (injected text appears only inside a JSON string in the data block; system prompt carries the untrusted-data clause).
