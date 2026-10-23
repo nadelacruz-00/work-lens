@@ -556,33 +556,31 @@ async fn the_byte_cap_counts_the_bytes_held_in_memory() {
     assert_eq!(h.lock().await.frames.memory_frames(), 0);
 }
 
+/// Ruling: the cap spills the oldest UNSENT frames only. An in-flight
+/// batch's frames count towards the cap but are never spilled by it
+/// (spilling them would free nothing: the upload holds its own copy).
 #[tokio::test]
-async fn the_memory_cap_spills_an_older_in_flight_batch_first() {
+async fn the_memory_cap_never_spills_an_in_flight_batch() {
     let hold = Arc::new(Semaphore::new(0));
     let sender = FakeSender::held(hold.clone());
-    sender.push(Err(BatchFailure::Failed(LlmError::Timeout)));
+    sender.push(ok("Write code"));
     let config = FrameConfig {
         memory_cap_frames: 8,
         ..FrameConfig::default()
     };
     let h = harness_with(config, sender.clone(), Some(key())).await;
-    h.accept(8).await; // batch 1 (6 frames) in flight, batch 2 holds 2
-    let mut want = vec!["spilled"; 6];
-    want.extend(["captured"; 2]);
+    h.accept(8).await; // batch 1 (6 frames) in flight, batch 2 holds 2: cap reached
+    let mut want = vec!["captured"; 6];
+    want.extend(["spilled"; 2]);
     assert_eq!(states(&h.frames().await), want);
-    assert_eq!(h.batches().await, vec!["sending", "open"]);
-    assert_eq!(h.lock().await.frames.memory_frames(), 2);
+    assert_eq!(h.batches().await, vec!["sending", "failed"]);
+    assert_eq!(h.lock().await.frames.memory_frames(), 6);
     hold.add_permits(1);
     run_ready().await;
-    assert_eq!(h.batches().await, vec!["failed", "open"]);
-    assert_eq!(states(&h.frames().await), want, "nothing spilled twice");
-    assert_eq!(
-        h.lock().await.frames.take_notices(),
-        vec![FrameNotice::Spilled {
-            batch_id: 1,
-            frames: 6
-        }]
-    );
+    assert_eq!(h.batches().await, vec!["done", "failed"]);
+    let mut want = vec!["uploaded"; 6];
+    want.extend(["spilled"; 2]);
+    assert_eq!(states(&h.frames().await), want);
 }
 
 /// Six frames whose batch failed: spilled at the clock's time then.

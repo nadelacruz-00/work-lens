@@ -23,9 +23,9 @@
 //!   rows become `purged` with no bytes, and [`FrameNotice::FramesLost`]
 //!   records the loss. Plaintext is never written.
 //! * **Memory cap** ([`MEMORY_CAP_FRAMES`] frames or [`MEMORY_CAP_BYTES`]):
-//!   reaching it is a failure; the oldest batch still holding frames in
-//!   memory is spilled (an in-flight batch stays `sending` and its upload
-//!   decides; the open batch becomes `failed`).
+//!   reaching it is a failure. It counts the open batch and in-flight
+//!   uploads but spills only the oldest unsent frames (the open batch
+//!   becomes `failed`); an in-flight batch is never spilled by the cap.
 //! * **Retry / purge / discard / exit:** [`FrameStore::retry_spilled`]
 //!   decrypts spilled blobs straight into an upload (never back into
 //!   memory); [`FrameStore::purge_expired`] purges spills older than 24 h,
@@ -651,44 +651,37 @@ impl FrameStore {
         Ok(n)
     }
 
-    /// Memory cap (300 frames or 96 MB): reaching it is a failure. Spills
-    /// the oldest batch still holding frames in memory until below the cap:
-    /// an in-flight batch keeps `sending` (its upload decides, spec 4d), the
-    /// open batch becomes `failed`.
+    /// Memory cap (300 frames or 96 MB): reaching it is a failure. Counts
+    /// every frame held in memory (open batch and in-flight uploads) but
+    /// spills only the oldest UNSENT frames: the open batch becomes `failed`
+    /// and is spilled. In-flight batches are never spilled by the cap (their
+    /// upload holds its own copy, so spilling would free nothing; the upload
+    /// decides their fate).
     fn enforce_memory_cap(&mut self, store: &Store) -> Result<(), StoreError> {
-        loop {
-            let held = self
-                .open
-                .iter()
-                .flat_map(|o| o.frames.iter())
-                .chain(self.in_flight.values().flat_map(|f| f.frames.iter()));
-            let (frames, bytes) =
-                held.fold((0usize, 0usize), |(n, b), f| (n + 1, b + f.jpeg.len()));
-            if frames < self.config.memory_cap_frames && bytes < self.config.memory_cap_bytes {
-                return Ok(());
-            }
-            tracing::warn!(
-                frames,
-                bytes,
-                "frame memory cap reached; spilling the oldest batch"
-            );
-            let oldest_in_flight = self
-                .in_flight
-                .iter_mut()
-                .find(|(_, f)| !f.frames.is_empty())
-                .map(|(id, f)| (*id, std::mem::take(&mut f.frames)));
-            if let Some((batch_id, frames)) = oldest_in_flight {
-                self.spill(store, batch_id, frames)?;
-            } else if let Some(open) = self.open.take() {
-                if let Some(timer) = open.timer {
-                    timer.abort();
-                }
-                self.fail_batch(store, open.id, "memory cap reached")?;
-                self.spill(store, open.id, open.frames)?;
-            } else {
-                return Ok(());
-            }
+        let held = self
+            .open
+            .iter()
+            .flat_map(|o| o.frames.iter())
+            .chain(self.in_flight.values().flat_map(|f| f.frames.iter()));
+        let (frames, bytes) = held.fold((0usize, 0usize), |(n, b), f| (n + 1, b + f.jpeg.len()));
+        if frames < self.config.memory_cap_frames && bytes < self.config.memory_cap_bytes {
+            return Ok(());
         }
+        let Some(open) = self.open.take() else {
+            return Ok(());
+        };
+        tracing::warn!(
+            frames,
+            bytes,
+            batch_id = open.id,
+            "frame memory cap reached; spilling the unsent batch"
+        );
+        if let Some(timer) = open.timer {
+            timer.abort();
+        }
+        self.fail_batch(store, open.id, "memory cap reached")?;
+        self.spill(store, open.id, open.frames)?;
+        Ok(())
     }
 
     /// Marks `batch_id` failed with `reason`.
