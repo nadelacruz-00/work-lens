@@ -8,6 +8,13 @@ license.workspace = true
 
 [dependencies]
 worklens-platform.workspace = true
+worklens-core.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+oo7 = { version = "0.6", default-features = false, features = ["tokio", "native_crypto"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+tokio = { version = "1.54.1", features = ["macros", "rt"] }
 
 [lints]
 workspace = true

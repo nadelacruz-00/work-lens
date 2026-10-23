@@ -4,7 +4,12 @@
 //! app shows "Degraded" and disables capture when a capability is missing,
 //! instead of failing silently.
 
+pub mod keystore;
 pub mod null;
+
+pub use keystore::{Keystore, KeystoreError, SecretItem, ensure_frame_key};
+#[cfg(any(test, feature = "test-util"))]
+pub use keystore::{MemoryKeystore, UnavailableKeystore};
 
 /// What the current platform backend can do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
