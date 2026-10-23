@@ -541,6 +541,11 @@ impl Shared {
             self.set_gone();
             return;
         };
+        self.link_owner(owner).await;
+    }
+
+    /// A newly verified `owner`: version check, then `Pair`.
+    async fn link_owner(&self, owner: OwnedUniqueName) {
         self.set_present(owner.clone());
         match self
             .call::<wire::GetInfoReply>(&owner, method::GET_INFO, &())
@@ -634,10 +639,13 @@ impl Shared {
             self.set_gone();
             return Err(CaptureError::ExtensionGone);
         };
-        if lock(&self.state).owner.as_ref() != Some(&owner) {
-            self.set_present(owner.clone());
+        if lock(&self.state).owner.as_ref() == Some(&owner) {
+            self.pair(&owner).await;
+        } else {
+            // A different owner than the one last checked (its owner change
+            // not handled yet): its interface version is unknown.
+            self.link_owner(owner).await;
         }
-        self.pair(&owner).await;
         guard.disarm();
         self.session_now()
     }
@@ -827,6 +835,43 @@ mod tests {
     use super::*;
     use LinkStatus::{ExtensionGone, ExtensionTooOld, NotPaired, Paired};
     use OwnerAction::{Gone, Ignore, Relink};
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_repair_that_finds_a_new_owner_checks_its_version_before_pairing() {
+        use crate::testing::{FakeExtension, FakeOptions, PrivateBus};
+        let Some(bus) = PrivateBus::start() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let pair = dir.path().join("worklens/pair");
+        let mut opts = FakeOptions::new(&pair);
+        opts.interface_version = 0;
+        let fake = FakeExtension::start(bus.address(), opts).await.unwrap();
+        let p = GnomePlatform::connect(GnomeConfig::new(
+            pair,
+            BusTarget::Address(bus.address().to_owned()),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(p.status(), ExtensionTooOld { found: 0 });
+        assert_eq!(fake.count("GetInfo"), 1);
+
+        // As if a capture had been denied by an earlier owner and the
+        // supervisor had not yet handled the change to this one.
+        {
+            let mut st = lock(&p.shared.state);
+            st.status = Paired;
+            st.owner = Some(OwnedUniqueName::try_from(":1.999").unwrap());
+            st.token = Some(Arc::new(Secret::new("stale".to_owned())));
+        }
+        let repaired = p.shared.repair().await;
+        assert_eq!(
+            repaired.err(),
+            Some(CaptureError::ExtensionTooOld { need: 1, found: 0 })
+        );
+        assert_eq!(fake.count("GetInfo"), 2);
+        assert_eq!(fake.count("Pair"), 0);
+    }
 
     #[test]
     fn the_production_relink_interval_is_5_s() {
