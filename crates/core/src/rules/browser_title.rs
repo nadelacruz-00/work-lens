@@ -26,38 +26,30 @@ const BROWSER_APPS: &[&str] = &[
     "com.microsoft.Edge",
     "com.vivaldi.Vivaldi",
     "io.gitlab.librewolf-community",
+    // Flathub ids with no separate browser token.
+    "com.github.Eloston.UngoogledChromium",
 ];
 
-/// Lower-case id prefixes that are browsers: Edge, Vivaldi, Zen and Opera
-/// channels, and Chromium (`crx_*`) and Firefox (`FFPWA-*`) PWA windows.
-const BROWSER_PREFIXES: &[&str] = &[
-    "microsoft-edge",
-    "vivaldi",
-    "zen",
-    "opera",
-    "crx_",
-    "ffpwa-",
-];
-
-/// Lower-case fragments that mark an unrecognised id as a browser, so it is
-/// gated rather than waved through (R15: a false positive only costs an
-/// extension check). They also cover `chrome-*-Default` and `brave-*-Default`
-/// PWA windows. The last four go beyond R15: GNOME Web, Falkon, Waterfox and
-/// Floorp.
-const BROWSER_FRAGMENTS: &[&str] = &[
+/// Lower-case whole tokens of an app id (split on `.`, `-`, `_` and
+/// whitespace) that mark it as a browser, so an unrecognised browser is gated
+/// rather than waved through (R15, refined by R17 to whole tokens so
+/// `zenity`, `cooperative` or `FileBrowser` are not browsers).
+const BROWSER_TOKENS: &[&str] = &[
     "firefox",
-    "chrom",
+    "chrome",
+    "chromium",
     "brave",
     "vivaldi",
     "edge",
+    "msedge",
     "librewolf",
-    "zen-",
+    "zen",
     "opera",
     "browser",
-    "epiphany",
-    "falkon",
     "waterfox",
     "floorp",
+    "falkon",
+    "epiphany",
 ];
 
 const BROWSER_SUFFIXES: &[&str] = &[
@@ -79,8 +71,10 @@ const BROWSER_SUFFIXES: &[&str] = &[
 
 /// True when `app` (process name, app id or window class; case-insensitive,
 /// trimmed) is or may be a browser. Fails closed: besides the explicit list,
-/// known prefixes and browser-like fragments count, so an unrecognised browser
-/// goes through the browser gate instead of being captured unchecked.
+/// an id with a browser token ([`BROWSER_TOKENS`]) and a PWA window
+/// (`crx_*`, `chrome-*-Default`, `brave-*-Default`, `FFPWA-*`) count, so an
+/// unrecognised browser goes through the browser gate instead of being
+/// captured unchecked.
 pub fn is_browser(app: &str) -> bool {
     let app = app.trim();
     if app.is_empty() {
@@ -90,8 +84,13 @@ pub fn is_browser(app: &str) -> bool {
         return true;
     }
     let lower = app.to_ascii_lowercase();
-    BROWSER_PREFIXES.iter().any(|p| lower.starts_with(p))
-        || BROWSER_FRAGMENTS.iter().any(|f| lower.contains(f))
+    let pwa = lower.starts_with("crx_")
+        || lower.starts_with("ffpwa-")
+        || ((lower.starts_with("chrome-") || lower.starts_with("brave-"))
+            && lower.ends_with("-default"));
+    pwa || lower
+        .split(|c: char| matches!(c, '.' | '-' | '_') || c.is_whitespace())
+        .any(|t| BROWSER_TOKENS.contains(&t))
 }
 
 /// Turns a window title into a rule pattern: drops the browser's own suffix (for browsers),
@@ -200,7 +199,7 @@ mod tests {
     }
 
     #[test]
-    fn unrecognised_browser_ids_fail_closed_by_substring() {
+    fn unrecognised_browser_ids_fail_closed_by_token() {
         for id in [
             "firefox-developer-edition",
             "org.mozilla.firefox_beta",
@@ -241,6 +240,38 @@ mod tests {
         ] {
             assert!(is_browser(id), "{id}");
         }
+    }
+
+    #[test]
+    fn lookalike_ids_are_not_browsers() {
+        for id in [
+            "zenity",
+            "Zenity",
+            "cooperative",
+            "org.example.Cooperative",
+            "knowledge-base",
+            "org.gnome.FileBrowser",
+            "com.example.Filebrowser",
+            "edgedb",
+            "operator",
+            "chromatic",
+        ] {
+            assert!(!is_browser(id), "{id}");
+        }
+    }
+
+    #[test]
+    fn zen_matches_as_a_whole_token_only() {
+        for id in [
+            "zen",
+            "zen-twilight",
+            "zen-browser",
+            "app.zen_browser.zen",
+            "Zen",
+        ] {
+            assert!(is_browser(id), "{id}");
+        }
+        assert!(!is_browser("zenity"));
     }
 
     #[test]

@@ -1326,4 +1326,31 @@ mod tests {
         assert_eq!(open, 0);
         h.assert_privacy();
     }
+
+    // ---- fix round 2 (R17): lookalike ids are ordinary apps ----
+
+    #[test]
+    fn lookalike_non_browsers_are_allowed_without_an_event() {
+        for (i, id) in [
+            "zenity",
+            "cooperative",
+            "knowledge-base",
+            "org.gnome.FileBrowser",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let mut h = H::new();
+            let w = 200 + i as u64;
+            assert_eq!(
+                h.shell(win(id, "Pick a file", w, T0)),
+                GateDecision::Allow {
+                    periodic_allowed: true
+                },
+                "{id}"
+            );
+            assert_eq!(h.shell_row(T0), (0, None, Some("Pick a file".into())));
+            h.assert_privacy();
+        }
+    }
 }
