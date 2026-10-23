@@ -278,6 +278,10 @@ without it if the provider rejects it, usage parsing incl. `cost`).
   `Refusal`; empty content → `Empty`. Images go as `image_url` data URIs (`data:image/jpeg;base64,…`).
 - `FakeLlmClient` (test-util): a queue of scripted `Result<LlmCompletion, LlmError>` for `complete` and one for
   `key_info`; records every `LlmRequest` it received.
+Amended after review: `key_info` calls OpenRouter's documented `GET {base}/key` (not `/auth/key`); any other 4xx status
+(and an `error.code` below 500 inside a 200 body) maps to a new non-retryable `LlmError::Rejected(u16)`; reqwest stays
+on 0.12 with `rustls-tls` (0.13's `rustls` feature switches to aws-lc-rs, which needs a C/cmake toolchain on the
+Windows and arm runners).
 Tests (wiremock on loopback): request body shape (model, `models` fallback array, json mode, image data URI), each
 status mapping, refusal, usage with and without `cost`, the response_format rejection retry, `key_info` for 200 with
 `limit`, 200 with `limit: null`, 401 and 503. The API key never appears in any `Debug` output of the client or request.
