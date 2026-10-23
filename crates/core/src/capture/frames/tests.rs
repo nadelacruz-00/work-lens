@@ -1102,3 +1102,55 @@ fn defaults_are_the_spec_values() {
     );
     assert_eq!(STOP_CEILING_MS, 60_000);
 }
+
+impl Harness {
+    /// Makes every later write matching `when` (an SQLite trigger) fail.
+    async fn fail_writes(&self, table_event: &str, when: &str) {
+        self.lock()
+            .await
+            .store
+            .conn()
+            .execute_batch(&format!(
+                "CREATE TRIGGER forced_failure BEFORE {table_event} WHEN {when}
+                 BEGIN SELECT RAISE(ABORT, 'forced failure'); END;"
+            ))
+            .unwrap();
+    }
+
+    fn batch_errors(notices: &[FrameNotice]) -> Vec<i64> {
+        notices
+            .iter()
+            .filter_map(|n| match n {
+                FrameNotice::BatchError { batch_id, .. } => Some(*batch_id),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+/// R19: a success is stored in one transaction (frames, batch, tasks); a
+/// task write that fails leaves nothing half-done, and the frames are
+/// spilled rather than dropped.
+#[tokio::test]
+async fn a_failed_task_write_rolls_back_the_success_and_spills_the_frames() {
+    let sender = FakeSender::new();
+    sender.push(ok("Write code"));
+    let h = harness(sender).await;
+    h.fail_writes("INSERT ON tasks", "1").await;
+    h.accept(6).await;
+    assert_eq!(h.batches().await, vec!["failed"], "not done");
+    assert_eq!(
+        states(&h.frames().await),
+        vec!["spilled"; 6],
+        "not uploaded"
+    );
+    assert_eq!(h.i64("SELECT count(*) FROM tasks").await, 0);
+    assert_eq!(
+        h.i64("SELECT count(*) FROM llm_calls WHERE batch_id = 1")
+            .await,
+        1,
+        "the spent call is recorded first, in its own transaction"
+    );
+    let notices = h.lock().await.frames.take_notices();
+    assert_eq!(Harness::batch_errors(&notices), vec![1]);
+}

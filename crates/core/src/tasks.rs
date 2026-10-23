@@ -4,6 +4,8 @@
 //! batch (entries join across batch boundaries), so the table is replaced
 //! per session in one transaction rather than appended to.
 
+use rusqlite::Connection;
+
 use crate::llm::timeline::TimelineEntry;
 use crate::store::{Store, StoreError};
 
@@ -15,9 +17,22 @@ pub fn replace_session_tasks(
     entries: &[TimelineEntry],
 ) -> Result<(), StoreError> {
     let tx = store.conn().unchecked_transaction()?;
-    tx.execute("DELETE FROM tasks WHERE session_id = ?1", [session_id])?;
+    replace_session_tasks_in(&tx, session_id, entries)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// The body of [`replace_session_tasks`] for a caller that already holds a
+/// transaction (pass a `&Transaction`; it derefs to the connection), so the
+/// replace commits or rolls back with the caller's other writes.
+pub(crate) fn replace_session_tasks_in(
+    conn: &Connection,
+    session_id: i64,
+    entries: &[TimelineEntry],
+) -> Result<(), StoreError> {
+    conn.execute("DELETE FROM tasks WHERE session_id = ?1", [session_id])?;
     {
-        let mut insert = tx.prepare(
+        let mut insert = conn.prepare(
             "INSERT INTO tasks(session_id, started_at, ended_at, title, category, apps, details, confidence)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )?;
@@ -34,13 +49,20 @@ pub fn replace_session_tasks(
             ])?;
         }
     }
-    tx.commit()?;
     Ok(())
 }
 
 /// The tasks of `session_id`, ordered by start.
 pub fn session_tasks(store: &Store, session_id: i64) -> Result<Vec<TimelineEntry>, StoreError> {
-    let mut stmt = store.conn().prepare(
+    session_tasks_in(store.conn(), session_id)
+}
+
+/// [`session_tasks`] on a connection or an open transaction.
+pub(crate) fn session_tasks_in(
+    conn: &Connection,
+    session_id: i64,
+) -> Result<Vec<TimelineEntry>, StoreError> {
+    let mut stmt = conn.prepare(
         "SELECT started_at, ended_at, title, category, apps, details, confidence
          FROM tasks WHERE session_id = ?1 ORDER BY started_at, ended_at, id",
     )?;

@@ -89,12 +89,13 @@ use crate::BoxFuture;
 use crate::llm::client::LlmClient;
 use crate::llm::error::LlmError;
 use crate::llm::pass1_prompt::{BatchContext, Pass1Frame};
+use crate::llm::timeline::TimelineEntry;
 use crate::llm::timeline::merge_incremental;
 use crate::llm::{
     BatchFailure, BatchInput, RetryPolicy, Sleeper, SummariseReport, record_calls, summarise_batch,
 };
 use crate::store::{Store, StoreError};
-use crate::tasks::{replace_session_tasks, session_tasks};
+use crate::tasks::{replace_session_tasks_in, session_tasks, session_tasks_in};
 use crate::time::{Clock, Millis};
 
 /// A batch is sent once it holds this many frames ...
@@ -219,6 +220,9 @@ pub enum FrameNotice {
     FramesLost { batch_id: i64, frames: usize },
     /// Unauthorized or out of credits: the session should stop summarising.
     SummarisingStopped { batch_id: i64, error: LlmError },
+    /// A store or build error kept the batch from being sent or its result
+    /// from being stored: the batch is `failed` and its frames spilled.
+    BatchError { batch_id: i64, reason: String },
     /// A capture failed or reached a cap (forwarded from the capture policy).
     Capture { event_id: i64, error: CaptureError },
 }
@@ -810,28 +814,20 @@ impl FrameStore {
         let attempts = i64::try_from(report.calls.len()).unwrap_or(i64::MAX);
         let now = self.clock.now_ms();
         if let Ok(outcome) = report.result {
-            let tx = store.conn().unchecked_transaction()?;
-            tx.execute(
-                "UPDATE frames SET state = 'uploaded', uploaded_at = ?2, bytes_encrypted = NULL
-                 WHERE batch_id = ?1 AND state IN ('captured', 'spilled')",
-                rusqlite::params![batch_id, now],
-            )?;
-            tx.execute(
-                "UPDATE batches SET state = 'done', attempts = attempts + ?2,
-                   closed_at = COALESCE(closed_at, ?3), last_error = NULL
-                 WHERE id = ?1",
-                rusqlite::params![batch_id, attempts, now],
-            )?;
-            tx.commit()?;
-            drop(entry);
-            let session_id: i64 = store.conn().query_row(
-                "SELECT session_id FROM batches WHERE id = ?1",
-                [batch_id],
-                |r| r.get(0),
-            )?;
-            let mut timeline = session_tasks(store, session_id)?;
-            merge_incremental(&mut timeline, outcome.entries);
-            replace_session_tasks(store, session_id, &timeline)?;
+            let frames = entry.map(|e| e.frames).unwrap_or_default();
+            match self.store_success(store, batch_id, attempts, outcome.entries) {
+                // The frames' bytes are dropped here.
+                Ok(()) => drop(frames),
+                Err(e) => {
+                    tracing::error!(batch_id, error = %e, "batch result not stored; spilling");
+                    self.fail_and_spill(
+                        store,
+                        batch_id,
+                        frames,
+                        &format!("result not stored: {e}"),
+                    );
+                }
+            }
         } else if let Err(failure) = report.result {
             // Failed / Stopped -> failed (retried later); Permanent (refusal,
             // empty, rejected, EmptyFrame per R5) -> failed_permanent. Every
@@ -857,6 +853,65 @@ impl FrameStore {
             self.spill(store, batch_id, entry.map(|e| e.frames).unwrap_or_default())?;
         }
         self.sync_pending_since(store)
+    }
+
+    /// R19: one transaction for a successful batch: its frames become
+    /// `uploaded` (blobs deleted), the batch `done`, and the session's tasks
+    /// are re-read, merged with `entries` and replaced. Any error rolls all
+    /// of it back. (`record_calls` ran before, in its own transaction: the
+    /// calls were spent whether or not the result can be stored.)
+    fn store_success(
+        &self,
+        store: &Store,
+        batch_id: i64,
+        attempts: i64,
+        entries: Vec<TimelineEntry>,
+    ) -> Result<(), StoreError> {
+        let now = self.clock.now_ms();
+        let tx = store.conn().unchecked_transaction()?;
+        tx.execute(
+            "UPDATE frames SET state = 'uploaded', uploaded_at = ?2, bytes_encrypted = NULL
+             WHERE batch_id = ?1 AND state IN ('captured', 'spilled')",
+            rusqlite::params![batch_id, now],
+        )?;
+        tx.execute(
+            "UPDATE batches SET state = 'done', attempts = attempts + ?2,
+               closed_at = COALESCE(closed_at, ?3), last_error = NULL
+             WHERE id = ?1",
+            rusqlite::params![batch_id, attempts, now],
+        )?;
+        let session_id: i64 = tx.query_row(
+            "SELECT session_id FROM batches WHERE id = ?1",
+            [batch_id],
+            |r| r.get(0),
+        )?;
+        let mut timeline = session_tasks_in(&tx, session_id)?;
+        merge_incremental(&mut timeline, entries);
+        replace_session_tasks_in(&tx, session_id, &timeline)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// An error kept `batch_id` from being sent or its result from being
+    /// stored: best effort, mark it failed, spill `frames` (never drop them
+    /// silently) and raise [`FrameNotice::BatchError`].
+    fn fail_and_spill(
+        &mut self,
+        store: &Store,
+        batch_id: i64,
+        frames: Vec<MemFrame>,
+        reason: &str,
+    ) {
+        if let Err(e) = self.fail_batch(store, batch_id, reason) {
+            tracing::error!(batch_id, error = %e, "batch not marked failed");
+        }
+        if let Err(e) = self.spill(store, batch_id, frames) {
+            tracing::error!(batch_id, error = %e, "frames not spilled");
+        }
+        self.notices.push(FrameNotice::BatchError {
+            batch_id,
+            reason: reason.to_string(),
+        });
     }
 
     /// Spills `frames` of `batch_id` encrypted (spec 4d: only rows still
