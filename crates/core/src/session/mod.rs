@@ -361,6 +361,9 @@ impl Session {
     /// idle → recording: opens a `sessions` row and a fresh gate, capture
     /// policy and frame store, then replays the last focus.
     pub async fn start(&self) -> Result<(), SessionError> {
+        // Rejected before the keystore is ever asked; checked again under
+        // the lock that applies it.
+        self.shared.lock().await.check(Command::Start)?;
         let key = self.deps.keys.frame_key().await;
         let mut st = self.shared.lock().await;
         st.check(Command::Start)?;
@@ -573,18 +576,27 @@ impl SessionState {
         Ok(())
     }
 
+    /// The sessions row and the phase change together: every store write
+    /// runs in one transaction before any in-memory change, so an error
+    /// leaves the session idle with no row.
     fn start(&mut self, shared: &Shared, key: Option<FrameKey>) -> Result<(), SessionError> {
         let now = self.now();
         let store = &self.storage.store;
-        store.conn().execute(
-            "INSERT INTO sessions(started_at, state) VALUES (?1, 'recording')",
-            [now],
-        )?;
-        let id = store.conn().last_insert_rowid();
-        let mut frames = new_frames(id, &self.deps);
+        let mut frames;
+        let id;
+        {
+            let tx = store.conn().unchecked_transaction()?;
+            tx.execute(
+                "INSERT INTO sessions(started_at, state) VALUES (?1, 'recording')",
+                [now],
+            )?;
+            id = tx.last_insert_rowid();
+            frames = new_frames(id, &self.deps);
+            frames.purge_expired(store)?;
+            tx.commit()?;
+        }
         frames.attach(shared);
         frames.set_frame_key(key);
-        frames.purge_expired(store)?;
         // The previous recording's components are dropped here (their
         // timers abort); Stop already drained its uploads.
         self.storage.frames = frames;
@@ -601,7 +613,16 @@ impl SessionState {
         self.session_id = Some(id);
         self.phase = Phase::Recording;
         tracing::info!(session_id = id, "recording started");
-        self.replay_focus(shared)
+        self.replay_after_transition(shared);
+        Ok(())
+    }
+
+    /// Replays the last focus once a transition has committed; an error is
+    /// logged (the transition stands; the next focus records again).
+    fn replay_after_transition(&mut self, shared: &Shared) {
+        if let Err(e) = self.replay_focus(shared) {
+            tracing::error!(error = %e, "last focus not replayed");
+        }
     }
 
     /// App exit, under the lock: no timer or capture left, open rows
@@ -637,10 +658,17 @@ impl SessionState {
         } else {
             "user"
         };
-        self.write_phase(Phase::Paused, Some(reason))?;
+        // Close the open row, then write the row; if either fails, recording
+        // goes on (the focus is replayed) and the phase stays recording.
+        let committed = self
+            .end_focus(shared)
+            .and_then(|()| Ok(self.write_phase(Phase::Paused, Some(reason))?));
+        if let Err(e) = committed {
+            self.replay_after_transition(shared);
+            return Err(e);
+        }
         self.phase = Phase::Paused;
         self.paused_until = until_ms;
-        self.end_focus(shared)?;
         if let Some(until) = until_ms {
             let delay = u64::try_from(until.saturating_sub(self.now())).unwrap_or(0);
             let token = self.new_token();
@@ -659,7 +687,8 @@ impl SessionState {
         self.paused_until = None;
         self.phase = Phase::Recording;
         tracing::info!("recording resumed");
-        self.replay_focus(shared)
+        self.replay_after_transition(shared);
+        Ok(())
     }
 
     /// The timed pause `token` is over: resume unless it was resumed or

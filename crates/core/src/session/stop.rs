@@ -20,7 +20,9 @@ impl Session {
         &self,
         deps: Pass2Deps,
     ) -> Result<SummaryOutcome, SessionError> {
-        // The keystore is awaited before the lock is taken.
+        // Rejected before the keystore is ever asked; the keystore is
+        // awaited without the lock, then the command is checked again.
+        self.shared.lock().await.check(Command::StopAndSummarize)?;
         let key = self.deps.keys.frame_key().await;
         {
             let mut st = self.shared.lock().await;

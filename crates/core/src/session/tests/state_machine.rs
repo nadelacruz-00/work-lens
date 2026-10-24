@@ -272,3 +272,119 @@ async fn lock_idle_and_sleep_are_recorded_without_changing_the_phase() {
     assert_eq!((status.phase, status.away), (Phase::Recording, None));
     assert_eq!(h.session_row(1).await, ("recording".into(), None, None));
 }
+
+// Fix round 1: atomic transitions, check() before the keystore.
+
+async fn exec(h: &Harness, sql: &str) {
+    h.session
+        .with_store(|s| s.conn().execute_batch(sql).unwrap())
+        .await;
+}
+
+#[tokio::test]
+async fn a_failed_start_leaves_no_sessions_row_and_stays_idle() {
+    let old = T0 - 2 * 86_400_000;
+    let store = Store::open_in_memory().unwrap();
+    store
+        .conn()
+        .execute_batch(&format!(
+            "INSERT INTO events(id, source, app_id, started_at, ended_at)
+               VALUES (1, 'shell', 'code', {old}, {old} + 1000);
+             INSERT INTO frames(event_id, captured_at, dhash, state, spilled_at, bytes_encrypted)
+               VALUES (1, {old}, 0, 'spilled', {old}, x'00');
+             CREATE TRIGGER no_purge BEFORE UPDATE OF state ON frames
+               WHEN NEW.state = 'purged' BEGIN SELECT RAISE(ABORT, 'injected'); END;"
+        ))
+        .unwrap();
+    let h = harness_with(store, |_| {});
+
+    // Start purges spills older than 24 h; the injected failure aborts it.
+    assert!(matches!(
+        h.session.start().await,
+        Err(SessionError::Store(_))
+    ));
+    let status = h.session.status().await;
+    assert_eq!((status.phase, status.session_id), (Phase::Idle, None));
+    assert_eq!(
+        h.i64("SELECT count(*) FROM sessions").await,
+        0,
+        "no row without the phase"
+    );
+
+    exec(&h, "DROP TRIGGER no_purge;").await;
+    h.session.start().await.unwrap();
+    assert_eq!(h.phase().await, Phase::Recording);
+    assert_eq!(h.i64("SELECT count(*) FROM sessions").await, 1);
+}
+
+#[tokio::test]
+async fn a_failed_pause_leaves_the_recording_as_it_was() {
+    let h = harness();
+    h.session.start().await.unwrap();
+    h.focus(win("code", "main.rs", 1, T0)).await;
+
+    // Closing the open row fails.
+    exec(
+        &h,
+        "CREATE TRIGGER no_close BEFORE UPDATE OF ended_at ON events
+           BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+    )
+    .await;
+    assert!(h.session.pause(None).await.is_err());
+    assert_eq!(h.phase().await, Phase::Recording);
+    assert_eq!(h.session_row(1).await, ("recording".into(), None, None));
+    assert_eq!(
+        h.i64("SELECT count(*) FROM events WHERE ended_at IS NULL")
+            .await,
+        1
+    );
+    exec(&h, "DROP TRIGGER no_close;").await;
+    h.advance(1_500).await;
+    assert_eq!(h.capturer.calls(), 1, "capture carries on");
+
+    // Writing the sessions row fails.
+    exec(
+        &h,
+        "CREATE TRIGGER no_pause BEFORE UPDATE OF state ON sessions
+           WHEN NEW.state = 'paused' BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+    )
+    .await;
+    assert!(h.session.pause(None).await.is_err());
+    assert_eq!(h.phase().await, Phase::Recording);
+    assert_eq!(h.session_row(1).await, ("recording".into(), None, None));
+    assert_eq!(
+        h.i64("SELECT count(*) FROM events WHERE ended_at IS NULL")
+            .await,
+        1,
+        "the focused window is still recorded"
+    );
+    h.advance(1_500).await;
+    assert_eq!(h.capturer.calls(), 2, "and still captured");
+}
+
+#[tokio::test]
+async fn a_rejected_start_or_stop_never_waits_for_the_keystore() {
+    let h = harness();
+    let hold = Arc::new(Semaphore::new(0));
+    *h.keys.hold.lock().unwrap() = Some(hold.clone());
+    let quick = std::time::Duration::from_millis(50);
+
+    let stop = tokio::time::timeout(
+        quick,
+        h.session
+            .stop_and_summarize(pass2(Arc::new(FakeLlmClient::new()))),
+    )
+    .await
+    .expect("rejected without awaiting the keystore");
+    assert_eq!(rejected(stop), (Phase::Idle, Command::StopAndSummarize));
+    assert_eq!(h.keys.calls.load(Ordering::SeqCst), 0);
+
+    hold.add_permits(1);
+    h.session.start().await.unwrap();
+    assert_eq!(h.keys.calls.load(Ordering::SeqCst), 1);
+    let again = tokio::time::timeout(quick, h.session.start())
+        .await
+        .expect("rejected without awaiting the keystore");
+    assert_eq!(rejected(again), (Phase::Recording, Command::Start));
+    assert_eq!(h.keys.calls.load(Ordering::SeqCst), 1);
+}
