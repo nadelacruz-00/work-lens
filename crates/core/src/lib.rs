@@ -4,6 +4,7 @@ use std::future::Future;
 use std::pin::Pin;
 
 pub mod anonymise;
+pub mod browser_protocol;
 pub mod capture;
 pub mod eod;
 pub mod events;
