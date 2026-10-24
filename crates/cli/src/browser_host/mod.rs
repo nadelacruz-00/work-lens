@@ -2,8 +2,12 @@
 //! the WorkLens extension. It reads the extension's frames on stdin,
 //! answers `hello` on stdout and relays focus/blur messages to the running
 //! app over `$XDG_RUNTIME_DIR/worklens/events.sock`, buffering up to 1,000
-//! while the app is absent and retrying every 5 s. It never launches the app
-//! and exits when stdin closes. Unix only (see `main.rs`).
+//! while the app is absent and retrying every 5 s. After every (re)connect
+//! it asks the extension to `resync`, and it forwards the app's `resync`.
+//! It notices the app closing the connection (a reader thread per
+//! connection) and reconnects on the next retry, or at once when a write
+//! fails. It never launches the app and exits when stdin closes. Unix only
+//! (see `main.rs`).
 //!
 //! stdout is the native-messaging channel: everything else goes to stderr,
 //! and never a token, a URL query or a frame's content.
@@ -14,13 +18,14 @@ pub mod install;
 
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
+use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use clap::Args;
-use worklens_core::browser_protocol::{self, FrameError, read_native_frame};
+use worklens_core::browser_protocol::{self, FrameError, read_ipc_frame, read_native_frame};
 
 use crate::import_v1::Failure;
 use host::{Connector, Host, HostConfig, HostError};
@@ -53,15 +58,22 @@ struct SocketConnector {
 
 impl Connector for SocketConnector {
     type Stream = UnixStream;
+    type Reader = UnixStream;
 
-    fn connect(&mut self) -> io::Result<UnixStream> {
+    fn connect(&mut self) -> io::Result<(UnixStream, UnixStream)> {
         let path = self
             .path
             .as_ref()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "XDG_RUNTIME_DIR is not set"))?;
         let stream = UnixStream::connect(path)?;
         stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
-        Ok(stream)
+        let reader = stream.try_clone()?;
+        Ok((stream, reader))
+    }
+
+    /// Shuts the socket down so the connection's reader thread ends too.
+    fn close(&mut self, stream: UnixStream) {
+        let _ = stream.shutdown(Shutdown::Both);
     }
 }
 
@@ -96,17 +108,49 @@ fn retry_interval(ms: u64) -> Duration {
     Duration::from_millis(ms.max(1))
 }
 
-/// A frame read by the reader thread, or the end of the stream.
+/// What the reader threads deliver to the loop.
 enum Input {
+    /// A frame from the browser (stdin).
     Frame(Vec<u8>),
+    /// A browser frame over the size limit, skipped.
     Bad(usize),
+    /// stdin ended: the browser is gone.
     End,
+    /// A frame from the app on connection `.0`.
+    App(u64, Vec<u8>),
+    /// The app's connection `.0` ended.
+    AppClosed(u64),
 }
 
-/// The host loop over any stdin/stdout/connector. A reader thread turns
-/// blocking reads into messages; the loop waits at most `retry` for one and
-/// calls [`Host::tick`] on every timeout, so the app is retried while the
-/// browser is quiet. Returns when stdin closes.
+/// Reads the app side of connection `generation` until it ends.
+fn spawn_app_reader<R: Read + Send + 'static>(
+    generation: u64,
+    mut reader: R,
+    tx: mpsc::Sender<Input>,
+) {
+    std::thread::spawn(move || {
+        loop {
+            let input = match read_ipc_frame(&mut reader) {
+                Ok(Some(frame)) => Input::App(generation, frame),
+                // Skipped; the next frame still reads.
+                Err(FrameError::TooLarge(_)) => continue,
+                Ok(None) | Err(FrameError::Io(_) | FrameError::Truncated) => {
+                    Input::AppClosed(generation)
+                }
+            };
+            let end = matches!(input, Input::AppClosed(_));
+            if tx.send(input).is_err() || end {
+                break;
+            }
+        }
+    });
+}
+
+/// The host loop over any stdin/stdout/connector. Reader threads turn
+/// blocking reads (stdin, and the app side of each connection) into
+/// messages; the loop waits at most `retry` for one and calls
+/// [`Host::tick`] on every timeout, so the app is retried while the browser
+/// is quiet. Returns when stdin closes.
 fn serve<R, W, C>(
     mut stdin: R,
     stdout: W,
@@ -120,6 +164,7 @@ where
     C: Connector,
 {
     let (tx, rx) = mpsc::channel();
+    let app_tx = tx.clone();
     std::thread::spawn(move || {
         loop {
             let input = match read_native_frame(&mut stdin) {
@@ -134,27 +179,39 @@ where
         }
     });
     let mut host = Host::new(stdout, connector, cfg);
-    host.tick();
+    let mut result = host.tick();
     // The app is retried every `retry` however busy the browser is: the
     // deadline moves only when a retry runs, never because a frame arrived.
     let mut next_retry = Instant::now() + retry;
     loop {
-        let input = rx.recv_timeout(next_retry.saturating_duration_since(Instant::now()));
-        if Instant::now() >= next_retry {
-            host.tick();
-            next_retry = Instant::now() + retry;
+        // Any call may have opened a connection: read its app side.
+        if let Some((generation, reader)) = host.take_app_reader() {
+            spawn_app_reader(generation, reader, app_tx.clone());
         }
-        let result = match input {
-            Ok(Input::Frame(frame)) => host.handle_frame(&frame),
-            Ok(Input::Bad(len)) => host.handle_oversize(len),
-            Ok(Input::End) | Err(RecvTimeoutError::Disconnected) => return Ok(()),
-            Err(RecvTimeoutError::Timeout) => Ok(()),
-        };
         match result {
             Ok(()) => {}
             Err(e @ HostError::BadFrame(_)) => eprintln!("worklens browser-host: {e}"),
             Err(e) => return Err(e),
         }
+        let input = rx.recv_timeout(next_retry.saturating_duration_since(Instant::now()));
+        if Instant::now() >= next_retry {
+            next_retry = Instant::now() + retry;
+            host.tick()?;
+            if let Some((generation, reader)) = host.take_app_reader() {
+                spawn_app_reader(generation, reader, app_tx.clone());
+            }
+        }
+        result = match input {
+            Ok(Input::Frame(frame)) => host.handle_frame(&frame),
+            Ok(Input::Bad(len)) => host.handle_oversize(len),
+            Ok(Input::App(generation, frame)) => host.handle_app_frame(generation, &frame),
+            Ok(Input::AppClosed(generation)) => {
+                host.app_closed(generation);
+                Ok(())
+            }
+            Ok(Input::End) | Err(RecvTimeoutError::Disconnected) => return Ok(()),
+            Err(RecvTimeoutError::Timeout) => Ok(()),
+        };
     }
 }
 
@@ -261,6 +318,99 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ts_list(&app), [5]);
+    }
+
+    /// The native frames written to the extension.
+    fn ext_frames(out: &[u8]) -> Vec<String> {
+        let mut r = Cursor::new(out.to_vec());
+        let mut v = Vec::new();
+        while let Some(b) = read_native_frame(&mut r).unwrap() {
+            v.push(String::from_utf8(b).unwrap());
+        }
+        v
+    }
+
+    fn ipc(body: &[u8]) -> Vec<u8> {
+        let mut v = Vec::new();
+        worklens_core::browser_protocol::write_ipc_frame(&mut v, body).unwrap();
+        v
+    }
+
+    #[test]
+    fn an_app_resync_read_on_the_connection_reaches_the_extension() {
+        let app = FakeConnector::default();
+        let (to_host, from_app) = mpsc::channel();
+        {
+            let mut a = app.0.borrow_mut();
+            a.up = true;
+            a.readers.push_back(from_app);
+        }
+        let (stdin_tx, stdin_rx) = mpsc::channel::<Vec<u8>>();
+        let feeder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            to_host.send(ipc(br#"{"type":"resync"}"#)).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            drop(stdin_tx);
+            to_host
+        });
+        let mut out = Vec::new();
+        serve(
+            ChannelReader {
+                rx: stdin_rx,
+                pending: Cursor::new(Vec::new()),
+            },
+            &mut out,
+            app.clone(),
+            cfg(),
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        drop(feeder.join().unwrap());
+        assert_eq!(
+            ext_frames(&out),
+            [r#"{"type":"resync"}"#, r#"{"type":"resync"}"#],
+            "one on connect, one forwarded from the app"
+        );
+    }
+
+    #[test]
+    fn the_app_closing_is_noticed_and_the_next_retry_reconnects_without_browser_events() {
+        let app = FakeConnector::default();
+        let (to_host, from_app) = mpsc::channel::<Vec<u8>>();
+        {
+            let mut a = app.0.borrow_mut();
+            a.up = true;
+            a.readers.push_back(from_app);
+        }
+        let (stdin_tx, stdin_rx) = mpsc::channel::<Vec<u8>>();
+        let feeder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            drop(to_host); // the app quit: its side of the socket ends
+            std::thread::sleep(Duration::from_millis(200));
+            drop(stdin_tx);
+        });
+        let mut out = Vec::new();
+        serve(
+            ChannelReader {
+                rx: stdin_rx,
+                pending: Cursor::new(Vec::new()),
+            },
+            &mut out,
+            app.clone(),
+            cfg(),
+            Duration::from_millis(20),
+        )
+        .unwrap();
+        feeder.join().unwrap();
+        assert_eq!(app.0.borrow().connects, 2);
+        assert_eq!(app.0.borrow().closed, [1]);
+        let hellos = app
+            .messages()
+            .iter()
+            .filter(|m| matches!(m, IpcMessage::HostHello { .. }))
+            .count();
+        assert_eq!(hellos, 2);
+        assert_eq!(ext_frames(&out).len(), 2, "a resync per connection");
     }
 
     #[test]

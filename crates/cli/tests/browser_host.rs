@@ -165,7 +165,7 @@ fn flushes_the_buffer_in_order_after_the_app_appears() {
             host_version: env!("CARGO_PKG_VERSION").into(),
             protocol: PROTOCOL,
             browser: "zen".into(),
-            buffered: None,
+            buffered: Some(2),
         }
     );
     for want in [1, 2] {
