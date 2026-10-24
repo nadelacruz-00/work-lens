@@ -29,3 +29,6 @@ fixtures/private/*
 # GNOME Shell extension build output (pack.sh)
 extensions/gnome-shell/dist/
 extensions/gnome-shell/schemas/gschemas.compiled
+
+# Browser extension build output (npm run build, pack.sh)
+extensions/browser/dist/

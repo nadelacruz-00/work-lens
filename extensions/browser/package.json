@@ -1,0 +1,19 @@
+{
+  "name": "worklens-browser-extension",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "build": "tsc --noEmit && node scripts/build.mjs",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "check:id": "node scripts/extension-id.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.1",
+    "jsdom": "29.1.1",
+    "typescript": "7.0.2",
+    "vite": "8.3.5",
+    "vitest": "5.0.5"
+  }
+}
