@@ -92,7 +92,7 @@ const BROWSER_SUFFIXES: &[&str] = &[
 /// True when `app` (process name, app id or window class; case-insensitive,
 /// trimmed) is or may be a browser. Fails closed: besides the explicit list,
 /// an id with a browser token ([`BROWSER_TOKENS`]), a token longer than
-/// `browser` that ends in it (except [`NOT_BROWSER_TOKENS`]) and a PWA window
+/// `browser` that ends in it (except `NOT_BROWSER_TOKENS`) and a PWA window
 /// (`crx_*`, `chrome-*-Default`, `brave-*-Default`, `FFPWA-*`) count, so an
 /// unrecognised browser goes through the browser gate instead of being
 /// captured unchecked.
