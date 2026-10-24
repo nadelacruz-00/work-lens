@@ -131,8 +131,18 @@ describe("the options page", () => {
     expect(document.body.innerHTML).not.toContain(EXPECTED_TOKEN);
   });
 
-  it("explains what Reset pairing is for", async () => {
+  it("explains what Reset pairing is for and that approving replaces the old pairing", async () => {
     await open();
-    expect(document.body.textContent).toMatch(/revoked/i);
+    const text = document.body.textContent ?? "";
+    expect(text).toMatch(/revoked/i);
+    expect(text).toMatch(/replaces the old pairing/i);
+  });
+
+  it("says after a reset that approving replaces the old pairing", async () => {
+    fake.store = { profile: "Work", work: true, token: WORK_TOKEN };
+    await open();
+    document.querySelector<HTMLButtonElement>("#reset")!.click();
+    await vi.waitFor(() => expect(status()).not.toBe(""));
+    expect(status()).toMatch(/replaces the old pairing/i);
   });
 });

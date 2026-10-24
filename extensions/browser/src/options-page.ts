@@ -52,7 +52,7 @@ export async function initOptions(
       .then(() => loadSettings(storage))
       .then((saved) => {
         status.textContent = saved.profile
-          ? `Pairing reset. Open WorkLens and approve the profile “${saved.profile}” in Privacy again.`
+          ? `Pairing reset. Open WorkLens and approve the profile “${saved.profile}” in Privacy again; approving replaces the old pairing.`
           : "Pairing reset. Name this profile and mark it as work to pair it.";
       })
       .catch(() => {
