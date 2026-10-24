@@ -36,6 +36,9 @@ enum Command {
     /// Native-messaging host started by the browser extension (Unix only).
     #[cfg(unix)]
     BrowserHost(browser_host::BrowserHost),
+    /// Install, check or remove the browser native-messaging host (Unix only).
+    #[cfg(unix)]
+    BrowserHelper(browser_host::install::BrowserHelper),
     /// Manual live checks of a platform backend (GNOME, Linux only).
     #[cfg(target_os = "linux")]
     Probe(probe::Probe),
@@ -79,6 +82,13 @@ fn main() {
         #[cfg(unix)]
         Some(Command::BrowserHost(args)) => {
             if let Err(f) = browser_host::run(args) {
+                eprintln!("worklens: {}", f.message);
+                std::process::exit(f.code);
+            }
+        }
+        #[cfg(unix)]
+        Some(Command::BrowserHelper(args)) => {
+            if let Err(f) = browser_host::install::run(args) {
                 eprintln!("worklens: {}", f.message);
                 std::process::exit(f.code);
             }

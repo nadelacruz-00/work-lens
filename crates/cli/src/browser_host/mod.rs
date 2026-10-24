@@ -10,6 +10,7 @@
 
 mod browser;
 mod host;
+pub mod install;
 
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
