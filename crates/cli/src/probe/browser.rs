@@ -12,15 +12,12 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use clap::Args;
-use worklens_platform::ipc::{IpcError, IpcListener};
-
-use crate::import_v1::Failure;
-
 use worklens_core::time::Clock;
 use worklens_platform::BoxStream;
-use worklens_platform::ipc::{BrowserEvent, HostMessage};
+use worklens_platform::ipc::{BrowserEvent, HostMessage, IpcError, IpcListener};
 
-use super::percentile;
+use super::{fail, percentile};
+use crate::import_v1::Failure;
 
 #[derive(Debug, Args)]
 pub struct Browser {
@@ -80,13 +77,6 @@ pub fn summary(stats: &Stats) -> String {
     )
 }
 
-fn fail(code: i32, message: impl std::fmt::Display) -> Failure {
-    Failure {
-        code,
-        message: message.to_string(),
-    }
-}
-
 pub fn run(args: Browser) -> Result<(), Failure> {
     let duration = match (args.duration_ms, args.seconds) {
         (Some(ms), _) => Duration::from_millis(ms),
@@ -143,7 +133,8 @@ pub fn run(args: Browser) -> Result<(), Failure> {
         .await;
         Ok::<_, Failure>(stats)
     })?;
-    print!("{}", summary(&stats));
+    // A closed stdout must not panic the probe.
+    let _ = write!(std::io::stdout(), "{}", summary(&stats));
     if stats.interrupted {
         return Err(fail(130, "interrupted"));
     }

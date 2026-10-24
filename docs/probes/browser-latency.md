@@ -10,7 +10,7 @@ The 95th percentile (nearest rank) of `host_ts_minus_ext_ts`, in milliseconds, o
 
 ### Retune rule
 
-If p95 is above 500 ms, the gate window is too tight for that browser: retune the gate window (raise it just above the measured p95 and re-run), and do not ship the old value.
+If p95 is above 500 ms, the gate window is too tight for that browser: retune the gate window: `WAIT_MS` (500 ms) and `SKEW_MS` (100 ms) in `crates/core/src/events/gate.rs` (raise `WAIT_MS` just above the measured p95 and re-run), and do not ship the old value.
 
 ## What the probe does
 
@@ -28,7 +28,7 @@ messages=<n> latency_ms_p50=<n> latency_ms_p95=<n>
 
 Lines carry no URL, title, profile name or token. `host_ts` is the time the probe received the message; a negative latency (the clocks disagree) counts as 0 in the summary. Ctrl-C ends the run early, prints the summary and exits 130.
 
-The probe reads the raw events, so pairing approval is not needed to measure latency. Until the app's Privacy view exists (S6), this is the only flow: the extension sends events once the profile is named and marked as work (step 4), and the probe receives them without any approval.
+The probe reads the raw events, so pairing approval is not needed to measure latency. Until the app's Privacy view for approving a browser profile exists, this is the only flow: the extension sends events once the profile is named and marked as work (step 4), and the probe receives them without any approval.
 
 ## Procedure
 
@@ -66,13 +66,13 @@ Do this once per browser, on the machine with the real browsers. Quit the WorkLe
 
 6. For the whole 5 minutes, keep switching: click between at least two browser windows and a non-browser window, switch tabs, and open and close a tab. Aim for at least 30 focus/blur events. Do not touch the extension options.
 
-7. Note the summary line. Then the idle case: leave the browser untouched for 10 minutes (the extension's worker is asleep after that), start a second run and focus the browser window again as the first action:
+7. Note the summary line. Then the idle case: leave the browser untouched for 10 minutes with the probe not running (the extension's worker is asleep after that), then start a second run and focus the browser window as the first action:
 
    ```
    target/release/worklens probe browser --seconds 120 | tee browser-latency-<browser>-after-idle.txt
    ```
 
-   The first line of this run is the cold-start latency; it is the number that matters most.
+   The first event after starting the probe is the cold-start measurement; it is the number that matters most.
 
 8. Record `browser_focus_latency_ms=<p95>` (the larger p95 of the two runs) on line 3 of `docs/probes/gnome-capture.md` and fill in the results below. If p95 is above 500 ms, apply the retune rule above.
 

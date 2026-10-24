@@ -118,7 +118,7 @@ impl StatusArg {
     }
 }
 
-fn fail(code: i32, message: impl std::fmt::Display) -> Failure {
+pub(super) fn fail(code: i32, message: impl std::fmt::Display) -> Failure {
     Failure {
         code,
         message: message.to_string(),

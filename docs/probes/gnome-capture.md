@@ -26,7 +26,7 @@ Whether `npm run tauri dev` starts the app and opens the main window on this mac
 
 ### browser_focus_latency_ms
 
-Delay, in milliseconds, between focusing a browser tab and the browser extension reporting it to the native host. Measured with `worklens probe browser` while switching windows for 5 minutes, and again after 10 minutes idle; the value recorded is the p95, not the median. The procedure and the results template are in [browser-latency.md](browser-latency.md), measured with `worklens probe browser`; the value recorded is the p95.
+Delay, in milliseconds, between focusing a browser tab and the browser extension reporting it to the native host. Measured with `worklens probe browser` while switching windows for 5 minutes, and again after 10 minutes idle; the value recorded is the p95, not the median. The procedure and the results template are in [browser-latency.md](browser-latency.md).
 
 ## Procedure
 

@@ -147,3 +147,26 @@ fn without_a_runtime_dir_it_exits_2_and_names_the_flag() {
             .contains("XDG_RUNTIME_DIR")
     );
 }
+
+#[test]
+fn a_closed_stdout_does_not_panic_the_probe() {
+    let rt = tempfile::tempdir().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_worklens"))
+        .args(["probe", "browser", "--duration-ms", "300", "--runtime-dir"])
+        .arg(rt.path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let mut err = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut err)
+        .unwrap();
+    let status = child.wait().unwrap();
+    assert!(!err.contains("panicked"), "{err}");
+    assert!(status.success(), "{status:?} {err}");
+}
