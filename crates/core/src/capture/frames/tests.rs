@@ -1614,3 +1614,22 @@ async fn frames_of_a_discarded_event_in_a_failing_upload_are_purged_not_spilled(
         vec![("uploaded".to_string(), false); 2]
     );
 }
+
+/// Defence in depth (R20 follow-up): a frame of a discarded event that
+/// still reaches `accept` is dropped: no row, no bytes, no batch.
+#[tokio::test]
+async fn accept_drops_a_frame_of_a_discarded_event() {
+    let sender = FakeSender::new();
+    let h = harness(sender.clone()).await;
+    assert_eq!(h.discard_events(&[2]).await, 0);
+    h.accept_for(2, 1).await;
+    assert!(h.event_frames(2).await.is_empty(), "no row written");
+    assert!(h.batches().await.is_empty(), "no batch opened");
+    assert_eq!(h.lock().await.frames.memory_frames(), 0);
+    assert_eq!(h.pending_since().await, None);
+    h.accept_for(1, 1).await;
+    assert_eq!(
+        h.event_frames(1).await,
+        vec![("captured".to_string(), false)]
+    );
+}

@@ -370,8 +370,18 @@ impl FrameStore {
 
     /// A kept frame from the capture policy: written as a `captured` row
     /// (no bytes) and held in memory in the open batch, which is sent at
-    /// [`FrameConfig::batch_frames`] frames.
+    /// [`FrameConfig::batch_frames`] frames. A frame of an event whose
+    /// frames were discarded ([`Self::discard_event_frames`]) is dropped.
     pub fn accept(&mut self, store: &Store, frame: Frame) -> Result<(), StoreError> {
+        if self.discarded_events.contains(&frame.event_id) {
+            // Defence in depth (R20): the session stops capture before it
+            // discards an event's frames, so this should not happen.
+            tracing::debug!(
+                event_id = frame.event_id,
+                "frame of a discarded event dropped"
+            );
+            return Ok(());
+        }
         let now = self.clock.now_ms();
         let batch_id = match &self.open {
             Some(open) => open.id,

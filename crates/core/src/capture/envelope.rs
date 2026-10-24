@@ -28,18 +28,30 @@ pub const TAG_LEN: usize = 16;
 /// Magic + nonce.
 pub const HEADER_LEN: usize = MAGIC.len() + NONCE_LEN;
 
-/// The AES-256 frame key. Its bytes live in a [`Zeroizing`] buffer that is
-/// wiped on drop; it is not `Clone` (borrow it) and never prints. The
-/// cipher is built from a reference to these bytes, never from a copy.
-pub struct FrameKey(Zeroizing<[u8; 32]>);
+/// The AES-256 frame key. Its bytes live in a heap-allocated [`Zeroizing`]
+/// buffer that is wiped on drop, so moving a `FrameKey` (into an `Option`,
+/// a struct, a channel) copies only the pointer and leaves no stale copy of
+/// the key in the moved-from slot. It is not `Clone` (borrow it) and never
+/// prints. The cipher is built from a reference to these bytes, never from
+/// a copy.
+pub struct FrameKey(Box<Zeroizing<[u8; 32]>>);
 
 impl FrameKey {
-    /// Copies the key out of the keystore's [`Secret`] into a zeroizing
-    /// buffer. (`Secret` itself does not zeroize; drop it promptly.)
+    /// Copies the key out of the keystore's [`Secret`] into a zeroizing heap
+    /// buffer (allocated zeroed first, so the key bytes are written there
+    /// directly). (`Secret` itself does not zeroize; drop it promptly.)
     pub fn from_secret(secret: &Secret<[u8; 32]>) -> Self {
-        let mut bytes = Zeroizing::new([0u8; 32]);
+        let mut bytes = Box::new(Zeroizing::new([0u8; 32]));
         bytes.copy_from_slice(secret.expose());
         Self(bytes)
+    }
+}
+
+#[cfg(test)]
+impl FrameKey {
+    /// Where the key bytes live (tests check that moves leave them there).
+    fn bytes_ptr(&self) -> *const u8 {
+        self.0.as_ptr()
     }
 }
 
@@ -126,7 +138,8 @@ pub fn open(key: &FrameKey, aad: &FrameAad, envelope: &[u8]) -> Result<Vec<u8>, 
 
 fn cipher(key: &FrameKey) -> Aes256Gcm {
     // A reference cast, not a copy: the only key bytes stay in `key`.
-    let key: &Key<Aes256Gcm> = (&*key.0).into();
+    let bytes: &[u8; 32] = &key.0;
+    let key: &Key<Aes256Gcm> = bytes.into();
     Aes256Gcm::new(key)
 }
 
@@ -203,6 +216,21 @@ mod tests {
         assert_eq!(open(&key(1), &other_event, &env), Err(EnvelopeError::Auth));
         assert_eq!(open(&key(1), &other_time, &env), Err(EnvelopeError::Auth));
         assert_eq!(open(&key(1), &aad(5), &env).unwrap(), b"frame");
+    }
+
+    #[test]
+    fn moving_a_frame_key_never_copies_its_bytes() {
+        // The bytes live on the heap: a move copies only the pointer, so no
+        // stale copy of the key is left behind in a moved-from slot.
+        assert_eq!(
+            std::mem::size_of::<FrameKey>(),
+            std::mem::size_of::<usize>()
+        );
+        let k = key(0x5A);
+        let at = k.bytes_ptr();
+        let moved = Some(k);
+        let moved = vec![moved];
+        assert_eq!(moved[0].as_ref().unwrap().bytes_ptr(), at);
     }
 
     #[test]
