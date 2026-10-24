@@ -82,7 +82,7 @@
 //!
 //! Tests inject `InlineBlocking` (`test-util`) so hashing runs on the timer
 //! task and every ordering stays deterministic on a current-thread runtime;
-//! one test drives the real `spawn_blocking` path with a bounded (≤ 50 ms)
+//! one test drives the real `spawn_blocking` path with a bounded (≤ 5 s)
 //! wait.
 //!
 //! # Plugging in

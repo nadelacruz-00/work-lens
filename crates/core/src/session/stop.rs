@@ -14,8 +14,8 @@ impl Session {
     /// recording | paused → summarizing → idle. Closes the open shell and
     /// browser rows, sends the open batch, waits for the uploads in flight,
     /// retries spilled batches once and waits for those (one 60 s ceiling,
-    /// 4c), then runs pass 2 on the day. The phase is `idle` again when this returns, whatever the
-    /// outcome.
+    /// 4c), then runs pass 2 on the day. The phase is `idle` again when
+    /// this returns, whatever the outcome.
     pub async fn stop_and_summarize(
         &self,
         deps: Pass2Deps,

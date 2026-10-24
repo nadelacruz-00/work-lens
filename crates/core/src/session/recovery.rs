@@ -11,9 +11,9 @@
 //! `max(its start, L)`. A row with no later evidence therefore ends at its
 //! own start (zero length): nothing after it is known, so no time is
 //! invented. With no instant at or before now at all (the clock went
-//! backwards), every open row ends at its own start too. No gap is left open, so focus is never `Ignored` after a
-//! crash. Crashed `sessions` rows (anything but idle) become idle and end
-//! at `L` too.
+//! backwards), every open row ends at its own start too. No gap is left
+//! open, so focus is never `Ignored` after a crash. Crashed `sessions`
+//! rows (anything but idle) become idle and end at `L` too.
 //!
 //! Recovery runs once, in [`super::Session::open`] (app launch), before
 //! the first start: an idle session writes no rows and Stop closes all of

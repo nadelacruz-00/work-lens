@@ -955,13 +955,15 @@ async fn tokio_blocking_turns_a_panicked_job_into_a_decode_error() {
 
 /// The production executor end to end. The blocking pool runs on its own
 /// thread, so this test waits for the frame with a bounded real wait
-/// (yielding, at most 50 ms) instead of assuming an order.
+/// (yielding, at most 5 s) instead of assuming an order.
 #[tokio::test]
 async fn default_executor_hashes_on_the_blocking_pool() {
     let h = harness_on(vec![plain(), stripes()], None, Arc::new(TokioBlocking));
     h.focus(1).await;
     h.advance(1_500).await;
-    let arrived = tokio::time::timeout(std::time::Duration::from_millis(50), async {
+    // A generous bound (no sleep): the job normally lands in microseconds,
+    // but a loaded CI runner can delay the blocking pool.
+    let arrived = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         while h.frames().await.is_empty() {
             tokio::task::yield_now().await;
         }
