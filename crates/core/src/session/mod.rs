@@ -47,15 +47,15 @@
 //!
 //! # Stop & Summarize
 //!
-//! Under the lock: phase `summarizing`; the open shell row is closed through
-//! the gate (NoFocus) and every other open row (browser rows, an AFK gap)
-//! at the Stop instant, since pass 2 counts open rows as zero; the open
-//! batch is sent and spilled batches are retried once. The retry runs
-//! *before* the queue closes: a closed `FrameStore` sends nothing, so
-//! "retry spills" (spec 344-345) can only mean sending them alongside the
-//! last batch. Then, without the lock, `await_in_flight` closes the queue
-//! and waits for all of them (60 s ceiling), and pass 2 runs on the day
-//! (ruling R8). See `stop` for the outcomes.
+//! Spec F4 order. Under the lock: phase `summarizing`; the open shell row is
+//! closed through the gate (NoFocus) and every other open row (browser
+//! rows, an AFK gap) at the Stop instant, since pass 2 counts open rows as
+//! zero; the open batch is sent. Without the lock: `await_uploads` waits for
+//! the uploads in flight while the queue stays open; the spilled batches
+//! (including one that just failed) are retried once; `await_in_flight`
+//! closes the queue and waits for the retries. One 60 s ceiling covers both
+//! waits; with none left the spills are not retried. Then pass 2 runs on
+//! the day (ruling R8). See `stop` for the outcomes.
 //!
 //! # Launch recovery
 //!

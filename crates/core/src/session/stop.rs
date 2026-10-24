@@ -12,9 +12,9 @@ use super::{
 
 impl Session {
     /// recording | paused → summarizing → idle. Closes the open shell and
-    /// browser rows, sends the open batch and retries spilled batches once,
-    /// waits for every upload (60 s ceiling, 4c), then runs pass 2 on the
-    /// day. The phase is `idle` again when this returns, whatever the
+    /// browser rows, sends the open batch, waits for the uploads in flight,
+    /// retries spilled batches once and waits for those (one 60 s ceiling,
+    /// 4c), then runs pass 2 on the day. The phase is `idle` again when this returns, whatever the
     /// outcome.
     pub async fn stop_and_summarize(
         &self,
@@ -38,10 +38,32 @@ impl Session {
     /// Everything after the first lock: drain uploads (4c), build the day
     /// and run pass 2 without the lock, then store the outcome (R8).
     async fn summarize(&self, deps: &Pass2Deps) -> Result<SummaryOutcome, SessionError> {
-        let report = FrameStore::await_in_flight(&self.shared, STOP_CEILING_MS).await?;
-        if report.stragglers > 0 {
+        // Spec F4: wait for the uploads in flight (the queue stays open),
+        // retry the spills once (including any upload that just failed),
+        // then close the queue and wait for the retries, all within one
+        // 60 s ceiling (4c).
+        let clock = self.deps.clock.clone();
+        let deadline = clock.now_ms().saturating_add(STOP_CEILING_MS as i64);
+        let first = FrameStore::await_uploads(&self.shared, STOP_CEILING_MS).await?;
+        let remaining = u64::try_from(deadline.saturating_sub(clock.now_ms())).unwrap_or(0);
+        if remaining > 0 {
+            let mut st = self.shared.lock().await;
+            let st = &mut *st;
+            let retried = st
+                .storage
+                .frames
+                .retry_spilled(&st.storage.store, RetryScope::Failed)?;
+            if retried > 0 {
+                tracing::info!(batches = retried, "spilled batches retried by Stop");
+            }
+        } else {
+            tracing::warn!("Stop ceiling reached: spilled batches not retried");
+        }
+        let second = FrameStore::await_in_flight(&self.shared, remaining).await?;
+        let stragglers = first.stragglers + second.stragglers;
+        if stragglers > 0 {
             tracing::warn!(
-                stragglers = report.stragglers,
+                stragglers,
                 "uploads still running at the Stop ceiling were spilled"
             );
         }
@@ -132,17 +154,9 @@ impl SessionState {
         self.log.close_open(&self.storage.store, now)?;
         self.away = None;
         self.storage.frames.set_frame_key(key);
-        // The open batch goes first, then every spilled batch once (spec
-        // 344-345: Stop retries spills); await_in_flight then closes the
-        // queue and waits for all of them before pass 2.
+        // The open batch is sent now; the spills are retried after the
+        // in-flight wait (see `summarize`).
         self.storage.frames.flush(&self.storage.store)?;
-        let retried = self
-            .storage
-            .frames
-            .retry_spilled(&self.storage.store, RetryScope::Failed)?;
-        if retried > 0 {
-            tracing::info!(batches = retried, "spilled batches retried by Stop");
-        }
         Ok(())
     }
 

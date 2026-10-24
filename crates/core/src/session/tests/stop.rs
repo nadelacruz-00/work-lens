@@ -277,3 +277,78 @@ async fn stop_retries_spilled_batches_once_before_pass_2() {
         "the key is fetched again for Stop's retry"
     );
 }
+
+#[tokio::test]
+async fn an_upload_that_fails_during_the_stop_wait_is_retried_before_pass_2() {
+    let h = recorded().await;
+    let hold = Arc::new(Semaphore::new(0));
+    *h.sender.hold.lock().unwrap() = Some(hold.clone());
+    h.sender.failures.lock().unwrap().push_back(true);
+    let client = Arc::new(FakeLlmClient::new());
+    client.push_complete(Ok(completion(DRAFT_JSON)));
+
+    let session = h.session.clone();
+    let pass2_client = client.clone();
+    let stop = tokio::spawn(async move { session.stop_and_summarize(pass2(pass2_client)).await });
+    run_ready().await;
+    assert_eq!(h.sender.sent(), vec![1], "Stop sent the open batch");
+    hold.add_permits(2); // the upload fails during the wait; its retry succeeds
+    let outcome = stop.await.unwrap().unwrap();
+    assert!(matches!(outcome, SummaryOutcome::Drafted(_)), "{outcome:?}");
+    assert_eq!(h.sender.sent(), vec![1, 1], "retried once, after the wait");
+    assert_eq!(
+        h.text("SELECT state FROM batches WHERE id = 1")
+            .await
+            .as_deref(),
+        Some("done")
+    );
+    assert_eq!(
+        h.text("SELECT state FROM frames").await.as_deref(),
+        Some("uploaded")
+    );
+    assert!(client.requests()[0].user_text.contains(PASS1_TITLE));
+}
+
+#[tokio::test]
+async fn an_upload_still_running_at_the_60_s_ceiling_is_spilled_and_not_retried() {
+    let h = recorded().await;
+    // Work of its own, so pass 2 runs even without the batch.
+    h.session
+        .add_manual_task("Planning", 30, &day(), T0)
+        .await
+        .unwrap();
+    let hold = Arc::new(Semaphore::new(0));
+    *h.sender.hold.lock().unwrap() = Some(hold.clone());
+    let client = Arc::new(FakeLlmClient::new());
+    client.push_complete(Ok(completion(DRAFT_JSON)));
+
+    let session = h.session.clone();
+    let pass2_client = client.clone();
+    let stop = tokio::spawn(async move { session.stop_and_summarize(pass2(pass2_client)).await });
+    run_ready().await;
+    h.advance(60 * SEC - 1).await;
+    assert!(!stop.is_finished(), "not before the ceiling");
+    assert!(client.requests().is_empty());
+    h.advance(1).await;
+    assert!(stop.is_finished(), "Stop ends at the 60 s ceiling");
+    let outcome = stop.await.unwrap().unwrap();
+    assert!(matches!(outcome, SummaryOutcome::Drafted(_)), "{outcome:?}");
+    assert_eq!(h.sender.sent(), vec![1], "no time left to retry it");
+    assert_eq!(
+        h.text("SELECT state FROM batches WHERE id = 1")
+            .await
+            .as_deref(),
+        Some("failed")
+    );
+    assert_eq!(
+        h.i64(
+            "SELECT count(*) FROM frames WHERE state = 'spilled' AND bytes_encrypted IS NOT NULL"
+        )
+        .await,
+        1
+    );
+    assert!(
+        !client.requests()[0].user_text.contains(PASS1_TITLE),
+        "pass 2 runs without the straggler's result"
+    );
+}

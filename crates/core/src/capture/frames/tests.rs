@@ -763,6 +763,30 @@ async fn stop_waits_for_a_batch_that_resolves_after_stop_began() {
 }
 
 #[tokio::test]
+async fn await_uploads_waits_without_closing_the_queue() {
+    let hold = Arc::new(Semaphore::new(0));
+    let sender = FakeSender::held(hold.clone());
+    sender.push(ok("First"));
+    sender.push(ok("Second"));
+    let h = harness_with(FrameConfig::default(), sender.clone(), Some(key())).await;
+    h.accept(6).await; // batch 1 in flight
+    let shared = h.shared.clone();
+    let wait =
+        tokio::spawn(async move { FrameStore::await_uploads(&shared, STOP_CEILING_MS).await });
+    run_ready().await;
+    assert!(!wait.is_finished(), "waits for the upload");
+    hold.add_permits(2);
+    run_ready().await;
+    assert_eq!(wait.await.unwrap().unwrap(), StopReport { stragglers: 0 });
+    assert_eq!(h.batches().await, vec!["done"]);
+
+    // The queue is still open: the next batch is sent, not spilled.
+    h.accept(6).await;
+    assert_eq!(sender.received().len(), 2);
+    assert_eq!(h.batches().await, vec!["done", "done"]);
+}
+
+#[tokio::test]
 async fn stop_marks_an_upload_still_running_at_60_seconds_failed_and_spills_it() {
     let hold = Arc::new(Semaphore::new(0));
     let sender = FakeSender::held(hold.clone());

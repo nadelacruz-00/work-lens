@@ -86,6 +86,8 @@
 //!   [`STOP_CEILING_MS`], which awaits the `JoinSet` without the mutex.
 //!   Uploads still running at the ceiling are aborted, marked `failed` and
 //!   spilled. Pass 2 runs after it returns: no batch is left `sending`.
+//!   [`FrameStore::await_uploads`] waits the same way without closing the
+//!   queue, so the session's Stop can retry failed spills afterwards.
 //!
 //! Encryption runs under the mutex: AES-GCM costs well under a millisecond
 //! per frame, so a 6-frame batch is negligible; the worst case (an exit
@@ -449,13 +451,33 @@ impl FrameStore {
         shared: &Arc<Mutex<H>>,
         ceiling_ms: u64,
     ) -> Result<StopReport, StoreError> {
-        let (mut uploads, sleeper) = {
+        {
             let mut guard = shared.lock().await;
             let parts = guard.frame_parts();
             parts.frames.close_queue(parts.store)?;
+        }
+        Self::await_uploads(shared, ceiling_ms).await
+    }
+
+    /// Waits like [`Self::await_in_flight`] (same ceiling, stragglers failed
+    /// and spilled) but leaves the queue open, so Stop can still retry the
+    /// spills of uploads that failed meanwhile (spec F4).
+    pub async fn await_uploads<H: FrameHost>(
+        shared: &Arc<Mutex<H>>,
+        ceiling_ms: u64,
+    ) -> Result<StopReport, StoreError> {
+        let (mut uploads, sleeper, awaited) = {
+            let mut guard = shared.lock().await;
+            let parts = guard.frame_parts();
             (
                 std::mem::take(&mut parts.frames.uploads),
                 parts.frames.sleeper.clone(),
+                parts
+                    .frames
+                    .in_flight
+                    .keys()
+                    .copied()
+                    .collect::<BTreeSet<i64>>(),
             )
         };
         let mut deadline = sleeper.sleep_ms(ceiling_ms);
@@ -480,7 +502,9 @@ impl FrameStore {
         for e in failed_tasks {
             parts.frames.on_task_error(parts.store, e);
         }
-        let stragglers = parts.frames.fail_stragglers(parts.store)?;
+        // Only the uploads awaited here can be stragglers: one dispatched
+        // meanwhile (the queue may be open) is in the store's own set.
+        let stragglers = parts.frames.fail_stragglers(parts.store, &awaited)?;
         Ok(StopReport { stragglers })
     }
 
@@ -569,8 +593,21 @@ impl FrameStore {
 
     /// After the Stop ceiling: every upload still in flight is failed and
     /// its frames spilled. Returns how many there were.
-    fn fail_stragglers(&mut self, store: &Store) -> Result<usize, StoreError> {
-        let stragglers = std::mem::take(&mut self.in_flight);
+    fn fail_stragglers(
+        &mut self,
+        store: &Store,
+        awaited: &BTreeSet<i64>,
+    ) -> Result<usize, StoreError> {
+        let ids: Vec<i64> = self
+            .in_flight
+            .keys()
+            .copied()
+            .filter(|id| awaited.contains(id))
+            .collect();
+        let stragglers: Vec<(i64, InFlight)> = ids
+            .into_iter()
+            .filter_map(|id| self.in_flight.remove(&id).map(|e| (id, e)))
+            .collect();
         let n = stragglers.len();
         for (batch_id, entry) in stragglers {
             entry.abort.abort();
