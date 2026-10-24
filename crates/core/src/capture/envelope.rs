@@ -229,7 +229,7 @@ mod tests {
         let k = key(0x5A);
         let at = k.bytes_ptr();
         let moved = Some(k);
-        let moved = vec![moved];
+        let moved = [moved];
         assert_eq!(moved[0].as_ref().unwrap().bytes_ptr(), at);
     }
 
