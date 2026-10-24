@@ -1,4 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import extBlur from "../fixtures/ext-blur.json";
+import extFocus from "../fixtures/ext-focus.json";
+import extHello from "../fixtures/ext-hello.json";
+import hostHello from "../fixtures/host-hello.json";
+import hostResync from "../fixtures/host-resync.json";
+import protocolFile from "../protocol.json";
 import { createAgent, HOST_NAME, type Agent } from "./agent";
 import { FakeBrowser, HOST_HELLO, WORK_TOKEN, workStore } from "./testing/fake-browser";
 
@@ -271,7 +277,8 @@ describe("the native port", () => {
     await vi.advanceTimersByTimeAsync(1000);
     await settle();
     expect(fake.connectCalls).toHaveLength(2);
-    expect(fake.port.posted).toMatchObject([{ type: "hello" }]);
+    // No window to read: the initial report is a blur.
+    expect(fake.port.posted).toMatchObject([{ type: "hello" }, { type: "blur" }]);
   });
 
   it("drops a host that speaks another protocol and retries later", async () => {
@@ -419,7 +426,8 @@ describe("options changes", () => {
     fake.focusWindow(1);
     await settle();
     await vi.advanceTimersByTimeAsync(60_000);
-    expect(fake.events).toEqual([]);
+    // Only the final blur posted while the port closed.
+    expect(fake.events).toEqual([{ type: "blur", profile: "Work", token: WORK_TOKEN, ts: T0 }]);
     expect(fake.connectCalls).toHaveLength(1);
   });
 
@@ -467,5 +475,183 @@ describe("logging", () => {
     for (const secret of ["jira.test", "W-1 Jira", "secret", WORK_TOKEN]) {
       expect(text).not.toContain(secret);
     }
+  });
+});
+
+describe("resync", () => {
+  const RESYNC = { type: "resync" };
+
+  it("answers the host's resync with the focused tab, freshly dated", async () => {
+    oneWindow();
+    fake.winList[0]!.focused = true;
+    start();
+    await settle();
+    fake.focusWindow(1);
+    await settle();
+    vi.setSystemTime(T0 + 7_000);
+    fake.port.reply(RESYNC);
+    await settle();
+    expect(fake.events).toMatchObject([
+      { type: "focus", title: "W-1 Jira", ts: T0 },
+      { type: "focus", profile: "Work", token: WORK_TOKEN, title: "W-1 Jira", ts: T0 + 7_000 },
+    ]);
+  });
+
+  it("answers with blur when the browser is not focused, a private window is, or the window cannot be read", async () => {
+    oneWindow();
+    fake.addWindow({ id: 3, incognito: true });
+    fake.addTab({ id: 31, windowId: 3, active: true, incognito: true, url: "https://private.test/", title: "Private" });
+    start();
+    await settle();
+    fake.port.reply(RESYNC); // nothing focused
+    await settle();
+    for (const w of fake.winList) w.focused = w.id === 3;
+    fake.port.reply(RESYNC); // a private window
+    await settle();
+    fake.windows.getLastFocused = async () => {
+      throw new Error("No window");
+    };
+    fake.port.reply(RESYNC); // unreadable
+    await settle();
+    expect(fake.events).toEqual([
+      { type: "blur", profile: "Work", token: WORK_TOKEN, ts: T0 },
+      { type: "blur", profile: "Work", token: WORK_TOKEN, ts: T0 },
+      { type: "blur", profile: "Work", token: WORK_TOKEN, ts: T0 },
+    ]);
+    expect(JSON.stringify(fake.sent)).not.toContain("private.test");
+  });
+
+  it("a resync that arrives before the host's hello is answered once the hello arrives", async () => {
+    oneWindow();
+    fake.winList[0]!.focused = true;
+    fake.autoReply = false;
+    start();
+    await settle();
+    fake.port.reply(RESYNC);
+    await settle();
+    expect(fake.events).toEqual([]);
+    vi.setSystemTime(T0 + 300);
+    fake.port.reply(HOST_HELLO);
+    await settle();
+    expect(fake.events).toMatchObject([{ type: "focus", title: "W-1 Jira", ts: T0 + 300 }]);
+  });
+
+  it("is ignored from a port that is no longer the open one", async () => {
+    oneWindow();
+    fake.winList[0]!.focused = true;
+    start();
+    await settle();
+    const old = fake.port;
+    old.hostDisconnect();
+    old.onMessage.fire(RESYNC);
+    await settle();
+    expect(fake.events).toEqual([]);
+  });
+});
+
+describe("work turned off", () => {
+  it("posts a final blur, dated now, under the old identity before closing the port", async () => {
+    oneWindow();
+    fake.winList[0]!.focused = true;
+    start();
+    await settle();
+    fake.focusWindow(1);
+    await settle();
+    const port = fake.port;
+    vi.setSystemTime(T0 + 2_000);
+    await fake.storage.local.set({ work: false });
+    await settle();
+    expect(port.disconnected).toBe(true);
+    expect(fake.events.at(-1)).toEqual({ type: "blur", profile: "Work", token: WORK_TOKEN, ts: T0 + 2_000 });
+    expect(fake.events).toHaveLength(2);
+  });
+
+  it("posts nothing when the host never answered hello", async () => {
+    oneWindow();
+    fake.autoReply = false;
+    start();
+    await settle();
+    await fake.storage.local.set({ work: false });
+    await settle();
+    expect(fake.events).toEqual([]);
+  });
+});
+
+describe("a reset pairing token", () => {
+  it("is used at once: the current tab is reported with the new token", async () => {
+    oneWindow();
+    fake.winList[0]!.focused = true;
+    start();
+    await settle();
+    const fresh = "cd".repeat(32);
+    vi.setSystemTime(T0 + 50);
+    await fake.storage.local.set({ token: fresh });
+    await settle();
+    expect(fake.events).toEqual([
+      {
+        type: "focus",
+        profile: "Work",
+        token: fresh,
+        url: "https://jira.test/browse/W-1?q=secret",
+        title: "W-1 Jira",
+        ts: T0 + 50,
+      },
+    ]);
+  });
+});
+
+describe("very large tabs", () => {
+  it("cuts the url to 2048 bytes and the title to core's 1024 bytes on a character boundary", async () => {
+    fake.addWindow({ id: 1, focused: true });
+    const url = `https://big.test/${"a".repeat(5000)}`;
+    // 1023 ASCII bytes then a 2-byte character straddling the limit.
+    const title = `${"t".repeat(1023)}é and more`;
+    fake.addTab({ id: 11, windowId: 1, active: true, url, title });
+    start();
+    await settle();
+    fake.focusWindow(1);
+    await settle();
+    const [msg] = fake.events;
+    expect(new TextEncoder().encode(msg!.url as string)).toHaveLength(2048);
+    expect(msg!.url).toBe(url.slice(0, 2048));
+    expect(msg!.title).toBe("t".repeat(1023));
+  });
+
+  it("leaves short and multi-byte values whole", async () => {
+    fake.addWindow({ id: 1, focused: true });
+    fake.addTab({ id: 11, windowId: 1, active: true, url: "https://ü.test/", title: "Ünïcödé ✓" });
+    start();
+    await settle();
+    fake.focusWindow(1);
+    await settle();
+    expect(fake.events).toMatchObject([{ url: "https://ü.test/", title: "Ünïcödé ✓" }]);
+  });
+});
+
+describe("the golden wire fixtures (extensions/browser/fixtures, also parsed by core)", () => {
+  it("are what the agent posts: hello, focus and blur", async () => {
+    oneWindow();
+    start();
+    await settle();
+    fake.focusWindow(1);
+    fake.focusWindow(FakeBrowser.WINDOW_ID_NONE);
+    await settle();
+    expect(fake.sent).toEqual([extHello, extFocus, extBlur]);
+  });
+
+  it("host-hello.json opens the port and host-resync.json asks for a report", async () => {
+    oneWindow();
+    fake.winList[0]!.focused = true;
+    fake.autoReply = false;
+    start();
+    await settle();
+    fake.port.reply(hostHello);
+    fake.port.reply(hostResync);
+    await settle();
+    expect(fake.events).toEqual([extFocus]);
+  });
+
+  it("HOST_NAME is protocol.json's hostName, which the installer's test also checks", () => {
+    expect(HOST_NAME).toBe(protocolFile.hostName);
   });
 });

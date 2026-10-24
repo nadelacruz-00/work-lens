@@ -14,6 +14,17 @@
 //   the host has answered `hello` on the open port, and after every such
 //   answer the last state is posted again (under the current profile
 //   name), so a reconnect or a restarted host never loses the final state.
+// * A host `resync` (sent when the host connects to the app, or forwarded
+//   from the app on Start/Resume) is answered by reporting the current tab
+//   now, freshly dated: focus, or blur when the browser is not focused, a
+//   private window is, or the window cannot be read. One that arrives
+//   before the host's `hello` is answered right after it.
+// * Turning "work" off posts a final blur (dated now) before the port
+//   closes; a new pairing token (Reset pairing) reports the current tab at
+//   once, so the app shows the pairing request.
+// * URLs are cut to 2048 bytes and titles to 1024 (core's limits, from
+//   protocol.json) on a character boundary, so a huge tab never makes a
+//   message the host must drop.
 // * Events are handled one at a time in arrival order; the timestamp is
 //   taken when the event arrives.
 // * URLs, titles and the token are never logged.
@@ -22,8 +33,10 @@ import protocolFile from "../protocol.json";
 import type { ExtensionApi, Port, Tab, TabChange, Window } from "./shim";
 import { isActive, loadSettings, type Settings } from "./settings";
 
-export const HOST_NAME = "com.nadelacruz.worklens";
+export const HOST_NAME: string = protocolFile.hostName;
 export const PROTOCOL: number = protocolFile.protocol;
+export const MAX_URL_BYTES: number = protocolFile.maxUrlBytes;
+export const MAX_TITLE_BYTES: number = protocolFile.maxTitleBytes;
 export const MIN_BACKOFF_MS = 1_000;
 export const MAX_BACKOFF_MS = 30_000;
 
@@ -44,8 +57,20 @@ export interface Agent {
 /** A focus state, without the profile identity (added when posted). */
 type State = { type: "focus"; url: string | null; title: string | null; ts: number } | { type: "blur"; ts: number };
 
+const blur = (ts: number): State => ({ type: "blur", ts });
+
 function errorName(err: unknown): string {
   return err instanceof Error ? err.name : typeof err;
+}
+
+/** `text` cut to at most `max` UTF-8 bytes, never inside a character. */
+export function truncateUtf8(text: string, max: number): string {
+  const bytes = new TextEncoder().encode(text);
+  if (bytes.length <= max) return text;
+  let end = max;
+  // Back up over continuation bytes (10xxxxxx) to a character start.
+  while (end > 0 && (bytes[end]! & 0xc0) === 0x80) end--;
+  return new TextDecoder().decode(bytes.subarray(0, end));
 }
 
 export function createAgent(api: ExtensionApi, opts: AgentOptions = {}): Agent {
@@ -60,6 +85,8 @@ export function createAgent(api: ExtensionApi, opts: AgentOptions = {}): Agent {
   let backoff = MIN_BACKOFF_MS;
   /** The latest focus/blur state, re-sent after every answered hello. */
   let last: State | null = null;
+  /** The open port's host asked for a resync before answering hello. */
+  let resyncPending = false;
   let queue: Promise<void> = Promise.resolve();
 
   function enqueue(task: () => Promise<void> | void): void {
@@ -106,6 +133,7 @@ export function createAgent(api: ExtensionApi, opts: AgentOptions = {}): Agent {
     }
     port = p;
     ready = false;
+    resyncPending = false;
     p.onMessage.addListener((msg) => onHostMessage(p, msg));
     p.onDisconnect.addListener(() => {
       if (port !== p) return;
@@ -146,12 +174,18 @@ export function createAgent(api: ExtensionApi, opts: AgentOptions = {}): Agent {
     }, delay);
   }
 
-  /** The profile stopped being an active work profile: stop everything. */
-  function closePort(): void {
+  /**
+   * The profile stopped being an active work profile: stop everything. When
+   * the host is listening, a final blur under the old identity (`was`)
+   * first, so the app does not keep the profile's tab open.
+   */
+  function closePort(was: Settings | null): void {
     if (timer) clearTimeout(timer);
     timer = null;
+    if (port && ready && isActive(was)) post(port, message(was, blur(now())));
     last = null;
     ready = false;
+    resyncPending = false;
     backoff = MIN_BACKOFF_MS;
     const p = port;
     port = null;
@@ -163,8 +197,16 @@ export function createAgent(api: ExtensionApi, opts: AgentOptions = {}): Agent {
   }
 
   function onHostMessage(p: Port, msg: unknown): void {
-    if (port !== p) return;
-    if (typeof msg !== "object" || msg === null || (msg as { type?: unknown }).type !== "hello") return;
+    if (port !== p || typeof msg !== "object" || msg === null) return;
+    const type = (msg as { type?: unknown }).type;
+    if (type === "resync") {
+      // Dated when it arrives, like any event.
+      const ts = now();
+      if (ready) enqueue(() => reportCurrent(ts));
+      else resyncPending = true;
+      return;
+    }
+    if (type !== "hello") return;
     const protocol = (msg as { protocol?: unknown }).protocol;
     if (protocol !== PROTOCOL) {
       log.warn("worklens: native host speaks protocol", protocol, "but this extension speaks", PROTOCOL);
@@ -174,6 +216,11 @@ export function createAgent(api: ExtensionApi, opts: AgentOptions = {}): Agent {
     ready = true;
     backoff = MIN_BACKOFF_MS;
     if (last && isActive(settings)) post(p, message(settings, last));
+    if (resyncPending) {
+      resyncPending = false;
+      const ts = now();
+      enqueue(() => reportCurrent(ts));
+    }
   }
 
   function send(state: State): void {
@@ -187,15 +234,15 @@ export function createAgent(api: ExtensionApi, opts: AgentOptions = {}): Agent {
 
   // ---- events ------------------------------------------------------------
 
-  const blur = (ts: number): State => ({ type: "blur", ts });
-
-  /** `focus` for a normal tab, `blur` for a private window or tab. */
+  /** `focus` for a normal tab (url and title cut to core's limits), `blur` for a private window or tab. */
   function report(win: Window, tab: Tab | undefined, ts: number): void {
     if (win.incognito || !tab || tab.incognito) {
       send(blur(ts));
       return;
     }
-    send({ type: "focus", url: tab.url ?? null, title: tab.title ?? null, ts });
+    const url = tab.url === undefined ? null : truncateUtf8(tab.url, MAX_URL_BYTES);
+    const title = tab.title === undefined ? null : truncateUtf8(tab.title, MAX_TITLE_BYTES);
+    send({ type: "focus", url, title, ts });
   }
 
   async function activeTab(windowId: number): Promise<Tab | undefined> {
@@ -243,15 +290,26 @@ export function createAgent(api: ExtensionApi, opts: AgentOptions = {}): Agent {
     report(win, tab, ts);
   }
 
-  /** The focused window's active tab, or `blur` when the browser is not focused. */
+  /**
+   * The focused window's active tab, or `blur` when the browser is not
+   * focused or the window cannot be read.
+   */
   async function reportCurrent(ts: number): Promise<void> {
     if (!isActive(await current())) return;
-    const win = await api.windows.getLastFocused();
-    if (!win.focused || win.id === undefined) {
+    let win: Window;
+    let tab: Tab | undefined;
+    try {
+      win = await api.windows.getLastFocused();
+      if (!win.focused || win.id === undefined) {
+        send(blur(ts));
+        return;
+      }
+      tab = await activeTab(win.id);
+    } catch {
       send(blur(ts));
       return;
     }
-    report(win, await activeTab(win.id), ts);
+    report(win, tab, ts);
   }
 
   async function connectIfActive(): Promise<void> {
@@ -260,14 +318,17 @@ export function createAgent(api: ExtensionApi, opts: AgentOptions = {}): Agent {
   }
 
   async function reload(): Promise<void> {
-    const wasActive = isActive(settings);
+    const was = settings;
     settings = await loadSettings(api.storage.local);
     if (!isActive(settings)) {
-      closePort();
+      closePort(was);
       return;
     }
-    if (!wasActive) {
+    if (!isActive(was)) {
       connect();
+      await reportCurrent(now());
+    } else if (was.token !== settings.token) {
+      // Reset pairing: the app learns the new token (a pairing request) now.
       await reportCurrent(now());
     }
   }
