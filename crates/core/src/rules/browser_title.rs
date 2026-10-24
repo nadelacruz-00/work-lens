@@ -153,6 +153,24 @@ const FAMILY_TOKENS: &[(&str, BrowserFamily)] = &[
 ];
 
 impl BrowserFamily {
+    /// The canonical lower-case name; [`browser_family`] maps it back to
+    /// `self`. The native host reports this as `hostHello.browser`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Firefox => "firefox",
+            Self::Zen => "zen",
+            Self::LibreWolf => "librewolf",
+            Self::Waterfox => "waterfox",
+            Self::Floorp => "floorp",
+            Self::Chromium => "chromium",
+            Self::Chrome => "chrome",
+            Self::Brave => "brave",
+            Self::Vivaldi => "vivaldi",
+            Self::Edge => "edge",
+            Self::Opera => "opera",
+        }
+    }
+
     /// Firefox-based: Firefox can show the profile name as one more title
     /// segment (ruling S3).
     fn is_gecko(self) -> bool {
@@ -338,6 +356,27 @@ pub fn tab_title_matches(app: &str, window_title: &str, tab_title: &str, max_len
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn as_str_names_round_trip_through_browser_family() {
+        use BrowserFamily::*;
+        for (family, name) in [
+            (Firefox, "firefox"),
+            (Zen, "zen"),
+            (LibreWolf, "librewolf"),
+            (Waterfox, "waterfox"),
+            (Floorp, "floorp"),
+            (Chromium, "chromium"),
+            (Chrome, "chrome"),
+            (Brave, "brave"),
+            (Vivaldi, "vivaldi"),
+            (Edge, "edge"),
+            (Opera, "opera"),
+        ] {
+            assert_eq!(family.as_str(), name);
+            assert_eq!(browser_family(name), Some(family));
+        }
+    }
 
     #[test]
     fn recognises_browsers() {

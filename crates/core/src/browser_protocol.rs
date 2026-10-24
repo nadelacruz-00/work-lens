@@ -171,7 +171,8 @@ impl fmt::Debug for WireToken {
 pub struct Hello {
     pub profile: Option<String>,
     pub token: Option<WireToken>,
-    pub ext_version: String,
+    #[serde(default)]
+    pub ext_version: Option<String>,
 }
 
 /// `{"type":"focus",...}`.
@@ -324,7 +325,7 @@ mod tests {
             BrowserMessage::Hello(Hello {
                 profile: None,
                 token: None,
-                ext_version: "0.1.0".into()
+                ext_version: Some("0.1.0".into())
             })
         );
         let m: BrowserMessage = serde_json::from_str(
@@ -336,6 +337,15 @@ mod tests {
             serde_json::from_str(r#"{"type":"blur","profile":"Work","token":"ab","ts":9}"#)
                 .unwrap();
         assert!(matches!(m, BrowserMessage::Blur(Blur { ts: 9, .. })));
+        let m: BrowserMessage =
+            serde_json::from_str(r#"{"type":"hello","profile":"W","token":"t"}"#).unwrap();
+        assert!(matches!(
+            m,
+            BrowserMessage::Hello(Hello {
+                ext_version: None,
+                ..
+            })
+        ));
         assert!(serde_json::from_str::<BrowserMessage>(r#"{"profile":"x"}"#).is_err());
         assert!(serde_json::from_str::<BrowserMessage>(r#"{"type":"nope"}"#).is_err());
     }
