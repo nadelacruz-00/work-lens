@@ -34,6 +34,16 @@ const BROWSER_APPS: &[&str] = &[
     "torbrowser",
     "tor-browser",
     "org.torproject.torbrowser-launcher",
+    // M6: single-token ids no browser token catches.
+    "net.mullvad.MullvadBrowser",
+    "mullvadbrowser",
+    "palemoon",
+    "seamonkey",
+    "org.kde.konqueror",
+    "konqueror",
+    "midori",
+    "ladybird",
+    "cromite",
 ];
 
 /// Lower-case whole tokens of an app id (split on `.`, `-`, `_` and
@@ -58,6 +68,10 @@ const BROWSER_TOKENS: &[&str] = &[
     "epiphany",
 ];
 
+/// A token longer than `browser` that ends in it (`mullvadbrowser`) is a
+/// browser too (M6), except these non-browsers.
+const NOT_BROWSER_TOKENS: &[&str] = &["filebrowser", "sqlitebrowser", "dbbrowser"];
+
 const BROWSER_SUFFIXES: &[&str] = &[
     // Linux: Firefox and Zen join title parts with an em dash (U+2014).
     " \u{2014} Mozilla Firefox",
@@ -77,7 +91,8 @@ const BROWSER_SUFFIXES: &[&str] = &[
 
 /// True when `app` (process name, app id or window class; case-insensitive,
 /// trimmed) is or may be a browser. Fails closed: besides the explicit list,
-/// an id with a browser token ([`BROWSER_TOKENS`]) and a PWA window
+/// an id with a browser token ([`BROWSER_TOKENS`]), a token longer than
+/// `browser` that ends in it (except [`NOT_BROWSER_TOKENS`]) and a PWA window
 /// (`crx_*`, `chrome-*-Default`, `brave-*-Default`, `FFPWA-*`) count, so an
 /// unrecognised browser goes through the browser gate instead of being
 /// captured unchecked.
@@ -96,7 +111,12 @@ pub fn is_browser(app: &str) -> bool {
             && lower.ends_with("-default"));
     pwa || lower
         .split(|c: char| matches!(c, '.' | '-' | '_') || c.is_whitespace())
-        .any(|t| BROWSER_TOKENS.contains(&t))
+        .any(|t| {
+            BROWSER_TOKENS.contains(&t)
+                || (t.len() > "browser".len()
+                    && t.ends_with("browser")
+                    && !NOT_BROWSER_TOKENS.contains(&t))
+        })
 }
 
 /// Turns a window title into a rule pattern: drops the browser's own suffix (for browsers),
@@ -233,6 +253,45 @@ mod tests {
             "one.ablaze.floorp",
         ] {
             assert!(is_browser(id), "{id}");
+        }
+    }
+
+    #[test]
+    fn single_token_browser_ids_are_listed() {
+        for id in [
+            "net.mullvad.MullvadBrowser",
+            "mullvadbrowser",
+            "palemoon",
+            "seamonkey",
+            "org.kde.konqueror",
+            "konqueror",
+            "midori",
+            "ladybird",
+            "cromite",
+            "Palemoon",
+        ] {
+            assert!(is_browser(id), "{id}");
+        }
+    }
+
+    #[test]
+    fn a_token_ending_in_browser_is_a_browser() {
+        for id in [
+            "betterbrowser",
+            "org.example.ShinyBrowser",
+            "com.example.privacybrowser-beta",
+        ] {
+            assert!(is_browser(id), "{id}");
+        }
+        // Not longer than "browser" itself, or on the deny-list: not browsers.
+        for id in [
+            "org.gnome.FileBrowser",
+            "com.example.Filebrowser",
+            "sqlitebrowser",
+            "org.sqlitebrowser.sqlitebrowser",
+            "dbbrowser",
+        ] {
+            assert!(!is_browser(id), "{id}");
         }
     }
 
