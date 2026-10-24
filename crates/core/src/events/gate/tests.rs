@@ -1380,3 +1380,40 @@ fn classless_focused_window_is_denied_as_no_work_signal() {
     assert_eq!(app, None);
     h.assert_privacy();
 }
+
+/// Non-ASCII window classes and titles (a PWA-looking class whose byte 32
+/// is inside a character used to panic in `is_pwa`, from every focus).
+#[test]
+fn non_ascii_classes_and_titles_never_panic_and_still_match() {
+    let mut h = H::new();
+    let class = format!("chrome-{}\u{e9}", "a".repeat(31));
+    let d = h.shell(win(
+        &class,
+        "R\u{e9}sum\u{e9} - Google Chrome",
+        WORK_WIN,
+        T0,
+    ));
+    assert_eq!(d, GateDecision::Wait { until_ms: T0 + 500 });
+    let d = h.shell(firefox(
+        "R\u{e9}sum\u{e9} \u{2014} \u{1F600}",
+        PERSONAL_WIN,
+        T0 + 1_000,
+    ));
+    assert_eq!(
+        d,
+        GateDecision::Wait {
+            until_ms: T0 + 1_500
+        }
+    );
+    let d = h.browser(
+        focus_ev(WORK, "R\u{e9}sum\u{e9} \u{2014} \u{1F600}", T0 + 1_050),
+        T0 + 1_050,
+    );
+    assert_eq!(
+        d,
+        Some(GateDecision::Allow {
+            periodic_allowed: true
+        })
+    );
+    h.assert_privacy();
+}

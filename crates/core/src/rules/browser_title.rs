@@ -194,10 +194,12 @@ fn is_pwa(lower: &str) -> bool {
     else {
         return false;
     };
-    let (id, suffix) = rest.split_at(rest.len().min(32));
-    id.len() == 32
-        && id.bytes().all(|b| (b'a'..=b'p').contains(&b))
-        && (suffix.is_empty() || suffix.starts_with('-'))
+    // Byte-wise: `rest` may hold any UTF-8, and byte 32 need not be a
+    // character boundary.
+    let rest = rest.as_bytes();
+    rest.get(..32)
+        .is_some_and(|id| id.iter().all(|b| (b'a'..=b'p').contains(b)))
+        && matches!(rest.get(32), None | Some(b'-'))
 }
 
 /// The family of a browser id: a window app id, or the browser name the
@@ -990,5 +992,103 @@ mod tests {
     fn handles_empty_titles() {
         assert_eq!(sanitize_title_pattern("chrome", "", 80), "");
         assert_eq!(sanitize_title_pattern("chrome", "   ", 80), "");
+    }
+
+    #[test]
+    fn non_ascii_after_a_pwa_prefix_never_panics_and_is_no_pwa() {
+        for id in [
+            format!("chrome-{}\u{e9}", "a".repeat(31)),
+            format!("chromium-{}\u{e9}-Default", "a".repeat(31)),
+            format!("brave-{}\u{1F600}", "b".repeat(30)),
+            format!("chrome-{}\u{e9}", "a".repeat(32)),
+            "chrome-\u{e9}".to_owned(),
+            "brave-".to_owned(),
+        ] {
+            assert!(!is_pwa(&id.to_lowercase()), "{id:?}");
+            // Reached from every shell focus and from pairing.
+            let _ = is_browser(&id);
+            let _ = browser_family(&id);
+        }
+        // A real PWA id followed by a non-ASCII profile is still a PWA.
+        assert!(is_pwa(&format!("chrome-{}-pr\u{f6}fil", "a".repeat(32))));
+        assert_eq!(
+            browser_family(&format!("chrome-{}-Pr\u{f6}fil", "a".repeat(32))),
+            None
+        );
+    }
+
+    /// A small deterministic generator (xorshift) of edge-case UTF-8: no
+    /// public function here may panic on any string.
+    #[test]
+    fn arbitrary_utf8_never_panics_the_title_and_family_functions() {
+        const PIECES: &[&str] = &[
+            "",
+            "a",
+            "p",
+            "q",
+            "-",
+            "_",
+            ".",
+            " ",
+            "\u{2014}",
+            "\u{e9}",
+            "\u{20ac}",
+            "\u{1F600}",
+            "\u{0}",
+            "\n",
+            "\t",
+            "\u{7f}",
+            "\u{200b}",
+            "\u{fffd}",
+            "chrome-",
+            "chromium-",
+            "brave-",
+            "crx_",
+            "FFPWA-",
+            "firefox",
+            "zen",
+            " - Chromium",
+            " \u{2014} Mozilla Firefox",
+            " \u{2014} Zen",
+            "-Default",
+            "Profile_1",
+        ];
+        let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut inputs: Vec<String> =
+            vec![String::new(), "x".repeat(100_000), "\u{e9}".repeat(50_000)];
+        // A multi-byte character at every byte offset 0..=40 after each prefix.
+        for prefix in ["", "chrome-", "chromium-", "brave-", "crx_", "ffpwa-"] {
+            for n in 0..=40 {
+                for ch in ["\u{e9}", "\u{20ac}", "\u{1F600}"] {
+                    inputs.push(format!("{prefix}{}{ch}", "a".repeat(n)));
+                    inputs.push(format!("{prefix}{}{ch}-Default", "p".repeat(n)));
+                }
+            }
+        }
+        for _ in 0..3_000 {
+            let len = (next() % 12) as usize;
+            let s: String = (0..len)
+                .map(|_| PIECES[(next() % PIECES.len() as u64) as usize])
+                .collect();
+            inputs.push(s);
+        }
+        for (i, a) in inputs.iter().enumerate() {
+            let b = &inputs[(i * 7 + 3) % inputs.len()];
+            let _ = is_pwa(&a.to_ascii_lowercase());
+            let _ = is_browser(a);
+            let _ = browser_family(a);
+            for max in [0, 1, 5, 64, 1024] {
+                let _ = sanitize_title_pattern(a, b, max);
+                let _ = tab_title_matches(a, b, a, max);
+                let _ = tab_title_matches("firefox", a, b, max);
+                let _ = tab_title_matches("chromium", b, a, max);
+            }
+        }
     }
 }

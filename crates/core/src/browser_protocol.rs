@@ -528,6 +528,20 @@ mod tests {
     }
 
     #[test]
+    fn debug_of_non_ascii_messages_never_panics() {
+        for n in 2040..2052 {
+            let f = Focus {
+                profile: Some("\u{e9}".into()),
+                token: Some(WireToken::new("\u{20ac}")),
+                url: Some(format!("https://a.test/{}\u{1F600}?\u{e9}", "a".repeat(n))),
+                title: Some("\u{e9}".repeat(n)),
+                ts: 1,
+            };
+            let _ = format!("{f:?}");
+        }
+    }
+
+    #[test]
     fn socket_path_is_under_the_worklens_directory() {
         assert_eq!(
             socket_path(std::path::Path::new("/run/user/1")),

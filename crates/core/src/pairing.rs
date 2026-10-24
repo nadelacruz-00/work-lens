@@ -958,6 +958,26 @@ mod tests {
     }
 
     #[test]
+    fn non_ascii_browsers_names_and_titles_never_panic() {
+        let (store, _) = setup();
+        let pwa_like = format!("chrome-{}\u{e9}", "a".repeat(31));
+        let mut m = msg(Some(&pwa_like), TOKEN, BrowserKind::Focus, NOW);
+        m.profile = format!("{}\u{1F600}", "W".repeat(255));
+        m.title = Some("\u{e9}".repeat(3000));
+        m.url = Some(format!(
+            "https://\u{e9}.test/{}?q=\u{e9}",
+            "\u{20ac}".repeat(1000)
+        ));
+        let _ = format!("{m:?}");
+        admit(&store, &m, NOW).unwrap();
+        let p = only_pending(&store);
+        assert!(p.name.len() <= MAX_PROFILE_NAME_BYTES);
+        assert!(approve(&store, p.id, NOW).unwrap());
+        let (status, _) = admitted(&store, &m, NOW);
+        assert_eq!(status, TokenStatus::Approved);
+    }
+
+    #[test]
     fn the_stored_browser_is_cut_to_64_bytes_on_a_char_boundary() {
         let (store, _) = setup();
         // 63 ASCII bytes then a 2-byte char straddling the limit.
