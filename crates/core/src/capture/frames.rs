@@ -464,12 +464,23 @@ impl FrameStore {
         shared: &Arc<Mutex<H>>,
         ceiling_ms: u64,
     ) -> Result<StopReport, StoreError> {
+        Self::await_in_flight_or(shared, ceiling_ms, std::future::pending()).await
+    }
+
+    /// [`Self::await_in_flight`] that also stops waiting when `give_up`
+    /// completes (Stop cancelled): the uploads still running are then
+    /// aborted, failed and spilled the same way.
+    pub async fn await_in_flight_or<H: FrameHost>(
+        shared: &Arc<Mutex<H>>,
+        ceiling_ms: u64,
+        give_up: impl Future<Output = ()>,
+    ) -> Result<StopReport, StoreError> {
         {
             let mut guard = shared.lock().await;
             let parts = guard.frame_parts();
             parts.frames.close_queue(parts.store)?;
         }
-        Self::await_uploads(shared, ceiling_ms).await
+        Self::await_uploads_or(shared, ceiling_ms, give_up).await
     }
 
     /// Waits like [`Self::await_in_flight`] (same ceiling, stragglers failed
@@ -478,6 +489,16 @@ impl FrameStore {
     pub async fn await_uploads<H: FrameHost>(
         shared: &Arc<Mutex<H>>,
         ceiling_ms: u64,
+    ) -> Result<StopReport, StoreError> {
+        Self::await_uploads_or(shared, ceiling_ms, std::future::pending()).await
+    }
+
+    /// [`Self::await_uploads`] that also stops waiting when `give_up`
+    /// completes (Stop cancelled).
+    pub async fn await_uploads_or<H: FrameHost>(
+        shared: &Arc<Mutex<H>>,
+        ceiling_ms: u64,
+        give_up: impl Future<Output = ()>,
     ) -> Result<StopReport, StoreError> {
         let (mut uploads, sleeper, awaited) = {
             let mut guard = shared.lock().await;
@@ -494,7 +515,9 @@ impl FrameStore {
             )
         };
         let mut deadline = sleeper.sleep_ms(ceiling_ms);
+        let mut give_up = std::pin::pin!(give_up);
         let mut failed_tasks = Vec::new();
+        let mut reason = "stop: the upload did not finish within 60 s";
         loop {
             tokio::select! {
                 biased;
@@ -504,6 +527,10 @@ impl FrameStore {
                     Some(Ok(())) => {}
                 },
                 () = &mut deadline => break,
+                () = &mut give_up => {
+                    reason = "stop cancelled before the upload finished";
+                    break;
+                }
             }
         }
         // Dropping the set aborts what is still running; the stragglers'
@@ -517,8 +544,19 @@ impl FrameStore {
         }
         // Only the uploads awaited here can be stragglers: one dispatched
         // meanwhile (the queue may be open) is in the store's own set.
-        let stragglers = parts.frames.fail_stragglers(parts.store, &awaited)?;
+        let stragglers = parts
+            .frames
+            .fail_stragglers(parts.store, &awaited, reason)?;
         Ok(StopReport { stragglers })
+    }
+
+    /// Stop was dropped mid-wait (its future aborted): every upload still
+    /// in flight is aborted, failed and its frames spilled, so no batch is
+    /// left `sending`. Returns how many there were.
+    pub fn fail_in_flight(&mut self, store: &Store) -> Result<usize, StoreError> {
+        self.uploads.abort_all();
+        let all: BTreeSet<i64> = self.in_flight.keys().copied().collect();
+        self.fail_stragglers(store, &all, "stop cancelled before the upload finished")
     }
 
     /// App exit: closes the queue and spills every frame held in memory
@@ -604,12 +642,14 @@ impl FrameStore {
         }
     }
 
-    /// After the Stop ceiling: every upload still in flight is failed and
-    /// its frames spilled. Returns how many there were.
+    /// After the Stop ceiling (or a cancelled Stop): every upload in
+    /// `awaited` still in flight is failed with `reason` and its frames
+    /// spilled. Returns how many there were.
     fn fail_stragglers(
         &mut self,
         store: &Store,
         awaited: &BTreeSet<i64>,
+        reason: &str,
     ) -> Result<usize, StoreError> {
         let ids: Vec<i64> = self
             .in_flight
@@ -624,15 +664,8 @@ impl FrameStore {
         let n = stragglers.len();
         for (batch_id, entry) in stragglers {
             entry.abort.abort();
-            tracing::warn!(
-                batch_id,
-                "upload still running at the Stop ceiling; spilling"
-            );
-            self.fail_batch(
-                store,
-                batch_id,
-                "stop: the upload did not finish within 60 s",
-            )?;
+            tracing::warn!(batch_id, reason, "upload still running; spilling");
+            self.fail_batch(store, batch_id, reason)?;
             self.spill(store, batch_id, entry.frames)?;
         }
         self.sync_pending_since(store)?;

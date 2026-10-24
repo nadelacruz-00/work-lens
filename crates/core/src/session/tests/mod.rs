@@ -318,6 +318,7 @@ fn pass2(client: Arc<FakeLlmClient>) -> Pass2Deps {
         fallback_models: Vec::new(),
         never_include: Vec::new(),
         day: day(),
+        cancel: CancelToken::new(),
     }
 }
 

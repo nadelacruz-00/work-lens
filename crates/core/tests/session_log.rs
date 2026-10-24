@@ -13,7 +13,7 @@ use worklens_core::capture::frames::{BatchSender, OutgoingBatch};
 use worklens_core::capture::policy::{CaptureTarget, CapturedImage, Capturer};
 use worklens_core::llm::{FakeLlmClient, RetryPolicy, SummariseReport};
 use worklens_core::session::{
-    Command, FrameKeySource, Pass2Deps, Phase, Session, SessionDeps, SessionError,
+    CancelToken, Command, FrameKeySource, Pass2Deps, Phase, Session, SessionDeps, SessionError,
 };
 use worklens_core::store::Store;
 use worklens_core::time::{DayRange, FakeClock, FakeTimer};
@@ -98,6 +98,7 @@ async fn rejected_commands_are_logged() {
         fallback_models: Vec::new(),
         never_include: Vec::new(),
         day,
+        cancel: CancelToken::new(),
     };
 
     assert!(matches!(

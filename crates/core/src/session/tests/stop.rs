@@ -352,3 +352,177 @@ async fn an_upload_still_running_at_the_60_s_ceiling_is_spilled_and_not_retried(
         "pass 2 runs without the straggler's result"
     );
 }
+
+// ---- cancel safety (S4 final review I2, M5) ----
+
+/// The Stop task is aborted while it waits for an upload: the session is
+/// idle again, a new recording can start, and the batch is failed and
+/// spilled encrypted, never left `sending`.
+#[tokio::test]
+async fn aborting_stop_mid_wait_leaves_the_session_idle_and_the_batch_spilled() {
+    let h = recorded().await;
+    let hold = Arc::new(Semaphore::new(0));
+    *h.sender.hold.lock().unwrap() = Some(hold.clone());
+    let client = Arc::new(FakeLlmClient::new());
+
+    let session = h.session.clone();
+    let pass2_client = client.clone();
+    let stop = tokio::spawn(async move { session.stop_and_summarize(pass2(pass2_client)).await });
+    run_ready().await;
+    assert_eq!(h.phase().await, Phase::Summarizing);
+    assert_eq!(h.sender.sent(), vec![1], "Stop sent the open batch");
+
+    stop.abort();
+    assert!(stop.await.unwrap_err().is_cancelled());
+    run_ready().await;
+    assert_eq!(h.phase().await, Phase::Idle);
+    assert_eq!(
+        h.text("SELECT state FROM batches WHERE id = 1")
+            .await
+            .as_deref(),
+        Some("failed")
+    );
+    assert_eq!(
+        h.i64(
+            "SELECT count(*) FROM frames WHERE state = 'spilled' AND bytes_encrypted IS NOT NULL"
+        )
+        .await,
+        1
+    );
+    assert!(client.requests().is_empty(), "no pass 2");
+    assert_eq!(h.i64("SELECT count(*) FROM eod_drafts").await, 0);
+    let id = h.session.status().await.session_id.unwrap();
+    assert_eq!(h.session_row(id).await.0, "idle");
+    h.session.start().await.unwrap();
+    assert_eq!(h.phase().await, Phase::Recording);
+}
+
+#[tokio::test]
+async fn cancelling_stop_mid_wait_spills_skips_pass_2_and_returns_cancelled() {
+    let h = recorded().await;
+    let hold = Arc::new(Semaphore::new(0));
+    *h.sender.hold.lock().unwrap() = Some(hold.clone());
+    let client = Arc::new(FakeLlmClient::new());
+    client.push_complete(Ok(completion(DRAFT_JSON)));
+    let deps = pass2(client.clone());
+    let cancel = deps.cancel.clone();
+
+    let session = h.session.clone();
+    let stop = tokio::spawn(async move { session.stop_and_summarize(deps).await });
+    run_ready().await;
+    assert_eq!(h.phase().await, Phase::Summarizing);
+    cancel.cancel();
+    let outcome = stop.await.unwrap().unwrap();
+    assert!(matches!(outcome, SummaryOutcome::Cancelled), "{outcome:?}");
+    assert_eq!(h.phase().await, Phase::Idle);
+    assert_eq!(
+        h.text("SELECT state FROM batches WHERE id = 1")
+            .await
+            .as_deref(),
+        Some("failed")
+    );
+    assert_eq!(
+        h.text("SELECT last_error FROM batches WHERE id = 1")
+            .await
+            .as_deref(),
+        Some("stop cancelled before the upload finished")
+    );
+    assert_eq!(
+        h.i64(
+            "SELECT count(*) FROM frames WHERE state = 'spilled' AND bytes_encrypted IS NOT NULL"
+        )
+        .await,
+        1
+    );
+    assert_eq!(h.sender.sent(), vec![1], "no retry after a cancel");
+    assert!(client.requests().is_empty(), "pass 2 skipped");
+    assert_eq!(h.i64("SELECT count(*) FROM eod_drafts").await, 0);
+    // The held upload, released now, changes nothing.
+    hold.add_permits(1);
+    run_ready().await;
+    assert_eq!(
+        h.text("SELECT state FROM batches WHERE id = 1")
+            .await
+            .as_deref(),
+        Some("failed")
+    );
+}
+
+#[tokio::test]
+async fn cancelling_stop_during_pass_2_keeps_the_previous_draft() {
+    let h = recorded().await;
+    let previous = h
+        .session
+        .with_store(|s| {
+            insert_draft(s, day().day, &draft("Earlier draft"), None, None, T0).unwrap()
+        })
+        .await;
+    // The first pass-2 attempt times out; the retry waits on the fake timer.
+    let client = Arc::new(FakeLlmClient::new());
+    client.push_complete(Err(LlmError::Timeout));
+    client.push_complete(Ok(completion(DRAFT_JSON)));
+    let deps = pass2(client.clone());
+    let cancel = deps.cancel.clone();
+
+    let session = h.session.clone();
+    let stop = tokio::spawn(async move { session.stop_and_summarize(deps).await });
+    run_ready().await;
+    assert_eq!(client.requests().len(), 1, "pass 2 is running");
+    assert!(!stop.is_finished());
+    cancel.cancel();
+    let outcome = stop.await.unwrap().unwrap();
+    assert!(matches!(outcome, SummaryOutcome::Cancelled), "{outcome:?}");
+    assert_eq!(h.phase().await, Phase::Idle);
+    let latest = h
+        .session
+        .with_store(|s| latest_draft(s, day().day).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(latest.id, previous, "draft untouched");
+    assert_eq!(h.i64("SELECT count(*) FROM eod_drafts").await, 1);
+    h.advance(10 * MIN).await;
+    assert_eq!(client.requests().len(), 1, "no retry after the cancel");
+}
+
+/// M5: shutdown while summarizing cancels Stop and waits for it, so the
+/// old Stop can never act on a later recording.
+#[tokio::test]
+async fn shutdown_while_summarizing_cancels_stop_and_waits_for_it() {
+    let h = recorded().await;
+    let hold = Arc::new(Semaphore::new(0));
+    *h.sender.hold.lock().unwrap() = Some(hold.clone());
+    let client = Arc::new(FakeLlmClient::new());
+    client.push_complete(Ok(completion(DRAFT_JSON)));
+
+    let session = h.session.clone();
+    let pass2_client = client.clone();
+    let stop = tokio::spawn(async move { session.stop_and_summarize(pass2(pass2_client)).await });
+    run_ready().await;
+    assert_eq!(h.phase().await, Phase::Summarizing);
+
+    h.session.shutdown().await.unwrap();
+    run_ready().await;
+    assert!(stop.is_finished(), "shutdown waited for Stop");
+    let outcome = stop.await.unwrap().unwrap();
+    assert!(matches!(outcome, SummaryOutcome::Cancelled), "{outcome:?}");
+    assert_eq!(h.phase().await, Phase::Idle);
+    assert!(client.requests().is_empty());
+    assert_eq!(
+        h.text("SELECT state FROM batches WHERE id = 1")
+            .await
+            .as_deref(),
+        Some("failed")
+    );
+
+    // A later recording is not touched by the old Stop.
+    h.sender.hold.lock().unwrap().take();
+    h.session.start().await.unwrap();
+    h.focus(win("code", "lib.rs", 4, h.now())).await;
+    h.advance(1_500).await;
+    assert_eq!(
+        h.i64("SELECT count(*) FROM frames WHERE state = 'captured'")
+            .await,
+        1,
+        "the new recording's frame is held for its batch, not spilled"
+    );
+}

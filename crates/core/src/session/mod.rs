@@ -57,6 +57,13 @@
 //! waits; with none left the spills are not retried. Then pass 2 runs on
 //! the day (ruling R8). See `stop` for the outcomes.
 //!
+//! Stop is cancel-safe (spec: "cancellable → batches spill, draft
+//! untouched"): [`Pass2Deps::cancel`] ends it at any await with
+//! [`SummaryOutcome::Cancelled`], and dropping or aborting its future does
+//! the same through a guard; either way the uploads still running are
+//! failed and spilled and the session is idle again. [`Session::shutdown`]
+//! (exit only) cancels a running Stop and waits for it.
+//!
 //! # Launch recovery
 //!
 //! [`Session::open`] (app launch) reports frames lost from memory and
@@ -184,6 +191,10 @@ impl From<rusqlite::Error> for SessionError {
 /// What Stop & Summarize produced (spec F4).
 #[derive(Debug)]
 pub enum SummaryOutcome {
+    /// Cancelled through [`Pass2Deps::cancel`] (or by [`Session::shutdown`]):
+    /// the uploads still running were failed and spilled, pass 2 did not
+    /// run (or its result was dropped), the draft is untouched.
+    Cancelled,
     /// Pass 2 wrote a new draft for the day.
     Drafted(StoredDraft),
     /// Nothing recorded for the day: pass 2 was not called, no draft.
@@ -237,6 +248,49 @@ impl SessionDeps {
     }
 }
 
+/// Cancels one Stop & Summarize (spec: "cancellable → batches spill, draft
+/// untouched"). Clone it before handing it to [`Pass2Deps`]; `cancel` on
+/// any clone ends that Stop. Use a fresh token for every Stop: a cancelled
+/// token cancels at once.
+#[derive(Clone)]
+pub struct CancelToken(Arc<tokio::sync::watch::Sender<bool>>);
+
+impl CancelToken {
+    pub fn new() -> Self {
+        Self(Arc::new(tokio::sync::watch::Sender::new(false)))
+    }
+
+    /// Cancels the Stop holding this token (idempotent).
+    pub fn cancel(&self) {
+        self.0.send_replace(true);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    /// Completes once [`Self::cancel`] has been called.
+    pub async fn cancelled(&self) {
+        let mut rx = self.0.subscribe();
+        // The sender lives in `self`, so the wait cannot fail.
+        let _ = rx.wait_for(|cancelled| *cancelled).await;
+    }
+}
+
+impl Default for CancelToken {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for CancelToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("CancelToken")
+            .field(&self.is_cancelled())
+            .finish()
+    }
+}
+
 /// What pass 2 needs besides the session's clock and sleeper (ruling R8).
 pub struct Pass2Deps {
     pub client: Arc<dyn LlmClient>,
@@ -246,6 +300,9 @@ pub struct Pass2Deps {
     pub never_include: Vec<String>,
     /// The local day to summarise (the caller knows the time zone).
     pub day: DayRange,
+    /// Cancels this Stop (the user's Cancel; also used by
+    /// [`Session::shutdown`]).
+    pub cancel: CancelToken,
 }
 
 /// A snapshot of the session for the UI.
@@ -305,6 +362,8 @@ pub struct SessionState {
     hidden_apps: BTreeSet<String>,
     /// Capture pause reasons (R21), re-applied to each new policy.
     capture_paused: BTreeSet<PauseReason>,
+    /// The Stop & Summarize in progress (phase `summarizing`).
+    stopping: Option<stop::Stopping>,
     next_token: u64,
     deps: SessionDeps,
 }
@@ -348,6 +407,7 @@ impl Session {
             current_row: None,
             hidden_apps: BTreeSet::new(),
             capture_paused: BTreeSet::new(),
+            stopping: None,
             next_token: 0,
             deps: deps.clone(),
         };
@@ -429,10 +489,19 @@ impl Session {
         }
     }
 
-    /// App exit: closes the open rows, then spills every frame held in
-    /// memory (`FrameStore::spill_all_on_exit`) and ends the recording.
-    /// Returns the frames spilled.
+    /// App exit only (not close-to-tray): closes the open rows, then spills
+    /// every frame held in memory (`FrameStore::spill_all_on_exit`) and ends
+    /// the recording. A Stop & Summarize in progress is cancelled first
+    /// (through its [`CancelToken`]) and awaited, so it can never act on a
+    /// later recording; that Stop returns [`SummaryOutcome::Cancelled`]. The
+    /// Stop's future must be polled (spawned) or dropped meanwhile, or this
+    /// waits for it. Returns the frames spilled.
     pub async fn shutdown(&self) -> Result<usize, SessionError> {
+        let stopping = self.shared.lock().await.stopping.clone();
+        if let Some(stopping) = stopping {
+            tracing::info!("shutdown: cancelling Stop & Summarize");
+            stopping.cancel_and_wait().await;
+        }
         // A key that became available since start encrypts the spill.
         let key = self.deps.keys.frame_key().await;
         let mut st = self.shared.lock().await;
