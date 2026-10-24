@@ -162,6 +162,11 @@ jobs:
         working-directory: extensions/browser
         run: npm ci
 
+      # The dev toolchain (vite, vitest, typescript) builds the shipped bundle.
+      - name: npm audit
+        working-directory: extensions/browser
+        run: npm audit --audit-level=high
+
       - name: npm test
         working-directory: extensions/browser
         run: npm test
