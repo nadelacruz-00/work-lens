@@ -46,7 +46,8 @@
 //!    timer).
 //! 5. When the last native host disconnects, call
 //!    [`Gate::on_helper_disconnected`] and act on a returned change as above
-//!    (a Deny before the first capture means: hide the written row).
+//!    (a Deny before the first capture means: hide the written row), then
+//!    drain [`Gate::take_revoked`] (earlier uncaptured event-allowed rows).
 //! 6. **Task 6 obligation, earlier rows:** after writing a focus's shell row,
 //!    call [`Gate::on_row_written`] with its id. After every
 //!    [`Gate::on_browser_event`], drain [`Gate::take_revoked`] and call
@@ -447,9 +448,17 @@ impl Gate {
     /// focus, or an event-allowed one not yet captured, is denied as
     /// `helper_offline` (no event or blur can arrive to confirm or revoke
     /// it); after the first capture it keeps its Allow but loses periodic
-    /// capture. Non-browser windows are unaffected. Returns the changed
-    /// decision, if any (a Deny after a written row means: hide it).
+    /// capture. Non-browser windows are unaffected. Earlier event-allowed
+    /// focuses still revocable (uncaptured, inside their blur window) are
+    /// revoked too, as `helper_offline`: drain [`Gate::take_revoked`].
+    /// Returns the changed decision, if any (a Deny after a written row
+    /// means: hide it).
     pub fn on_helper_disconnected(&mut self) -> Option<GateDecision> {
+        self.revoked
+            .extend(self.previous.drain(..).map(|p| RevokedRow {
+                event_id: p.row_id,
+                reason: HiddenReason::HelperOffline,
+            }));
         let c = self.current.as_mut()?;
         match &mut c.state {
             State::Pending { .. }
@@ -1589,6 +1598,35 @@ mod tests {
         h.act(d.unwrap());
         assert!(!h.settle());
         assert_eq!(h.shell_row(T0), (1, Some("helper_offline".into()), None));
+        h.assert_privacy();
+    }
+
+    #[test]
+    fn helper_disconnect_revokes_previous_uncaptured_allows() {
+        let mut h = H::new();
+        let p_row = personal_allowed_by_in_skew_event(&mut h);
+        // Focus moves on before P's settle capture; no blur can arrive once
+        // the helper is gone, so P's event-allowed row is revoked.
+        h.shell(win("org.gnome.Terminal", "make", 9, T0 + 60));
+        let q_row = h.row_id.unwrap();
+        h.clock.set_ms(T0 + 200);
+        h.connected = false;
+        // The terminal (current focus) needs no helper: no change for it.
+        assert_eq!(h.gate.on_helper_disconnected(), None);
+        let revoked = h.hide_revoked();
+        assert_eq!(
+            revoked,
+            vec![RevokedRow {
+                event_id: p_row,
+                reason: HiddenReason::HelperOffline
+            }]
+        );
+        assert_eq!(
+            row_by_id(&h, p_row),
+            (1, Some("helper_offline".into()), None, None)
+        );
+        assert_eq!(row_by_id(&h, q_row).0, 0);
+        assert_eq!(h.captures(PERSONAL_WIN), 0);
         h.assert_privacy();
     }
 
