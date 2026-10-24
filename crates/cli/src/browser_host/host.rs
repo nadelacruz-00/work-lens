@@ -8,12 +8,14 @@ use std::collections::VecDeque;
 use std::io::{self, Write};
 
 use worklens_core::browser_protocol::{
-    BrowserMessage, FrameError, HostReply, IpcMessage, PROTOCOL, write_ipc_frame,
+    BrowserMessage, FrameError, HostReply, IpcMessage, MAX_FRAME, PROTOCOL, write_ipc_frame,
     write_native_frame,
 };
 
 /// Messages kept while the app is absent (spec: 1,000, oldest dropped).
 pub const BUFFER_CAPACITY: usize = 1000;
+/// ... and at most this many encoded bytes (a focus carries a title and URL).
+pub const BUFFER_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 /// Opens the stream to the app. Tests use a fake; production a Unix socket.
 pub trait Connector {
@@ -26,8 +28,6 @@ pub trait Connector {
 pub enum BadFrame {
     #[error("frame of {0} bytes exceeds 1 MiB")]
     TooLarge(usize),
-    #[error("frame ends inside its body")]
-    Truncated,
     #[error("frame is not valid JSON")]
     NotJson,
     #[error("frame has no \"type\"")]
@@ -49,6 +49,8 @@ pub struct HostConfig {
     pub browser: String,
     pub host_version: String,
     pub capacity: usize,
+    /// Total encoded bytes kept while the app is absent.
+    pub max_bytes: usize,
 }
 
 pub struct Host<C: Connector, W: Write> {
@@ -56,7 +58,9 @@ pub struct Host<C: Connector, W: Write> {
     connector: C,
     cfg: HostConfig,
     conn: Option<C::Stream>,
-    buffer: VecDeque<IpcMessage>,
+    /// Encoded message bodies, oldest first.
+    buffer: VecDeque<Vec<u8>>,
+    buffer_bytes: usize,
 }
 
 impl<C: Connector, W: Write> Host<C, W> {
@@ -67,12 +71,18 @@ impl<C: Connector, W: Write> Host<C, W> {
             cfg,
             conn: None,
             buffer: VecDeque::new(),
+            buffer_bytes: 0,
         }
     }
 
     #[cfg(test)]
     pub fn is_connected(&self) -> bool {
         self.conn.is_some()
+    }
+
+    #[cfg(test)]
+    pub fn buffered_bytes(&self) -> usize {
+        self.buffer_bytes
     }
 
     #[cfg(test)]
@@ -92,23 +102,20 @@ impl<C: Connector, W: Write> Host<C, W> {
         match msg {
             BrowserMessage::Hello(_) => self.reply_hello(),
             BrowserMessage::Focus(f) => {
-                self.forward(IpcMessage::Focus(f));
+                self.forward(&IpcMessage::Focus(f));
                 Ok(())
             }
             BrowserMessage::Blur(b) => {
-                self.forward(IpcMessage::Blur(b));
+                self.forward(&IpcMessage::Blur(b));
                 Ok(())
             }
         }
     }
 
-    /// Handles a frame the codec rejected: always a [`HostError::BadFrame`]
-    /// for the caller to log; the loop carries on.
-    pub fn handle_frame_error(&mut self, err: &FrameError) -> Result<(), HostError> {
-        Err(HostError::BadFrame(match err {
-            FrameError::TooLarge(n) => BadFrame::TooLarge(*n),
-            _ => BadFrame::Truncated,
-        }))
+    /// Handles a frame the codec rejected as longer than 1 MiB: always a
+    /// [`HostError::BadFrame`] for the caller to log; the loop carries on.
+    pub fn handle_oversize(&mut self, len: usize) -> Result<(), HostError> {
+        Err(HostError::BadFrame(BadFrame::TooLarge(len)))
     }
 
     /// Tries to (re)connect when disconnected and flushes the buffer.
@@ -124,14 +131,23 @@ impl<C: Connector, W: Write> Host<C, W> {
             protocol: PROTOCOL,
             browser: self.cfg.browser.clone(),
         };
-        if send(&mut stream, &hello).is_err() {
+        let Ok(body) = serde_json::to_vec(&hello) else {
+            return;
+        };
+        if write_ipc_frame(&mut stream, &body).is_err() {
             return;
         }
         while let Some(front) = self.buffer.front() {
-            if send(&mut stream, front).is_err() {
-                return;
+            match write_ipc_frame(&mut stream, front) {
+                Ok(()) => {}
+                // Cannot happen (bodies are checked before buffering), but
+                // one unsendable body must never block the rest.
+                Err(FrameError::TooLarge(_)) => {}
+                Err(_) => return,
             }
-            self.buffer.pop_front();
+            if let Some(done) = self.buffer.pop_front() {
+                self.buffer_bytes -= done.len();
+            }
         }
         eprintln!("worklens browser-host: connected to the app");
         self.conn = Some(stream);
@@ -150,52 +166,63 @@ impl<C: Connector, W: Write> Host<C, W> {
     }
 
     /// Sends on the live connection, or buffers (dropping the oldest beyond
-    /// the capacity) when there is none or the write fails.
-    fn forward(&mut self, msg: IpcMessage) {
-        if let Some(stream) = self.conn.as_mut() {
-            if send(stream, &msg).is_ok() {
+    /// the count and byte caps) when there is none or the write fails. A
+    /// message that cannot be encoded within the frame limit is dropped (it
+    /// would fail on every connection) and logged without its content.
+    fn forward(&mut self, msg: &IpcMessage) {
+        let body = match serde_json::to_vec(msg) {
+            Ok(body) if body.len() <= MAX_FRAME => body,
+            _ => {
+                eprintln!("worklens browser-host: dropped a message too large to forward");
                 return;
             }
-            eprintln!("worklens browser-host: lost the app connection");
-            self.conn = None;
+        };
+        if let Some(stream) = self.conn.as_mut() {
+            match write_ipc_frame(stream, &body) {
+                Ok(()) => return,
+                Err(_) => {
+                    eprintln!("worklens browser-host: lost the app connection");
+                    self.conn = None;
+                }
+            }
         }
-        if self.buffer.len() >= self.cfg.capacity {
-            self.buffer.pop_front();
+        self.buffer_bytes += body.len();
+        self.buffer.push_back(body);
+        while self.buffer.len() > self.cfg.capacity || self.buffer_bytes > self.cfg.max_bytes {
+            match self.buffer.pop_front() {
+                Some(old) => self.buffer_bytes -= old.len(),
+                None => break,
+            }
         }
-        self.buffer.push_back(msg);
     }
-}
-
-fn send<W: Write>(w: &mut W, msg: &IpcMessage) -> Result<(), FrameError> {
-    let body = serde_json::to_vec(msg).map_err(|e| FrameError::Io(e.into()))?;
-    write_ipc_frame(w, &body)
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod fakes {
     use std::cell::RefCell;
+    use std::io::{self, Write};
     use std::rc::Rc;
 
-    use worklens_core::browser_protocol::{
-        FrameError, IpcMessage, MAX_FRAME, PROTOCOL, read_ipc_frame, read_native_frame,
-    };
+    use worklens_core::browser_protocol::{IpcMessage, read_ipc_frame};
 
-    use super::*;
+    use super::Connector;
 
     /// What the fake app has received, as frame bodies.
     #[derive(Default)]
-    struct App {
-        up: bool,
-        received: Vec<u8>,
-        connects: usize,
+    pub struct App {
+        pub up: bool,
+        /// The app comes up at this connection attempt (1-based).
+        pub up_at_attempt: Option<usize>,
+        pub received: Vec<u8>,
+        pub connects: usize,
         /// Writes after this many bytes fail (simulates the app dying).
-        fail_after: Option<usize>,
+        pub fail_after: Option<usize>,
     }
 
     #[derive(Clone, Default)]
-    struct FakeConnector(Rc<RefCell<App>>);
+    pub struct FakeConnector(pub Rc<RefCell<App>>);
 
-    struct FakeStream(Rc<RefCell<App>>);
+    pub struct FakeStream(Rc<RefCell<App>>);
 
     impl Write for FakeStream {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
@@ -218,6 +245,9 @@ mod tests {
         fn connect(&mut self) -> io::Result<FakeStream> {
             let mut app = self.0.borrow_mut();
             app.connects += 1;
+            if app.up_at_attempt.is_some_and(|n| app.connects >= n) {
+                app.up = true;
+            }
             if app.up {
                 Ok(FakeStream(self.0.clone()))
             } else {
@@ -227,7 +257,7 @@ mod tests {
     }
 
     impl FakeConnector {
-        fn messages(&self) -> Vec<IpcMessage> {
+        pub fn messages(&self) -> Vec<IpcMessage> {
             let app = self.0.borrow();
             let mut r = std::io::Cursor::new(app.received.clone());
             let mut out = Vec::new();
@@ -237,6 +267,14 @@ mod tests {
             out
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use worklens_core::browser_protocol::{IpcMessage, MAX_FRAME, PROTOCOL, read_native_frame};
+
+    use super::fakes::FakeConnector;
+    use super::*;
 
     fn host(app: &FakeConnector) -> Host<FakeConnector, Vec<u8>> {
         Host::new(
@@ -246,6 +284,7 @@ mod tests {
                 browser: "firefox".into(),
                 host_version: "9.9.9".into(),
                 capacity: BUFFER_CAPACITY,
+                max_bytes: BUFFER_MAX_BYTES,
             },
         )
     }
@@ -338,9 +377,7 @@ mod tests {
         app.0.borrow_mut().up = true;
         let mut h = host(&app);
         h.tick();
-        let err = h
-            .handle_frame_error(&FrameError::TooLarge(MAX_FRAME + 1))
-            .unwrap_err();
+        let err = h.handle_oversize(MAX_FRAME + 1).unwrap_err();
         assert!(matches!(
             err,
             HostError::BadFrame(BadFrame::TooLarge(n)) if n == MAX_FRAME + 1
@@ -440,5 +477,77 @@ mod tests {
         h.handle_frame(br#"{"type":"blur","profile":"Work","token":"t","ts":4}"#)
             .unwrap();
         assert!(matches!(app.messages()[1], IpcMessage::Blur(_)));
+    }
+
+    #[test]
+    fn every_hello_is_answered_even_without_ext_version() {
+        let app = FakeConnector::default();
+        let mut h = host(&app);
+        h.handle_frame(br#"{"type":"hello"}"#).unwrap();
+        h.handle_frame(br#"{"type":"hello","profile":"W","token":"t"}"#)
+            .unwrap();
+        assert_eq!(replies(&h).len(), 2);
+    }
+
+    /// A focus frame of exactly MAX_FRAME bytes that omits url and title:
+    /// re-encoding adds `"url":null,"title":null`, so it no longer fits.
+    fn frame_too_big_after_reencode() -> Vec<u8> {
+        let wrap = |pad: &str| {
+            format!(r#"{{"type":"focus","profile":"{pad}","token":"t","ts":1}}"#).into_bytes()
+        };
+        let pad = "p".repeat(MAX_FRAME - wrap("").len());
+        let frame = wrap(&pad);
+        assert_eq!(frame.len(), MAX_FRAME);
+        frame
+    }
+
+    #[test]
+    fn an_unencodable_message_is_dropped_without_blocking_the_flush() {
+        let app = FakeConnector::default();
+        let mut h = host(&app);
+        h.handle_frame(&frame_too_big_after_reencode()).unwrap();
+        assert_eq!(h.buffered(), 0, "never buffered");
+        h.handle_frame(&focus(7)).unwrap();
+        app.0.borrow_mut().up = true;
+        h.tick();
+        let msgs = app.messages();
+        assert_eq!(msgs.len(), 2, "hostHello and the normal event");
+        assert_eq!(focus_ts(&msgs[1]), 7);
+        // Connected: an unencodable message neither drops the connection nor
+        // stops the next event.
+        h.handle_frame(&frame_too_big_after_reencode()).unwrap();
+        assert!(h.is_connected());
+        h.handle_frame(&focus(8)).unwrap();
+        assert_eq!(focus_ts(&app.messages()[2]), 8);
+    }
+
+    #[test]
+    fn the_buffer_is_also_capped_by_total_bytes_dropping_the_oldest() {
+        let app = FakeConnector::default();
+        let mut h = host(&app);
+        let big = |n: i64| {
+            format!(
+                r#"{{"type":"focus","profile":"W","token":"t","url":null,"title":"{}","ts":{n}}}"#,
+                "t".repeat(700_000)
+            )
+            .into_bytes()
+        };
+        for n in 1..=20 {
+            h.handle_frame(&big(n)).unwrap();
+        }
+        assert!(
+            h.buffered_bytes() <= BUFFER_MAX_BYTES,
+            "{}",
+            h.buffered_bytes()
+        );
+        let before_flush = h.buffered();
+        assert!((10..20).contains(&before_flush), "{before_flush}");
+        app.0.borrow_mut().up = true;
+        h.tick();
+        let msgs = app.messages();
+        assert_eq!(focus_ts(msgs.last().unwrap()), 20, "the newest is kept");
+        let kept = msgs.len() as i64 - 1;
+        assert_eq!(kept as usize, before_flush);
+        assert_eq!(focus_ts(&msgs[1]), 20 - kept + 1, "a contiguous newest run");
     }
 }

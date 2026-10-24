@@ -5,8 +5,10 @@
 use std::io::Read;
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixListener;
-use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use worklens_core::browser_protocol::{
     IpcMessage, PROTOCOL, read_ipc_frame, read_native_frame, write_native_frame,
@@ -14,8 +16,45 @@ use worklens_core::browser_protocol::{
 
 const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
-fn spawn(runtime: &std::path::Path) -> Child {
-    Command::new(env!("CARGO_BIN_EXE_worklens"))
+/// The host process; killed on drop, and by a watchdog after 30 s, so a
+/// regression fails the test instead of hanging CI.
+struct Host {
+    child: Arc<Mutex<Child>>,
+    done: Arc<AtomicBool>,
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::SeqCst);
+        if let Ok(mut c) = self.child.lock() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+impl Host {
+    fn wait(&self, within: Duration) -> ExitStatus {
+        let end = Instant::now() + within;
+        loop {
+            if let Some(status) = self.child.lock().unwrap().try_wait().unwrap() {
+                return status;
+            }
+            assert!(Instant::now() < end, "the host did not exit");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+fn spawn(
+    runtime: &std::path::Path,
+) -> (
+    Host,
+    std::process::ChildStdin,
+    std::process::ChildStdout,
+    std::process::ChildStderr,
+) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_worklens"))
         .args(["browser-host", "--browser", "Zen", "--retry-ms", "20"])
         // A browser passes its origin or manifest path and extension id.
         .args(["chrome-extension://abcdef/", "worklens@example"])
@@ -24,7 +63,29 @@ fn spawn(runtime: &std::path::Path) -> Child {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .unwrap()
+        .unwrap();
+    let io = (
+        child.stdin.take().unwrap(),
+        child.stdout.take().unwrap(),
+        child.stderr.take().unwrap(),
+    );
+    let host = Host {
+        child: Arc::new(Mutex::new(child)),
+        done: Arc::new(AtomicBool::new(false)),
+    };
+    let (child, done) = (host.child.clone(), host.done.clone());
+    std::thread::spawn(move || {
+        for _ in 0..300 {
+            if done.load(Ordering::SeqCst) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if let Ok(mut c) = child.lock() {
+            let _ = c.kill();
+        }
+    });
+    (host, io.0, io.1, io.2)
 }
 
 fn focus_frame(ts: i64) -> Vec<u8> {
@@ -37,9 +98,7 @@ fn focus_frame(ts: i64) -> Vec<u8> {
 #[test]
 fn answers_hello_with_the_app_absent_and_exits_when_stdin_closes() {
     let runtime = tempfile::tempdir().unwrap();
-    let mut child = spawn(runtime.path());
-    let mut stdin = child.stdin.take().unwrap();
-    let mut stdout = child.stdout.take().unwrap();
+    let (host, mut stdin, mut stdout, mut stderr_pipe) = spawn(runtime.path());
     write_native_frame(
         &mut stdin,
         br#"{"type":"hello","profile":null,"token":null,"extVersion":"0.1.0"}"#,
@@ -60,13 +119,8 @@ fn answers_hello_with_the_app_absent_and_exits_when_stdin_closes() {
     stdout.read_to_end(&mut rest).unwrap();
     assert!(rest.is_empty(), "nothing else on stdout");
     let mut stderr = String::new();
-    child
-        .stderr
-        .take()
-        .unwrap()
-        .read_to_string(&mut stderr)
-        .unwrap();
-    assert!(child.wait().unwrap().success());
+    stderr_pipe.read_to_string(&mut stderr).unwrap();
+    assert!(host.wait(Duration::from_secs(10)).success());
     assert!(!stderr.contains(TOKEN), "token logged: {stderr}");
     assert!(!stderr.contains("secret=1"), "query logged: {stderr}");
     assert!(
@@ -79,8 +133,7 @@ fn answers_hello_with_the_app_absent_and_exits_when_stdin_closes() {
 #[test]
 fn flushes_the_buffer_in_order_after_the_app_appears() {
     let runtime = tempfile::tempdir().unwrap();
-    let mut child = spawn(runtime.path());
-    let mut stdin = child.stdin.take().unwrap();
+    let (host, mut stdin, _stdout, _stderr) = spawn(runtime.path());
     write_native_frame(&mut stdin, &focus_frame(1)).unwrap();
     write_native_frame(&mut stdin, &focus_frame(2)).unwrap();
     std::thread::sleep(Duration::from_millis(50));
@@ -88,7 +141,19 @@ fn flushes_the_buffer_in_order_after_the_app_appears() {
     let dir = runtime.path().join("worklens");
     std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
     let listener = UnixListener::bind(dir.join("events.sock")).unwrap();
-    let (mut conn, _) = listener.accept().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut conn = loop {
+        match listener.accept() {
+            Ok((conn, _)) => break conn,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(Instant::now() < deadline, "the host never connected");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => panic!("{e}"),
+        }
+    };
+    conn.set_nonblocking(false).unwrap();
     conn.set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
     let mut next = || -> IpcMessage {
@@ -108,5 +173,5 @@ fn flushes_the_buffer_in_order_after_the_app_appears() {
     write_native_frame(&mut stdin, &focus_frame(3)).unwrap();
     assert!(matches!(next(), IpcMessage::Focus(f) if f.ts == 3));
     drop(stdin);
-    assert!(child.wait().unwrap().success());
+    assert!(host.wait(Duration::from_secs(10)).success());
 }

@@ -21,7 +21,7 @@ pub fn canonical(raw: &str) -> String {
         return UNKNOWN.to_owned();
     }
     if let Some(family) = browser_family(name) {
-        return format!("{family:?}").to_ascii_lowercase();
+        return family.as_str().to_owned();
     }
     let mut lower = name.to_ascii_lowercase();
     let mut end = MAX_LEN.min(lower.len());
