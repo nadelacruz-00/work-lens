@@ -12,6 +12,7 @@ pub mod format;
 pub mod import_v1;
 pub mod leak;
 pub mod llm;
+pub mod pairing;
 pub mod rules;
 pub mod secret;
 #[cfg(feature = "tokio")]

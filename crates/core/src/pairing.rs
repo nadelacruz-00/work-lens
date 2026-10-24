@@ -1,0 +1,655 @@
+//! Pairing allow-list for browser-extension profiles (spec "profile identity
+//! and pairing", D9 token handling).
+//!
+//! Each extension profile generates a token (32 random bytes as 64 hex
+//! characters) and sends it with every message. The allow-list
+//! (`browser_profiles`) stores only `sha256(token)` in hex, never the token,
+//! and the token is never logged ([`PairingToken`] redacts its `Debug`).
+//!
+//! * An unknown token is inserted as **pending** at its first observation,
+//!   with the browser the native host reported and the profile's name; the
+//!   Privacy & Browser Rules view lists it ([`pending`]) with Approve and
+//!   Ignore. Its events are never stored.
+//! * [`approve`]: from then on its events are stored and count as work for
+//!   the capture gate. [`rename`] changes the allow-list name and keeps the
+//!   token and the approval.
+//! * [`ignore`]: hidden from [`pending`]; its events are still dropped.
+//! * [`revoke`] is final: later events with that token are
+//!   [`TokenStatus::Revoked`] and never stored. To pair again the extension
+//!   needs a new token.
+//!
+//! **Browser binding (ruling S2).** `browser_profiles.browser` is set at
+//! the first observation and never changes. [`admit`] gives an event the
+//! bound browser only when the browser reported now is of the same
+//! [`BrowserFamily`](crate::rules::browser_title::BrowserFamily); otherwise
+//! (another family, unknown or unmapped browser) the event's `browser` is
+//! `None` and it cannot authorise any window (fail closed).
+//!
+//! # For S6 (feeding the session)
+//!
+//! For every focus or blur message the IPC listener delivers, build an
+//! [`ExtensionMessage`] (the connection's `hostHello.browser`, the message's
+//! `profile`, its `token` parsed with [`PairingToken::parse`], kind, url,
+//! title, ts) and call `Session::on_extension`. It runs [`admit`] and the
+//! event log and gate under the session lock; an approved profile's event is
+//! ingested, a pending one comes back as `BrowserOutcome::PairingRequest`
+//! (refresh the "Profiles asking to pair" list), an ignored or revoked one
+//! as `None`. A message whose token or profile is missing or malformed is
+//! dropped by S6 (the extension sends nothing until it is named as work).
+//! The Privacy view calls `Session::{pending_profiles, approved_profiles,
+//! approve_profile, ignore_profile, revoke_profile, rename_profile}`.
+
+use std::fmt;
+
+use rusqlite::params;
+use sha2::{Digest, Sha256};
+
+use crate::events::browser::{BrowserEvent, BrowserKind, clean_url};
+use crate::events::truncate_utf8;
+use crate::rules::browser_title::browser_family;
+use crate::secret::Secret;
+use crate::store::{Store, StoreError};
+use crate::time::Millis;
+
+/// Profile names (from the extension or a rename) are cut to this many bytes.
+pub const MAX_PROFILE_NAME_BYTES: usize = 256;
+/// Hex characters in a pairing token (32 bytes).
+pub const TOKEN_HEX_LEN: usize = 64;
+
+/// A profile's pairing token: 32 random bytes as 64 hex characters. Upper
+/// case is accepted and folded to lower case. `Debug` never shows it.
+#[derive(Clone)]
+pub struct PairingToken(Secret<String>);
+
+impl fmt::Debug for PairingToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("PairingToken").field(&self.0).finish()
+    }
+}
+
+impl PairingToken {
+    /// Exactly [`TOKEN_HEX_LEN`] ASCII hex characters, else
+    /// [`PairingError::InvalidToken`].
+    pub fn parse(raw: &str) -> Result<Self, PairingError> {
+        if raw.len() != TOKEN_HEX_LEN || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(PairingError::InvalidToken);
+        }
+        Ok(Self(Secret::new(raw.to_ascii_lowercase())))
+    }
+
+    /// `sha256` of the (lower-case) token string, as lower-case hex.
+    fn sha256_hex(&self) -> String {
+        Sha256::digest(self.0.expose().as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+}
+
+/// Where a token stands in the allow-list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenStatus {
+    /// Approved: events are stored and count as work for the gate.
+    Approved,
+    /// Asking to pair: listed by [`pending`]; events dropped.
+    Pending,
+    /// The user ignored the request: not listed; events dropped.
+    Ignored,
+    /// Revoked (final): events dropped.
+    Revoked,
+}
+
+/// One allow-list row, without its token hash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserProfile {
+    pub id: i64,
+    /// The browser the native host reported at the first observation (empty
+    /// when it reported none).
+    pub browser: String,
+    pub name: String,
+    pub first_seen: Millis,
+    pub status: TokenStatus,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum PairingError {
+    #[error("pairing token is not 64 hex characters")]
+    InvalidToken,
+    #[error("browser profile name is empty")]
+    EmptyName,
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}
+
+impl From<rusqlite::Error> for PairingError {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::Store(e.into())
+    }
+}
+
+/// Trimmed and cut to [`MAX_PROFILE_NAME_BYTES`]; empty is an error.
+fn clean_name(name: &str) -> Result<&str, PairingError> {
+    let name = truncate_utf8(name.trim(), MAX_PROFILE_NAME_BYTES).trim_end();
+    if name.is_empty() {
+        Err(PairingError::EmptyName)
+    } else {
+        Ok(name)
+    }
+}
+
+const PROFILE_COLUMNS: &str = "id, browser, name, first_seen, approved_at, ignored_at, revoked_at";
+
+fn profile_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BrowserProfile> {
+    let approved: Option<Millis> = r.get(4)?;
+    let ignored: Option<Millis> = r.get(5)?;
+    let revoked: Option<Millis> = r.get(6)?;
+    let status = if revoked.is_some() {
+        TokenStatus::Revoked
+    } else if approved.is_some() {
+        TokenStatus::Approved
+    } else if ignored.is_some() {
+        TokenStatus::Ignored
+    } else {
+        TokenStatus::Pending
+    };
+    Ok(BrowserProfile {
+        id: r.get(0)?,
+        browser: r.get(1)?,
+        name: r.get(2)?,
+        first_seen: r.get(3)?,
+        status,
+    })
+}
+
+/// The token's row, inserting it as pending (bound to `browser`, named
+/// `profile_name`) when unknown. A known token's row is never changed here.
+fn observe_row(
+    store: &Store,
+    browser: &str,
+    profile_name: &str,
+    token: &PairingToken,
+    at: Millis,
+) -> Result<BrowserProfile, PairingError> {
+    let name = clean_name(profile_name)?;
+    let hash = token.sha256_hex();
+    let inserted = store.conn().execute(
+        "INSERT INTO browser_profiles (browser, name, token_sha256, first_seen)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (token_sha256) DO NOTHING",
+        params![browser.trim(), name, hash, at],
+    )?;
+    let row = store.conn().query_row(
+        &format!("SELECT {PROFILE_COLUMNS} FROM browser_profiles WHERE token_sha256 = ?1"),
+        params![hash],
+        profile_row,
+    )?;
+    if inserted > 0 {
+        // Never the token or the name: the id and browser are enough.
+        tracing::info!(profile_id = row.id, browser = %row.browser, "browser profile asks to pair");
+    }
+    Ok(row)
+}
+
+/// The token's status; an unknown token is inserted as pending, bound to
+/// `browser` (as the native host reported it) and named `profile_name`.
+/// Nothing else about a known token changes. Never stores events.
+pub fn observe(
+    store: &Store,
+    browser: &str,
+    profile_name: &str,
+    token: &PairingToken,
+    at: Millis,
+) -> Result<TokenStatus, PairingError> {
+    Ok(observe_row(store, browser, profile_name, token, at)?.status)
+}
+
+/// Approve a pending or ignored profile. False when unknown, already
+/// approved or revoked.
+pub fn approve(store: &Store, id: i64, at: Millis) -> Result<bool, PairingError> {
+    let n = store.conn().execute(
+        "UPDATE browser_profiles SET approved_at = ?2, ignored_at = NULL
+         WHERE id = ?1 AND approved_at IS NULL AND revoked_at IS NULL",
+        params![id, at],
+    )?;
+    Ok(n > 0)
+}
+
+/// Ignore a pending request: it leaves [`pending`]. False unless pending.
+pub fn ignore(store: &Store, id: i64, at: Millis) -> Result<bool, PairingError> {
+    let n = store.conn().execute(
+        "UPDATE browser_profiles SET ignored_at = ?2
+         WHERE id = ?1 AND approved_at IS NULL AND ignored_at IS NULL AND revoked_at IS NULL",
+        params![id, at],
+    )?;
+    Ok(n > 0)
+}
+
+/// Revoke a profile for good: its later events are dropped. False when
+/// unknown or already revoked.
+pub fn revoke(store: &Store, id: i64, at: Millis) -> Result<bool, PairingError> {
+    let n = store.conn().execute(
+        "UPDATE browser_profiles SET revoked_at = ?2 WHERE id = ?1 AND revoked_at IS NULL",
+        params![id, at],
+    )?;
+    Ok(n > 0)
+}
+
+/// Rename a profile in the allow-list; the token and the approval stay.
+/// Later events carry the new name. False when unknown or revoked.
+pub fn rename(store: &Store, id: i64, name: &str) -> Result<bool, PairingError> {
+    let name = clean_name(name)?;
+    let n = store.conn().execute(
+        "UPDATE browser_profiles SET name = ?2 WHERE id = ?1 AND revoked_at IS NULL",
+        params![id, name],
+    )?;
+    Ok(n > 0)
+}
+
+fn list(store: &Store, filter: &str) -> Result<Vec<BrowserProfile>, PairingError> {
+    let mut stmt = store.conn().prepare(&format!(
+        "SELECT {PROFILE_COLUMNS} FROM browser_profiles WHERE {filter} ORDER BY first_seen, id"
+    ))?;
+    let rows = stmt.query_map([], profile_row)?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// Profiles asking to pair (not approved, ignored or revoked), oldest first.
+pub fn pending(store: &Store) -> Result<Vec<BrowserProfile>, PairingError> {
+    list(
+        store,
+        "approved_at IS NULL AND ignored_at IS NULL AND revoked_at IS NULL",
+    )
+}
+
+/// Approved, unrevoked profiles, oldest first.
+pub fn approved(store: &Store) -> Result<Vec<BrowserProfile>, PairingError> {
+    list(store, "approved_at IS NOT NULL AND revoked_at IS NULL")
+}
+
+/// One focus or blur message from an extension profile, as S6 receives it
+/// from the IPC listener. `Debug` hides the token and the URL's query,
+/// fragment and userinfo.
+#[derive(Clone)]
+pub struct ExtensionMessage {
+    /// The connection's `hostHello.browser`; `None` when it sent none.
+    pub browser: Option<String>,
+    /// The profile name the extension sends.
+    pub profile: String,
+    pub token: PairingToken,
+    pub kind: BrowserKind,
+    pub url: Option<String>,
+    pub title: Option<String>,
+    pub ts_ms: Millis,
+}
+
+impl fmt::Debug for ExtensionMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExtensionMessage")
+            .field("browser", &self.browser)
+            .field("profile", &self.profile)
+            .field("token", &self.token)
+            .field("kind", &self.kind)
+            .field("url", &clean_url(self.url.as_deref()))
+            .field("title", &self.title)
+            .field("ts_ms", &self.ts_ms)
+            .finish()
+    }
+}
+
+/// Look up (observing at `at`) the message's token and build the
+/// [`BrowserEvent`] for `EventLog::on_browser`: `token_ok` only when
+/// [`TokenStatus::Approved`], `profile` the allow-list name, and `browser`
+/// the bound browser when the reported one is of the same family, else
+/// `None` (cannot authorise any window).
+pub fn admit(
+    store: &Store,
+    msg: &ExtensionMessage,
+    at: Millis,
+) -> Result<(TokenStatus, BrowserEvent), PairingError> {
+    let reported = msg.browser.as_deref().unwrap_or_default();
+    let row = observe_row(store, reported, &msg.profile, &msg.token, at)?;
+    let bound = browser_family(&row.browser);
+    let browser =
+        (bound.is_some() && bound == browser_family(reported)).then(|| row.browser.clone());
+    if row.status == TokenStatus::Approved && browser.is_none() {
+        tracing::warn!(
+            profile_id = row.id,
+            bound = %row.browser,
+            reported = %reported,
+            "browser profile event from another or an unknown browser family; it cannot authorise windows"
+        );
+    }
+    let event = BrowserEvent {
+        profile: row.name,
+        browser,
+        token_ok: row.status == TokenStatus::Approved,
+        kind: msg.kind,
+        url: msg.url.clone(),
+        title: msg.title.clone(),
+        ts_ms: msg.ts_ms,
+    };
+    Ok((row.status, event))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use sha2::{Digest, Sha256};
+
+    use super::*;
+    use crate::events::EventLog;
+    use crate::events::browser::BrowserOutcome;
+    use crate::time::FakeClock;
+
+    const NOW: Millis = 1_800_000_000_000;
+    /// A well-formed token (64 hex characters).
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const OTHER: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+    fn token(raw: &str) -> PairingToken {
+        PairingToken::parse(raw).unwrap()
+    }
+
+    fn setup() -> (Store, EventLog) {
+        let store = Store::open_in_memory().unwrap();
+        let log = EventLog::new(Arc::new(FakeClock::new(NOW)));
+        (store, log)
+    }
+
+    fn msg(browser: Option<&str>, raw: &str, kind: BrowserKind, ts: Millis) -> ExtensionMessage {
+        ExtensionMessage {
+            browser: browser.map(Into::into),
+            profile: "Work".into(),
+            token: token(raw),
+            kind,
+            url: Some("https://docs.example/d/1?secret=q".into()),
+            title: (kind == BrowserKind::Focus).then(|| "Design doc".into()),
+            ts_ms: ts,
+        }
+    }
+
+    fn focus(raw: &str, ts: Millis) -> ExtensionMessage {
+        msg(Some("chromium"), raw, BrowserKind::Focus, ts)
+    }
+
+    fn browser_rows(store: &Store) -> i64 {
+        store
+            .conn()
+            .query_row(
+                "SELECT count(*) FROM events WHERE source = 'browser'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    /// Admit `m` and hand the event to the log, as the session does.
+    fn ingest(
+        store: &Store,
+        log: &mut EventLog,
+        m: &ExtensionMessage,
+    ) -> (TokenStatus, BrowserOutcome) {
+        let (status, ev) = admit(store, m, NOW).unwrap();
+        (status, log.on_browser(store, &ev).unwrap())
+    }
+
+    fn only_pending(store: &Store) -> BrowserProfile {
+        let p = pending(store).unwrap();
+        assert_eq!(p.len(), 1, "{p:?}");
+        p.into_iter().next().unwrap()
+    }
+
+    #[test]
+    fn unknown_token_is_inserted_pending_and_listed_once() {
+        let (store, _) = setup();
+        let t = token(TOKEN);
+        assert_eq!(
+            observe(&store, "chromium", "Work", &t, NOW).unwrap(),
+            TokenStatus::Pending
+        );
+        // Seen again (another name or browser): the same row, unchanged.
+        assert_eq!(
+            observe(&store, "brave", "Renamed", &t, NOW + 5).unwrap(),
+            TokenStatus::Pending
+        );
+        let p = only_pending(&store);
+        assert_eq!(
+            (p.browser.as_str(), p.name.as_str(), p.first_seen, p.status),
+            ("chromium", "Work", NOW, TokenStatus::Pending)
+        );
+    }
+
+    #[test]
+    fn only_the_sha256_of_the_token_is_stored() {
+        let (store, _) = setup();
+        observe(&store, "chromium", " Work ", &token(TOKEN), NOW).unwrap();
+        let want: String = Sha256::digest(TOKEN.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let (hash, name): (String, String) = store
+            .conn()
+            .query_row("SELECT token_sha256, name FROM browser_profiles", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(hash, want);
+        assert_eq!(name, "Work", "the name is trimmed");
+        let leaked: i64 = store
+            .conn()
+            .query_row(
+                "SELECT count(*) FROM browser_profiles
+                 WHERE instr(token_sha256 || browser || name, ?1) > 0",
+                [TOKEN],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(leaked, 0);
+    }
+
+    #[test]
+    fn an_upper_case_token_is_the_same_token() {
+        let (store, _) = setup();
+        observe(&store, "chromium", "Work", &token(TOKEN), NOW).unwrap();
+        observe(
+            &store,
+            "chromium",
+            "Work",
+            &token(&TOKEN.to_uppercase()),
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(pending(&store).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn malformed_tokens_and_empty_names_are_rejected_without_a_row() {
+        let (store, _) = setup();
+        for raw in [
+            "",
+            &TOKEN[..63],
+            &format!("{TOKEN}0"),
+            &format!("{}g", &TOKEN[..63]),
+            &format!(" {}", &TOKEN[..63]),
+        ] {
+            assert!(
+                matches!(PairingToken::parse(raw), Err(PairingError::InvalidToken)),
+                "{raw:?}"
+            );
+        }
+        for name in ["", "   "] {
+            assert!(matches!(
+                observe(&store, "chromium", name, &token(TOKEN), NOW),
+                Err(PairingError::EmptyName)
+            ));
+        }
+        assert!(pending(&store).unwrap().is_empty());
+    }
+
+    #[test]
+    fn debug_output_never_shows_the_token_or_the_url_query() {
+        let m = focus(TOKEN, NOW);
+        for out in [
+            format!("{:?}", m.token),
+            format!("{m:?}"),
+            format!("{m:#?}"),
+        ] {
+            assert!(!out.contains(TOKEN), "{out}");
+            assert!(!out.contains("secret=q"), "{out}");
+        }
+        assert!(format!("{m:?}").contains("https://docs.example/d/1"));
+    }
+
+    #[test]
+    fn a_pending_profile_is_a_pairing_request_and_nothing_is_stored() {
+        let (store, mut log) = setup();
+        for kind in [BrowserKind::Focus, BrowserKind::Blur] {
+            let (status, out) = ingest(&store, &mut log, &msg(Some("chromium"), TOKEN, kind, NOW));
+            assert_eq!(status, TokenStatus::Pending);
+            assert_eq!(
+                out,
+                BrowserOutcome::PairingRequest {
+                    profile: "Work".into()
+                }
+            );
+        }
+        assert_eq!(browser_rows(&store), 0);
+    }
+
+    #[test]
+    fn approving_a_profile_stores_its_later_events() {
+        let (store, mut log) = setup();
+        ingest(&store, &mut log, &focus(TOKEN, NOW - 10));
+        let id = only_pending(&store).id;
+        assert!(approve(&store, id, NOW).unwrap());
+        assert!(pending(&store).unwrap().is_empty());
+        let (status, out) = ingest(&store, &mut log, &focus(TOKEN, NOW));
+        assert_eq!(status, TokenStatus::Approved);
+        assert!(
+            matches!(out, BrowserOutcome::Stored { for_gate: true, .. }),
+            "{out:?}"
+        );
+        assert_eq!(browser_rows(&store), 1);
+        let approved = approved(&store).unwrap();
+        assert_eq!(approved.len(), 1);
+        assert_eq!(
+            (approved[0].id, approved[0].status),
+            (id, TokenStatus::Approved)
+        );
+        // Another token is still unknown.
+        let (status, _) = ingest(&store, &mut log, &focus(OTHER, NOW + 1));
+        assert_eq!(status, TokenStatus::Pending);
+        assert_eq!(browser_rows(&store), 1);
+    }
+
+    #[test]
+    fn revoking_stops_the_profiles_events_for_good() {
+        let (store, mut log) = setup();
+        observe(&store, "chromium", "Work", &token(TOKEN), NOW).unwrap();
+        let id = only_pending(&store).id;
+        approve(&store, id, NOW).unwrap();
+        ingest(&store, &mut log, &focus(TOKEN, NOW));
+        assert_eq!(browser_rows(&store), 1);
+
+        assert!(revoke(&store, id, NOW + 1).unwrap());
+        let (status, ev) = admit(&store, &focus(TOKEN, NOW + 2), NOW + 2).unwrap();
+        assert_eq!(status, TokenStatus::Revoked);
+        assert!(!ev.token_ok);
+        log.on_browser(&store, &ev).unwrap();
+        assert_eq!(browser_rows(&store), 1, "nothing stored after the revoke");
+        // Revoked is final: not listed, not approvable, not asking again.
+        assert!(pending(&store).unwrap().is_empty());
+        assert!(approved(&store).unwrap().is_empty());
+        assert!(!approve(&store, id, NOW + 3).unwrap());
+        assert_eq!(
+            observe(&store, "chromium", "Work", &token(TOKEN), NOW + 4).unwrap(),
+            TokenStatus::Revoked
+        );
+        assert!(!revoke(&store, id, NOW + 5).unwrap());
+        // A request revoked before approval cannot be approved either.
+        observe(&store, "chromium", "Other", &token(OTHER), NOW).unwrap();
+        let other = only_pending(&store).id;
+        assert!(revoke(&store, other, NOW + 6).unwrap());
+        assert!(!approve(&store, other, NOW + 7).unwrap());
+        assert_eq!(
+            observe(&store, "chromium", "Other", &token(OTHER), NOW + 8).unwrap(),
+            TokenStatus::Revoked
+        );
+    }
+
+    #[test]
+    fn ignoring_hides_the_request_from_pending() {
+        let (store, mut log) = setup();
+        observe(&store, "chromium", "Personal", &token(TOKEN), NOW).unwrap();
+        let id = only_pending(&store).id;
+        assert!(ignore(&store, id, NOW + 1).unwrap());
+        assert!(pending(&store).unwrap().is_empty());
+        let (status, _) = ingest(&store, &mut log, &focus(TOKEN, NOW + 2));
+        assert_eq!(status, TokenStatus::Ignored);
+        assert_eq!(browser_rows(&store), 0);
+        assert!(pending(&store).unwrap().is_empty(), "still hidden");
+        // An approved profile cannot be ignored.
+        observe(&store, "chromium", "Work", &token(OTHER), NOW).unwrap();
+        let other = only_pending(&store).id;
+        approve(&store, other, NOW).unwrap();
+        assert!(!ignore(&store, other, NOW).unwrap());
+    }
+
+    #[test]
+    fn renaming_keeps_the_token_and_the_approval() {
+        let (store, mut log) = setup();
+        observe(&store, "chromium", "Work", &token(TOKEN), NOW).unwrap();
+        let id = only_pending(&store).id;
+        approve(&store, id, NOW).unwrap();
+        assert!(rename(&store, id, "  Client A  ").unwrap());
+        assert!(matches!(
+            rename(&store, id, " "),
+            Err(PairingError::EmptyName)
+        ));
+        let (status, ev) = admit(&store, &focus(TOKEN, NOW), NOW).unwrap();
+        assert_eq!(status, TokenStatus::Approved);
+        assert!(ev.token_ok);
+        assert_eq!(ev.profile, "Client A", "events carry the allow-list name");
+        assert_eq!(approved(&store).unwrap()[0].name, "Client A");
+        assert!(matches!(
+            log.on_browser(&store, &ev).unwrap(),
+            BrowserOutcome::Stored { .. }
+        ));
+    }
+
+    #[test]
+    fn a_profile_is_bound_to_the_browser_family_it_paired_from() {
+        let (store, _) = setup();
+        observe(&store, "zen", "Work", &token(TOKEN), NOW).unwrap();
+        approve(&store, only_pending(&store).id, NOW).unwrap();
+        let browser_of = |b: Option<&str>| {
+            let (status, ev) = admit(&store, &msg(b, TOKEN, BrowserKind::Focus, NOW), NOW).unwrap();
+            assert_eq!(status, TokenStatus::Approved);
+            ev.browser
+        };
+        // Same family: the browser it paired from.
+        assert_eq!(browser_of(Some("zen")).as_deref(), Some("zen"));
+        assert_eq!(browser_of(Some("firefox")).as_deref(), Some("zen"));
+        // Another family or unknown: the event cannot authorise any window.
+        assert_eq!(browser_of(Some("chromium")), None);
+        assert_eq!(browser_of(Some("thorium-browser")), None);
+        assert_eq!(browser_of(None), None);
+        assert_eq!(approved(&store).unwrap()[0].browser, "zen");
+    }
+
+    #[test]
+    fn a_profile_first_seen_from_an_unknown_browser_never_authorises() {
+        let (store, _) = setup();
+        let m = msg(None, TOKEN, BrowserKind::Focus, NOW);
+        admit(&store, &m, NOW).unwrap();
+        let p = only_pending(&store);
+        assert_eq!(p.browser, "");
+        approve(&store, p.id, NOW).unwrap();
+        let (status, ev) = admit(&store, &focus(TOKEN, NOW), NOW).unwrap();
+        assert_eq!((status, ev.browser), (TokenStatus::Approved, None));
+        // Unknown again is no match either.
+        let (status, ev) = admit(&store, &m, NOW).unwrap();
+        assert_eq!((status, ev.browser), (TokenStatus::Approved, None));
+    }
+}
