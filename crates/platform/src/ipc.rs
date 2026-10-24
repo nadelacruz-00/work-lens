@@ -12,9 +12,10 @@
 //! `hostHello` within 5 s, or a frame whose announced length exceeds
 //! [`MAX_FRAME`] is closed (as is any connection beyond the 32nd); the
 //! others are unaffected. After `hostHello`, a well-formed message of an
-//! unknown `type` is ignored (logged once per connection, without content)
-//! so a newer host can add message types. The announced length is checked before any body is read,
-//! so a peer cannot make us allocate more than 1 MiB.
+//! unknown `type` is ignored (a `tracing` warning once per connection, without content)
+//! so a newer host can add message types. The announced length is checked
+//! before any body is read, so a peer cannot make us allocate more than
+//! 1 MiB.
 //!
 //! # For S6: `HostMessage` -> `pairing::ExtensionMessage`
 //!
@@ -328,7 +329,7 @@ async fn connection(
             Err(_) if host.is_some() && is_unknown_type(&body) => {
                 // Forward compatible: a newer host may send more types.
                 if !std::mem::replace(&mut warned, true) {
-                    eprintln!("worklens: ignoring an unknown browser-host message type");
+                    tracing::warn!("ignoring a browser-host message of an unknown type");
                 }
                 continue;
             }
@@ -872,5 +873,47 @@ mod tests {
         let rt = tempfile::tempdir().unwrap();
         let uid = std::fs::metadata("/proc/self").unwrap().uid();
         assert_eq!(our_uid(rt.path()).unwrap(), uid);
+    }
+
+    /// Counts `tracing` events at WARN, remembering their formatted fields.
+    struct Warns(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for Warns {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            if *event.metadata().level() == tracing::Level::WARN {
+                self.0.lock().unwrap().push(format!("{event:?}"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_types_warn_once_per_connection_through_tracing_without_content() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let _guard = tracing::subscriber::set_default(Warns(seen.clone()));
+        let rt = tempfile::tempdir().unwrap();
+        let l = IpcListener::bind(rt.path()).unwrap();
+        let mut inc = l.incoming();
+        let mut c = connect(rt.path()).await;
+        c.write_all(&frame(&hello("firefox"))).await.unwrap();
+        for _ in 0..2 {
+            c.write_all(&raw_frame(br#"{"type":"future","secret":"s3cret"}"#))
+                .await
+                .unwrap();
+        }
+        c.write_all(&frame(&blur("W", 1))).await.unwrap();
+        next(&mut inc).await;
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert!(!seen[0].contains("s3cret") && !seen[0].contains("future"));
     }
 }
