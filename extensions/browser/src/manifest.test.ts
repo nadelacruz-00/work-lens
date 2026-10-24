@@ -38,7 +38,12 @@ describe("versions", () => {
   });
 
   it("protocol.json says protocol 1, the same PROTOCOL as core::browser_protocol", () => {
-    expect(protocol).toEqual({ protocol: 1 });
+    expect(protocol).toEqual({
+      protocol: 1,
+      hostName: "com.nadelacruz.worklens",
+      maxUrlBytes: 2048,
+      maxTitleBytes: 1024,
+    });
     const rust = readFileSync(
       join(import.meta.dirname, "../../../crates/core/src/browser_protocol.rs"),
       "utf8",

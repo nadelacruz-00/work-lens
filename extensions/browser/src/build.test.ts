@@ -37,7 +37,7 @@ describe.each([
     expect(JSON.parse(read(target, "manifest.json"))).toEqual(
       JSON.parse(readFileSync(join(root, manifest), "utf8")),
     );
-    expect(JSON.parse(read(target, "protocol.json"))).toEqual({ protocol: 1 });
+    expect(JSON.parse(read(target, "protocol.json"))).toEqual(JSON.parse(readFileSync(join(root, "protocol.json"), "utf8")));
   });
 
   it("ships classic scripts (no module syntax) that never console.log", () => {

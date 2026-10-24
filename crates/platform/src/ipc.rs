@@ -341,6 +341,7 @@ async fn connection(
                     host_version,
                     protocol,
                     browser,
+                    ..
                 },
                 None,
             ) if protocol == PROTOCOL => {
@@ -425,6 +426,7 @@ mod tests {
             host_version: "0.1.0".into(),
             protocol: PROTOCOL,
             browser: browser.into(),
+            buffered: None,
         }
     }
 
@@ -628,6 +630,7 @@ mod tests {
             host_version: "9".into(),
             protocol: PROTOCOL + 1,
             browser: "x".into(),
+            buffered: None,
         });
         bad_connection_is_closed_alone(wrong).await;
     }

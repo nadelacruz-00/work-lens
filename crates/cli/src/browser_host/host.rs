@@ -130,6 +130,7 @@ impl<C: Connector, W: Write> Host<C, W> {
             host_version: self.cfg.host_version.clone(),
             protocol: PROTOCOL,
             browser: self.cfg.browser.clone(),
+            buffered: None,
         };
         let Ok(body) = serde_json::to_vec(&hello) else {
             return;
@@ -400,7 +401,8 @@ mod tests {
             IpcMessage::HostHello {
                 host_version: "9.9.9".into(),
                 protocol: PROTOCOL,
-                browser: "firefox".into()
+                browser: "firefox".into(),
+                buffered: None,
             }
         );
         assert_eq!(msgs.len(), 3);

@@ -164,7 +164,8 @@ fn flushes_the_buffer_in_order_after_the_app_appears() {
         IpcMessage::HostHello {
             host_version: env!("CARGO_PKG_VERSION").into(),
             protocol: PROTOCOL,
-            browser: "zen".into()
+            browser: "zen".into(),
+            buffered: None,
         }
     );
     for want in [1, 2] {

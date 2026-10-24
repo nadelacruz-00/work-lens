@@ -7,13 +7,24 @@
 //!   UTF-8 JSON, at most [`MAX_FRAME`] bytes ([`read_native_frame`],
 //!   [`write_native_frame`]).
 //! * Host <-> app socket: 4-byte **big-endian** length + JSON
-//!   ([`read_ipc_frame`], [`write_ipc_frame`]).
+//!   ([`read_ipc_frame`], [`write_ipc_frame`]), [`IpcMessage`] from the host
+//!   and [`AppMessage`] from the app.
 //!
 //! # For S6 (mapping onto `pairing::ExtensionMessage`)
 //!
 //! The listener reads [`IpcMessage`]s. The first of a connection is
 //! [`IpcMessage::HostHello`]; keep its `browser` (cut by pairing to 64
-//! bytes) for the whole connection. For each [`IpcMessage::Focus`] or
+//! bytes) for the whole connection. Its `buffered` says how many of the
+//! following messages are replayed from the host's buffer (events from
+//! before this connection; S7 may log the count).
+//!
+//! **Resync.** The app may write [`AppMessage::Resync`] to a connection
+//! (same framing); the host forwards it to the extension as
+//! [`HostReply::Resync`], and also sends one by itself after every
+//! (re)connect to the app. The extension answers by re-reporting its
+//! current state freshly dated (a focus, or a blur for a private or
+//! unreadable window; nothing from a profile that is not an active work
+//! profile). For each [`IpcMessage::Focus`] or
 //! [`IpcMessage::Blur`] build `pairing::ExtensionMessage`:
 //! `browser` = the connection's `hostHello.browser`; `profile` = `profile`
 //! (drop the message when `None`); `token` = `PairingToken::parse(token)`
@@ -214,15 +225,21 @@ pub enum BrowserMessage {
     Blur(Blur),
 }
 
-/// The host's answer to the extension's `hello`.
+/// A message from the host to the extension: the answer to its `hello`,
+/// or a request to re-report its current state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum HostReply {
     #[serde(rename_all = "camelCase")]
     Hello { host_version: String, protocol: u32 },
+    /// `{"type":"resync"}`: report the focused tab now, freshly dated. The
+    /// host sends it after every (re)connect to the app (after `hostHello`
+    /// and the buffered flush) and forwards the app's [`AppMessage::Resync`].
+    /// An extension that does not know it ignores it.
+    Resync,
 }
 
-/// A message on the host <-> app socket.
+/// A message on the host <-> app socket from the host to the app.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum IpcMessage {
@@ -231,9 +248,24 @@ pub enum IpcMessage {
         host_version: String,
         protocol: u32,
         browser: String,
+        /// How many buffered messages the host flushes right after this
+        /// hello (events from before this connection). Absent from older
+        /// hosts.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        buffered: Option<u32>,
     },
     Focus(Focus),
     Blur(Blur),
+}
+
+/// A message on the host <-> app socket from the app to the host (same
+/// framing). The host ignores types it does not know.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum AppMessage {
+    /// `{"type":"resync"}`: the host forwards it to the extension as
+    /// [`HostReply::Resync`] (the app sends it on Start and Resume).
+    Resync,
 }
 
 #[cfg(test)]
@@ -364,11 +396,118 @@ mod tests {
             host_version: "0.1.0".into(),
             protocol: PROTOCOL,
             browser: "firefox".into(),
+            buffered: None,
         };
         assert_eq!(
             serde_json::to_string(&hello).unwrap(),
             r#"{"type":"hostHello","hostVersion":"0.1.0","protocol":1,"browser":"firefox"}"#
         );
+    }
+
+    #[test]
+    fn resync_and_host_hello_with_buffered_serialise_exactly() {
+        assert_eq!(
+            serde_json::to_string(&HostReply::Resync).unwrap(),
+            r#"{"type":"resync"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&AppMessage::Resync).unwrap(),
+            r#"{"type":"resync"}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<AppMessage>(r#"{"type":"resync"}"#).unwrap(),
+            AppMessage::Resync
+        );
+        let hello = IpcMessage::HostHello {
+            host_version: "0.1.0".into(),
+            protocol: PROTOCOL,
+            browser: "zen".into(),
+            buffered: Some(3),
+        };
+        assert_eq!(
+            serde_json::to_string(&hello).unwrap(),
+            r#"{"type":"hostHello","hostVersion":"0.1.0","protocol":1,"browser":"zen","buffered":3}"#
+        );
+        // An older host sends no `buffered`.
+        let old: IpcMessage = serde_json::from_str(
+            r#"{"type":"hostHello","hostVersion":"0.1.0","protocol":1,"browser":"zen"}"#,
+        )
+        .unwrap();
+        assert!(matches!(old, IpcMessage::HostHello { buffered: None, .. }));
+    }
+
+    /// The golden wire fixtures in `extensions/browser/fixtures/` are what
+    /// the extension's tests produce (`ext-*`) and consume (`host-*`).
+    #[test]
+    fn the_extensions_golden_fixtures_match_these_types() {
+        let token = "ab".repeat(32);
+        let hello: BrowserMessage = serde_json::from_str(include_str!(
+            "../../../extensions/browser/fixtures/ext-hello.json"
+        ))
+        .unwrap();
+        assert_eq!(
+            hello,
+            BrowserMessage::Hello(Hello {
+                profile: Some("Work".into()),
+                token: Some(WireToken::new(token.clone())),
+                ext_version: Some("0.1.0".into()),
+            })
+        );
+        let focus: BrowserMessage = serde_json::from_str(include_str!(
+            "../../../extensions/browser/fixtures/ext-focus.json"
+        ))
+        .unwrap();
+        assert_eq!(
+            focus,
+            BrowserMessage::Focus(Focus {
+                profile: Some("Work".into()),
+                token: Some(WireToken::new(token.clone())),
+                url: Some("https://jira.test/browse/W-1?q=secret".into()),
+                title: Some("W-1 Jira".into()),
+                ts: 1_760_000_000_000,
+            })
+        );
+        let blur: BrowserMessage = serde_json::from_str(include_str!(
+            "../../../extensions/browser/fixtures/ext-blur.json"
+        ))
+        .unwrap();
+        assert_eq!(
+            blur,
+            BrowserMessage::Blur(Blur {
+                profile: Some("Work".into()),
+                token: Some(WireToken::new(token)),
+                ts: 1_760_000_000_000,
+            })
+        );
+        let json = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
+        assert_eq!(
+            serde_json::to_value(HostReply::Hello {
+                host_version: "0.1.0".into(),
+                protocol: PROTOCOL,
+            })
+            .unwrap(),
+            json(include_str!(
+                "../../../extensions/browser/fixtures/host-hello.json"
+            ))
+        );
+        assert_eq!(
+            serde_json::to_value(HostReply::Resync).unwrap(),
+            json(include_str!(
+                "../../../extensions/browser/fixtures/host-resync.json"
+            ))
+        );
+    }
+
+    /// `extensions/browser/protocol.json` is the extension's copy of these
+    /// constants.
+    #[test]
+    fn the_extensions_protocol_json_agrees_with_core() {
+        let file: serde_json::Value =
+            serde_json::from_str(include_str!("../../../extensions/browser/protocol.json"))
+                .unwrap();
+        assert_eq!(file["protocol"], PROTOCOL);
+        assert_eq!(file["maxUrlBytes"], crate::events::browser::MAX_URL_BYTES);
+        assert_eq!(file["maxTitleBytes"], crate::events::MAX_TITLE_BYTES);
     }
 
     #[test]
