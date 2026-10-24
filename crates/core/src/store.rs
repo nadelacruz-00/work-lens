@@ -356,6 +356,21 @@ mod tests {
         .map(|(n, t, nn, pk)| (n.to_owned(), t.to_owned(), nn, pk))
         .collect();
         assert_eq!(cols, want);
+        // S10: browser rows are keyed by (browser, profile).
+        let browser_col: (String, i64) = store
+            .conn()
+            .query_row(
+                "SELECT type, \"notnull\" FROM pragma_table_info('events') WHERE name = 'browser'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(browser_col, ("TEXT".to_owned(), 0));
+        let browser: Option<String> = store
+            .conn()
+            .query_row("SELECT browser FROM events", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(browser, None, "existing rows have no browser");
         let hash = "a".repeat(64);
         let insert = "INSERT INTO browser_profiles (browser, name, token_sha256, first_seen)
                       VALUES ('chromium', 'Work', ?1, 1)";

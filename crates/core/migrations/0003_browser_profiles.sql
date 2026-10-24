@@ -13,3 +13,7 @@ CREATE TABLE browser_profiles (
   ignored_at INTEGER,
   revoked_at INTEGER
 );
+
+-- Browser rows are keyed by (browser, profile) (ruling S10): the browser the
+-- profile is bound to, NULL when unknown or for non-browser rows.
+ALTER TABLE events ADD COLUMN browser TEXT;
