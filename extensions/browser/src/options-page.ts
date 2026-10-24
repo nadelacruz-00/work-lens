@@ -3,7 +3,7 @@
 // the WorkLens app instead of copying anything.
 
 import type { ExtensionApi } from "./shim";
-import { isToken, loadSettings, MAX_PROFILE_LEN, newToken } from "./settings";
+import { ensureToken, loadSettings, MAX_PROFILE_LEN } from "./settings";
 
 export async function initOptions(
   doc: Document,
@@ -18,8 +18,7 @@ export async function initOptions(
   if (!form || !name || !work || !status) throw new Error("worklens: options page markup is incomplete");
   name.maxLength = MAX_PROFILE_LEN;
 
-  const { token } = await storage.get(["token"]);
-  if (!isToken(token)) await storage.set({ token: newToken(crypto) });
+  await ensureToken(storage, crypto);
 
   const settings = await loadSettings(storage);
   name.value = settings.profile;

@@ -38,3 +38,20 @@ export async function loadSettings(storage: StorageArea): Promise<Settings> {
 export function isActive(s: Settings | null): s is Settings & { token: string } {
   return s !== null && s.work && s.profile !== "" && s.token !== null;
 }
+
+/**
+ * The stored pairing token, created on first use. `storage.local` has no
+ * compare-and-set, so after writing it re-reads and keeps whatever is
+ * stored: two first runs racing (two options pages) agree on one token.
+ */
+export async function ensureToken(
+  storage: StorageArea,
+  crypto: Pick<Crypto, "getRandomValues">,
+): Promise<string> {
+  const { token } = await storage.get(["token"]);
+  if (isToken(token)) return token;
+  await storage.set({ token: newToken(crypto) });
+  const { token: stored } = await storage.get(["token"]);
+  if (!isToken(stored)) throw new Error("worklens: the pairing token was not stored");
+  return stored;
+}
