@@ -28,7 +28,7 @@ fn install_status_uninstall_roundtrip() {
     let wrapper = home.path().join(".local/bin/worklens-browser-host-zen");
     let out = Command::new(wrapper).arg("--help").output().unwrap();
     assert!(String::from_utf8_lossy(&out.stdout).contains("--browser"));
-    assert_eq!(run(home.path(), "uninstall").lines().count(), 3);
+    assert_eq!(run(home.path(), "uninstall").lines().count(), 4);
     assert_eq!(run(home.path(), "status"), "zen: missing\n");
 }
 

@@ -54,3 +54,7 @@ opt-level = 3
 
 [profile.dev.package.zune-jpeg]
 opt-level = 3
+
+# Hashing a debug-built binary (browser-helper tests) is slow unoptimised.
+[profile.dev.package.sha2]
+opt-level = 3
