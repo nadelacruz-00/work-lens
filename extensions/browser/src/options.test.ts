@@ -115,4 +115,24 @@ describe("the options page", () => {
     const inputs = Array.from(document.querySelectorAll("input"), (i) => i.value).join(" ");
     expect(document.body.innerHTML + inputs).not.toContain(WORK_TOKEN);
   });
+
+  it("Reset pairing replaces the token, keeps the name and work flag, and says to approve again", async () => {
+    fake.store = { profile: "Work", work: true, token: WORK_TOKEN };
+    await open();
+    const reset = document.querySelector<HTMLButtonElement>("#reset")!;
+    expect(reset.textContent).toMatch(/reset pairing/i);
+    expect(reset.type).toBe("button"); // not a form submit
+    reset.click();
+    await vi.waitFor(() => expect(status()).not.toBe(""));
+    expect(fake.store).toEqual({ profile: "Work", work: true, token: EXPECTED_TOKEN });
+    expect(randomCalls).toEqual([32]);
+    expect(status()).toMatch(/approve/i);
+    expect(status()).toContain("Work");
+    expect(document.body.innerHTML).not.toContain(EXPECTED_TOKEN);
+  });
+
+  it("explains what Reset pairing is for", async () => {
+    await open();
+    expect(document.body.textContent).toMatch(/revoked/i);
+  });
 });

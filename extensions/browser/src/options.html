@@ -8,6 +8,7 @@
       :root { color-scheme: light dark; font: 15px/1.5 system-ui, sans-serif; }
       body { max-width: 34rem; margin: 2rem auto; padding: 0 1rem; }
       h1 { font-size: 1.3rem; }
+      h2 { font-size: 1.05rem; margin-top: 2rem; }
       label { display: block; margin: 1rem 0 0.25rem; }
       input[type="text"] { width: 100%; padding: 0.4rem; box-sizing: border-box; font: inherit; }
       .check { display: flex; gap: 0.5rem; align-items: center; }
@@ -28,6 +29,12 @@
       <label class="check"><input id="work" type="checkbox" /> This is my work profile</label>
       <button type="submit">Save</button>
     </form>
+    <h2>Pairing</h2>
+    <p class="hint">
+      If you revoked this profile in WorkLens (or want to pair it again), reset its pairing: the app then asks you
+      to approve it once more.
+    </p>
+    <button id="reset" type="button">Reset pairing</button>
     <p id="status" role="status"></p>
     <script src="options.js"></script>
   </body>
