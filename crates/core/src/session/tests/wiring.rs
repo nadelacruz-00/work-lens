@@ -368,7 +368,7 @@ async fn hiding_an_app_hides_its_rows_discards_its_frames_and_hides_later_focus(
     assert_eq!(h.capturer.calls(), 1);
     h.focus(win("term", "bash", 3, h.now())).await;
 
-    assert_eq!(h.session.hide_app("code").await.unwrap(), 1);
+    assert_eq!(h.session.hide_app("code", &day()).await.unwrap(), 1);
     let rows = h.shell_rows().await;
     assert!(rows[0].hidden && rows[0].title.is_none() && rows[0].app_id.is_none());
     assert_eq!(rows[0].hidden_reason.as_deref(), Some("hidden_app"));
@@ -401,7 +401,7 @@ async fn hiding_the_focused_app_drops_a_capture_already_in_flight() {
     h.advance(1_500).await;
     assert_eq!(h.capturer.calls(), 1, "the capture is running, unlocked");
 
-    h.session.hide_app("code").await.unwrap();
+    h.session.hide_app("code", &day()).await.unwrap();
     hold.add_permits(1);
     run_ready().await;
     assert_eq!(
@@ -447,7 +447,7 @@ async fn a_hidden_app_stays_hidden_when_resume_replays_its_focus() {
     h.focus(win("code", "secret.rs", 1, T0)).await;
     h.advance(1_500).await;
     assert_eq!(h.capturer.calls(), 1);
-    h.session.hide_app("code").await.unwrap();
+    h.session.hide_app("code", &day()).await.unwrap();
 
     h.session.pause(None).await.unwrap();
     h.advance(MIN).await;
@@ -471,7 +471,7 @@ async fn a_hidden_app_stays_hidden_when_start_replays_its_focus() {
     let h = recording().await;
     h.focus(win("code", "secret.rs", 1, T0)).await;
     h.advance(1_500).await;
-    h.session.hide_app("code").await.unwrap();
+    h.session.hide_app("code", &day()).await.unwrap();
     h.session
         .stop_and_summarize(pass2(Arc::new(FakeLlmClient::new())))
         .await
@@ -681,4 +681,68 @@ async fn a_blur_while_not_recording_is_written_to_the_log() {
         T0,
         "the blur ends the profile's row"
     );
+}
+
+// ---- M4: hiding reaches the whole local day ----
+
+#[tokio::test]
+async fn hiding_an_app_hides_its_rows_of_earlier_sessions_that_day() {
+    let h = recording().await;
+    // Yesterday's row of the app: outside the day, left alone.
+    h.session
+        .with_store(|s| {
+            s.conn()
+                .execute(
+                    "INSERT INTO events(source, app_id, title, started_at, ended_at)
+                     VALUES ('shell', 'code', 'yesterday.rs', ?1, ?2)",
+                    [day().start_ms - 2 * 60 * MIN, day().start_ms - 60 * MIN],
+                )
+                .unwrap()
+        })
+        .await;
+    h.focus(win("code", "morning.rs", 1, T0)).await;
+    h.advance(10 * MIN).await;
+    let client = Arc::new(FakeLlmClient::new());
+    client.push_complete(Ok(completion(DRAFT_JSON)));
+    h.session.stop_and_summarize(pass2(client)).await.unwrap();
+
+    // Start replays the last focus (a second `code` row), then the user
+    // moves on.
+    h.session.start().await.unwrap();
+    h.focus(win("term", "bash", 2, h.now())).await;
+    assert_eq!(h.session.hide_app("code", &day()).await.unwrap(), 2);
+    assert_eq!(
+        h.i64(&format!(
+            "SELECT count(*) FROM events WHERE app_id = 'code' AND started_at >= {T0}"
+        ))
+        .await,
+        0,
+        "no row of the app is left visible today"
+    );
+    let rows = h.shell_rows().await;
+    let morning = rows.iter().find(|r| r.started_at == T0).unwrap();
+    assert!(morning.hidden && morning.title.is_none() && morning.app_id.is_none());
+    assert_eq!(morning.hidden_reason.as_deref(), Some("hidden_app"));
+    assert_eq!(
+        h.text("SELECT title FROM events WHERE title = 'yesterday.rs'")
+            .await
+            .as_deref(),
+        Some("yesterday.rs"),
+        "another day's row is not touched"
+    );
+    h.assert_privacy().await;
+}
+
+#[tokio::test]
+async fn hiding_while_idle_hides_the_days_rows() {
+    let h = recording().await;
+    h.focus(win("code", "main.rs", 1, T0)).await;
+    h.advance(MIN).await;
+    let client = Arc::new(FakeLlmClient::new());
+    client.push_complete(Ok(completion(DRAFT_JSON)));
+    h.session.stop_and_summarize(pass2(client)).await.unwrap();
+    assert_eq!(h.phase().await, Phase::Idle);
+    assert_eq!(h.session.hide_app("code", &day()).await.unwrap(), 1);
+    assert!(h.shell_rows().await[0].hidden);
+    h.assert_privacy().await;
 }

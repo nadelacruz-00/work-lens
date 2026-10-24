@@ -611,9 +611,9 @@ impl Session {
     /// The user hid `app_id` after the fact (R20): its rows of the current
     /// (or last) session are hidden, their frames discarded, and its later
     /// focuses are hidden. Returns the rows hidden.
-    pub async fn hide_app(&self, app_id: &str) -> Result<usize, SessionError> {
+    pub async fn hide_app(&self, app_id: &str, day: &DayRange) -> Result<usize, SessionError> {
         let mut st = self.shared.lock().await;
-        st.hide_app(&self.shared, app_id)
+        st.hide_app(&self.shared, app_id, day)
     }
 
     /// Frame notices since the last call (capturer failures de-duplicated

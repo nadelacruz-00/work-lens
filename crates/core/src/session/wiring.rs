@@ -9,7 +9,7 @@ use crate::capture::policy::{Frame, FrameSink};
 use crate::events::browser::{BrowserEvent, BrowserKind, BrowserOutcome};
 use crate::events::gate::GateDecision;
 use crate::events::{FocusOutcome, HiddenReason, SessionOutcome, SessionSignal, ShellFocus};
-use crate::time::Millis;
+use crate::time::{DayRange, Millis};
 
 use super::{
     AwayReason, Pending, Phase, SessionError, SessionState, Shared, Storage, nothing_focused,
@@ -288,13 +288,21 @@ impl SessionState {
         Ok(())
     }
 
-    /// R20: hides `app_id`'s rows of the current (or last) recording, open
-    /// or closed, discards their frames and hides its later focuses. A
-    /// pending focus of the app is routed again, now hidden.
+    /// R20: hides `app_id`'s rows of the local `day` (any session that day,
+    /// M4) and of the current (or last) recording, open or closed, discards
+    /// their frames and hides its later focuses. A pending focus of the app
+    /// is routed again, now hidden.
+    ///
+    /// Forward-only for what is already summarised (ruling M4): pass-1
+    /// tasks made from frames uploaded before the hide are not rewritten, so
+    /// they can still name the app in pass 2. S6's picker copy must say so
+    /// (hiding removes the app's window titles from today and stops its
+    /// capture from now on; summaries already made stay).
     pub(super) fn hide_app(
         &mut self,
         shared: &Shared,
         app_id: &str,
+        day: &DayRange,
     ) -> Result<usize, SessionError> {
         let app_id = app_id.trim();
         if app_id.is_empty() {
@@ -305,6 +313,7 @@ impl SessionState {
         if let Some(last) = self.last_focus.take() {
             self.last_focus = Some(self.mark_hidden_app(last));
         }
+        // The current recording may have begun before the day did.
         let since: Option<Millis> = match self.session_id {
             Some(id) => Some(self.storage.store.conn().query_row(
                 "SELECT started_at FROM sessions WHERE id = ?1",
@@ -313,21 +322,28 @@ impl SessionState {
             )?),
             None => None,
         };
-        let ids: Vec<i64> = match since {
-            Some(since) => self
-                .storage
-                .store
-                .conn()
-                .prepare(
-                    "SELECT id FROM events
-                     WHERE source = 'shell' AND afk = 0 AND hidden = 0 AND app_id = ?1
-                       AND (ended_at IS NULL OR started_at >= ?2)
-                     ORDER BY id",
-                )?
-                .query_map(rusqlite::params![app_id, since], |r| r.get(0))?
-                .collect::<Result<_, _>>()?,
-            None => Vec::new(),
-        };
+        let ids: Vec<i64> = self
+            .storage
+            .store
+            .conn()
+            .prepare(
+                "SELECT id FROM events
+                 WHERE source = 'shell' AND afk = 0 AND hidden = 0 AND app_id = ?1
+                   AND (ended_at IS NULL
+                        OR (started_at < ?3 AND ended_at > ?2)
+                        OR started_at >= ?4)
+                 ORDER BY id",
+            )?
+            .query_map(
+                rusqlite::params![
+                    app_id,
+                    day.start_ms,
+                    day.end_ms,
+                    since.unwrap_or(Millis::MAX)
+                ],
+                |r| r.get(0),
+            )?
+            .collect::<Result<_, _>>()?;
         let hidden = self.hide_rows(&ids, HiddenReason::HiddenApp)?;
         let pending_is_app = self
             .pending
