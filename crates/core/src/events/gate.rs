@@ -1778,7 +1778,16 @@ mod tests {
         ] {
             let mut h = H::new();
             h.shell(firefox("Gmail", WORK_WIN, T0));
-            h.browser(from(browser, focus_ev(WORK, "Gmail", T0 + 80)), T0 + 80);
+            let ev = from(browser, focus_ev(WORK, "Gmail", T0 + 80));
+            if browser.is_none_or(|b| b.trim().is_empty()) {
+                // Ingest rejects these (and pairing never produces them);
+                // the gate still fails closed if handed one.
+                h.clock.set_ms(T0 + 80);
+                assert!(h.log.on_browser(&h.store, &ev).is_err());
+                assert_eq!(h.gate.on_browser_event(&ev), None, "{browser:?}");
+            } else {
+                h.browser(ev, T0 + 80);
+            }
             assert_eq!(h.expire(), NO_WORK, "{browser:?}");
             assert_eq!(h.allows(WORK_WIN), 0, "{browser:?}");
             h.assert_privacy();

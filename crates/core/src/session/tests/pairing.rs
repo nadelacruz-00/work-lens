@@ -119,23 +119,61 @@ async fn an_approved_profile_is_stored_and_allows_its_browsers_window() {
 }
 
 #[tokio::test]
-async fn an_approved_profile_cannot_allow_a_window_of_another_browser_family() {
+async fn an_approved_profiles_message_from_another_browser_family_is_dropped() {
+    #[derive(Clone, Default)]
+    struct Buf(Arc<StdMutex<Vec<u8>>>);
+    impl std::io::Write for Buf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let buf = Buf::default();
+    let writer = buf.clone();
+    // The test runs on one thread (current-thread runtime).
+    let _logs = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish(),
+    );
+
     let h = harness();
     paired(&h, "chromium", TOKEN).await;
     h.session.start().await.unwrap();
     h.session.set_helper_connected(true).await.unwrap();
-    // The same token reported from Firefox: stored, but it is no work signal
-    // for the Firefox window.
-    let (out, row) =
-        firefox_docs_with(&h, |ts| ext("firefox", TOKEN, BrowserKind::Focus, ts)).await;
-    assert!(
-        matches!(out, Some(BrowserOutcome::Stored { .. })),
-        "{out:?}"
-    );
+    // The same token reported from Firefox (a name unique to this test: the
+    // warn-once set is per process): dropped — nothing stored, the gate
+    // never sees it, so the Firefox window gets no work signal.
+    let firefox = "firefox-s5-round2";
+    let (out, row) = firefox_docs_with(&h, |ts| ext(firefox, TOKEN, BrowserKind::Focus, ts)).await;
+    let wrong = Some(BrowserOutcome::WrongBrowser {
+        profile: "Work".into(),
+    });
+    assert_eq!(out, wrong);
     assert_eq!(row, (true, Some("no_work_signal".into())));
+    let blur = h
+        .session
+        .on_extension(ext(firefox, TOKEN, BrowserKind::Blur, h.now()))
+        .await
+        .unwrap();
+    assert_eq!(blur, wrong);
+    assert_eq!(browser_rows(&h).await, 0, "zero new rows");
     h.advance(2 * MIN).await;
     assert_eq!(h.capturer.calls(), 0);
     h.assert_privacy().await;
+    let out = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    assert_eq!(
+        out.lines()
+            .filter(|l| l.contains("cannot authorise windows"))
+            .count(),
+        1,
+        "warned once: {out}"
+    );
 }
 
 #[tokio::test]

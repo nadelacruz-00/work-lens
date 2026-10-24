@@ -148,7 +148,7 @@ use crate::events::{EventError, EventLog, SessionSignal, ShellFocus};
 use crate::llm::client::LlmClient;
 use crate::llm::error::LlmError;
 use crate::llm::{RetryPolicy, Sleeper};
-use crate::pairing::{self, BrowserProfile, ExtensionMessage, PairingError, TokenStatus};
+use crate::pairing::{self, Admission, BrowserProfile, ExtensionMessage, PairingError};
 use crate::store::{Store, StoreError};
 use crate::time::{Clock, DayRange, Millis};
 
@@ -637,17 +637,22 @@ impl Session {
     ///   still ends the profile's open row);
     /// * pending → `Some(BrowserOutcome::PairingRequest)`: refresh the
     ///   "Profiles asking to pair" list; nothing stored;
-    /// * ignored or revoked → `None`; nothing stored.
+    /// * ignored or revoked → `None`; nothing stored;
+    /// * approved but reported from another (or an unknown) browser family
+    ///   than its bound one → `Some(BrowserOutcome::WrongBrowser)`, in any
+    ///   phase: nothing stored, the gate never sees it (warned once).
     pub async fn on_extension(
         &self,
         msg: ExtensionMessage,
     ) -> Result<Option<BrowserOutcome>, SessionError> {
         let mut st = self.shared.lock().await;
         let now = st.now();
-        let (status, event) = pairing::admit(&st.storage.store, &msg, now)?;
-        match status {
-            TokenStatus::Approved | TokenStatus::Pending => st.route_browser(&self.shared, &event),
-            TokenStatus::Ignored | TokenStatus::Revoked => Ok(None),
+        match pairing::admit(&st.storage.store, &msg, now)? {
+            Admission::Event { event, .. } => st.route_browser(&self.shared, &event),
+            Admission::Refused { .. } => Ok(None),
+            Admission::WrongBrowser { profile } => {
+                Ok(Some(BrowserOutcome::WrongBrowser { profile }))
+            }
         }
     }
 

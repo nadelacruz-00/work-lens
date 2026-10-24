@@ -24,12 +24,12 @@
 //!
 //! **Browser binding (rulings S2, S9).** `browser_profiles.browser` is set
 //! at the first observation (cut to [`MAX_BROWSER_BYTES`]) and never
-//! changes. [`admit`] gives an event the bound browser only when the browser
-//! reported now is of the same
+//! changes. [`admit`] passes an approved profile's message on (with the
+//! bound browser) only when the browser reported now is of the same
 //! [`BrowserFamily`](crate::rules::browser_title::BrowserFamily) (every
 //! browser is its own); otherwise (another family, unknown or unmapped
-//! browser) the event's `browser` is `None` and it cannot authorise any
-//! window (fail closed).
+//! browser) it is [`Admission::WrongBrowser`]: dropped, never stored or
+//! gated (fail closed).
 //!
 //! The profile name is checked (trimmed, non-empty, cut to
 //! [`MAX_PROFILE_NAME_BYTES`]) only when a token is first inserted.
@@ -370,30 +370,46 @@ fn first_mismatch(id: i64, reported: &str) -> bool {
         .insert((id, reported.to_owned()))
 }
 
-/// Look up (observing at `at`) the message's token and build the
-/// [`BrowserEvent`] for `EventLog::on_browser`: `token_ok` only when
-/// [`TokenStatus::Approved`], `profile` the allow-list name, and `browser`
-/// the bound browser when the reported one is of the same family, else
-/// `None` (cannot authorise any window; warned once per profile and
-/// reported browser per process, S11).
-pub fn admit(
-    store: &Store,
-    msg: &ExtensionMessage,
-    at: Millis,
-) -> Result<(TokenStatus, BrowserEvent), PairingError> {
+/// What [`admit`] decided for one extension message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Admission {
+    /// Hand `event` to `EventLog::on_browser`: an approved profile's event
+    /// (`token_ok`) or a pending one's (not stored; a pairing request).
+    Event {
+        status: TokenStatus,
+        event: BrowserEvent,
+    },
+    /// Ignored or revoked: dropped, nothing stored.
+    Refused { status: TokenStatus },
+    /// Approved, but reported from another (or an unknown) browser family
+    /// than the one it is bound to: dropped, nothing stored or gated.
+    WrongBrowser { profile: String },
+}
+
+/// Look up (observing at `at`) the message's token and decide what to do
+/// with it. An approved profile's message reported from another (or an
+/// unknown) browser family than its bound one is
+/// [`Admission::WrongBrowser`]: never stored or gated, warned once per
+/// profile and reported browser per process (S11). The [`BrowserEvent`] of
+/// an [`Admission::Event`] has `token_ok` only when
+/// [`TokenStatus::Approved`] (then `browser` is the bound browser),
+/// `profile` the allow-list name.
+pub fn admit(store: &Store, msg: &ExtensionMessage, at: Millis) -> Result<Admission, PairingError> {
     let reported = msg.browser.as_deref().unwrap_or_default();
     let row = observe_row(store, reported, &msg.profile, &msg.token, at)?;
     let bound = browser_family(&row.browser);
     let browser =
         (bound.is_some() && bound == browser_family(reported)).then(|| row.browser.clone());
-    if row.status == TokenStatus::Approved && browser.is_none() && first_mismatch(row.id, reported)
-    {
-        tracing::warn!(
-            profile_id = row.id,
-            bound = %row.browser,
-            reported = %reported,
-            "browser profile event from another or an unknown browser family; it cannot authorise windows"
-        );
+    if row.status == TokenStatus::Approved && browser.is_none() {
+        if first_mismatch(row.id, reported) {
+            tracing::warn!(
+                profile_id = row.id,
+                bound = %row.browser,
+                reported = %reported,
+                "browser profile event from another or an unknown browser family is dropped; it cannot authorise windows"
+            );
+        }
+        return Ok(Admission::WrongBrowser { profile: row.name });
     }
     let event = BrowserEvent {
         profile: row.name,
@@ -404,7 +420,13 @@ pub fn admit(
         title: msg.title.clone(),
         ts_ms: msg.ts_ms,
     };
-    Ok((row.status, event))
+    Ok(match row.status {
+        TokenStatus::Approved | TokenStatus::Pending => Admission::Event {
+            status: row.status,
+            event,
+        },
+        TokenStatus::Ignored | TokenStatus::Revoked => Admission::Refused { status: row.status },
+    })
 }
 
 #[cfg(test)]
@@ -460,14 +482,24 @@ mod tests {
             .unwrap()
     }
 
+    /// Admit `m`, expecting an event to hand to the log.
+    fn admitted(store: &Store, m: &ExtensionMessage, at: Millis) -> (TokenStatus, BrowserEvent) {
+        match admit(store, m, at).unwrap() {
+            Admission::Event { status, event } => (status, event),
+            other => panic!("expected an event, got {other:?}"),
+        }
+    }
+
     /// Admit `m` and hand the event to the log, as the session does.
     fn ingest(
         store: &Store,
         log: &mut EventLog,
         m: &ExtensionMessage,
     ) -> (TokenStatus, BrowserOutcome) {
-        let (status, ev) = admit(store, m, NOW).unwrap();
-        (status, log.on_browser(store, &ev).unwrap())
+        match admit(store, m, NOW).unwrap() {
+            Admission::Event { status, event } => (status, log.on_browser(store, &event).unwrap()),
+            other => panic!("expected an event, got {other:?}"),
+        }
     }
 
     fn only_pending(store: &Store) -> BrowserProfile {
@@ -629,10 +661,13 @@ mod tests {
         assert_eq!(browser_rows(&store), 1);
 
         assert!(revoke(&store, id, NOW + 1).unwrap());
-        let (status, ev) = admit(&store, &focus(TOKEN, NOW + 2), NOW + 2).unwrap();
-        assert_eq!(status, TokenStatus::Revoked);
-        assert!(!ev.token_ok);
-        log.on_browser(&store, &ev).unwrap();
+        assert_eq!(
+            admit(&store, &focus(TOKEN, NOW + 2), NOW + 2).unwrap(),
+            Admission::Refused {
+                status: TokenStatus::Revoked
+            }
+        );
+        let _ = &mut log;
         assert_eq!(browser_rows(&store), 1, "nothing stored after the revoke");
         // Revoked is final: not listed, not approvable, not asking again.
         assert!(pending(&store).unwrap().is_empty());
@@ -656,13 +691,17 @@ mod tests {
 
     #[test]
     fn ignoring_hides_the_request_from_pending() {
-        let (store, mut log) = setup();
+        let (store, _) = setup();
         observe(&store, "chromium", "Personal", &token(TOKEN), NOW).unwrap();
         let id = only_pending(&store).id;
         assert!(ignore(&store, id, NOW + 1).unwrap());
         assert!(pending(&store).unwrap().is_empty());
-        let (status, _) = ingest(&store, &mut log, &focus(TOKEN, NOW + 2));
-        assert_eq!(status, TokenStatus::Ignored);
+        assert_eq!(
+            admit(&store, &focus(TOKEN, NOW + 2), NOW + 2).unwrap(),
+            Admission::Refused {
+                status: TokenStatus::Ignored
+            }
+        );
         assert_eq!(browser_rows(&store), 0);
         assert!(pending(&store).unwrap().is_empty(), "still hidden");
         // An approved profile cannot be ignored.
@@ -711,20 +750,35 @@ mod tests {
         let (store, _) = setup();
         observe(&store, "zen", "Work", &token(TOKEN), NOW).unwrap();
         approve(&store, only_pending(&store).id, NOW).unwrap();
-        let browser_of = |b: Option<&str>| {
-            let (status, ev) = admit(&store, &msg(b, TOKEN, BrowserKind::Focus, NOW), NOW).unwrap();
-            assert_eq!(status, TokenStatus::Approved);
-            ev.browser
-        };
-        // Same family: the browser it paired from.
-        assert_eq!(browser_of(Some("zen")).as_deref(), Some("zen"));
-        assert_eq!(browser_of(Some("zen-bin")).as_deref(), Some("zen"));
+        let admit_from =
+            |b: Option<&str>| admit(&store, &msg(b, TOKEN, BrowserKind::Focus, NOW), NOW).unwrap();
+        // Same family: an approved event bound to the browser it paired from.
+        for b in ["zen", "zen-bin"] {
+            match admit_from(Some(b)) {
+                Admission::Event { status, event } => {
+                    assert_eq!(status, TokenStatus::Approved, "{b}");
+                    assert!(event.token_ok, "{b}");
+                    assert_eq!(event.browser.as_deref(), Some("zen"), "{b}");
+                }
+                other => panic!("{b}: {other:?}"),
+            }
+        }
         // Another family (another Firefox-based browser too, S9) or
-        // unknown: the event cannot authorise any window.
-        assert_eq!(browser_of(Some("firefox")), None);
-        assert_eq!(browser_of(Some("chromium")), None);
-        assert_eq!(browser_of(Some("thorium-browser")), None);
-        assert_eq!(browser_of(None), None);
+        // unknown: dropped, never an event to store or gate.
+        for b in [
+            Some("firefox"),
+            Some("chromium"),
+            Some("thorium-browser"),
+            None,
+        ] {
+            assert_eq!(
+                admit_from(b),
+                Admission::WrongBrowser {
+                    profile: "Work".into()
+                },
+                "{b:?}"
+            );
+        }
         assert_eq!(approved(&store).unwrap()[0].browser, "zen");
     }
 
@@ -806,7 +860,7 @@ mod tests {
                 ),
                 "{browser:?}"
             );
-            let (status, ev) = admit(&store, &m, NOW).unwrap();
+            let (status, ev) = admitted(&store, &m, NOW);
             assert_eq!((status, ev.token_ok), (TokenStatus::Pending, false));
         }
         assert_eq!(pending(&store).unwrap().len(), 2, "still asking");
@@ -819,7 +873,7 @@ mod tests {
         approve(&store, only_pending(&store).id, NOW).unwrap();
         let mut m = focus(TOKEN, NOW);
         m.profile = "   ".into();
-        let (status, ev) = admit(&store, &m, NOW).unwrap();
+        let (status, ev) = admitted(&store, &m, NOW);
         assert_eq!(
             (status, ev.profile.as_str()),
             (TokenStatus::Approved, "Work")

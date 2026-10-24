@@ -34,11 +34,13 @@ pub enum BrowserKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrowserEvent {
     pub profile: String,
-    /// The browser the profile is bound to (ruling S2): the host's
-    /// `hostHello.browser`, checked by `pairing` against the browser the
-    /// profile first paired from. The gate lets the event authorise only a
-    /// window of the same [`BrowserFamily`](crate::rules::browser_title::BrowserFamily);
-    /// `None` (unknown or mismatched browser) authorises nothing.
+    /// The browser the profile is bound to (rulings S2, S9): `pairing::admit`
+    /// passes an approved event on only when the host's `hostHello.browser`
+    /// is of the bound browser's family, and sets this to the bound
+    /// browser. The gate lets the event authorise only a window of the same
+    /// [`BrowserFamily`](crate::rules::browser_title::BrowserFamily).
+    /// Required for an approved event (`EventLog::on_browser` rejects
+    /// `None`); `None` authorises nothing.
     pub browser: Option<String>,
     /// The caller checked the event's token against the approved allow-list.
     pub token_ok: bool,
@@ -72,6 +74,10 @@ pub enum BrowserOutcome {
     Blur { closed: Option<i64>, for_gate: bool },
     /// Unknown token: nothing stored; the UI lists the profile as asking to pair.
     PairingRequest { profile: String },
+    /// An approved profile's message reported from another (or an unknown)
+    /// browser family than the one it paired from: dropped, nothing stored
+    /// or gated (`Session::on_extension`; for S6 diagnostics).
+    WrongBrowser { profile: String },
 }
 
 impl BrowserOutcome {
@@ -79,7 +85,9 @@ impl BrowserOutcome {
     pub fn for_gate(&self) -> bool {
         match self {
             Self::Stored { for_gate, .. } | Self::Blur { for_gate, .. } => *for_gate,
-            Self::Duplicate { .. } | Self::PairingRequest { .. } => false,
+            Self::Duplicate { .. } | Self::PairingRequest { .. } | Self::WrongBrowser { .. } => {
+                false
+            }
         }
     }
 }
@@ -125,12 +133,14 @@ impl EventLog {
     ///   the profile's next focus or blur; the profile's previous open row ends
     ///   at `ts_ms`. Re-delivery of the same (browser, profile, title, url,
     ///   ts) is [`BrowserOutcome::Duplicate`].
+    /// * Approved blur → not stored; ends the profile's open row.
+    /// * Approved event without a browser → [`EventError::Validation`];
+    ///   nothing stored (`pairing::admit` always sets the bound browser).
     ///
     /// A profile is its (browser, name) pair (ruling S10): `events.browser`
-    /// holds the event's browser (trimmed; blank is `NULL`), and every row
-    /// bound below is per pair, so same-named profiles of two browsers never
-    /// end each other's rows.
-    /// * Approved blur → not stored; ends the profile's open row.
+    /// holds the event's (trimmed) browser, and every row bound below is per
+    /// pair, so same-named profiles of two browsers never end each other's
+    /// rows.
     ///
     /// Only an in-order event bounds rows. An event is out of order when it is
     /// future-dated (more than [`MAX_FUTURE_MS`] past the clock) or when one of
@@ -157,12 +167,18 @@ impl EventLog {
                 profile: profile.to_owned(),
             });
         }
-        // Rows are keyed by (browser, profile) (ruling S10).
-        let browser = ev
+        // Rows are keyed by (browser, profile) (ruling S10); an approved
+        // event always names its bound browser.
+        let Some(browser) = ev
             .browser
             .as_deref()
             .map(str::trim)
-            .filter(|b| !b.is_empty());
+            .filter(|b| !b.is_empty())
+        else {
+            return Err(EventError::Validation(
+                "approved browser event without a browser",
+            ));
+        };
         let now = self.clock.now_ms();
         let future = ev.is_future(now);
         let for_gate = !ev.is_stale(now) && !future;
@@ -691,17 +707,29 @@ mod tests {
             &log.on_browser(&store, &focus("Work", "A", "", NOW))
                 .unwrap(),
         );
-        let none = stored_id(
-            &log.on_browser(&store, &from(None, focus("Other", "B", "", NOW)))
-                .unwrap(),
-        );
-        let blank = stored_id(
-            &log.on_browser(&store, &from(Some("  "), focus("Third", "C", "", NOW)))
-                .unwrap(),
-        );
         assert_eq!(browser_of(&store, ff).as_deref(), Some("firefox"));
-        assert_eq!(browser_of(&store, none), None);
-        assert_eq!(browser_of(&store, blank), None, "blank is no browser");
+    }
+
+    #[test]
+    fn an_approved_event_without_a_browser_is_rejected_and_not_stored() {
+        let (store, mut log, _) = setup();
+        for browser in [None, Some(""), Some("  ")] {
+            for kind in [BrowserKind::Focus, BrowserKind::Blur] {
+                let e = from(browser, ev("Work", kind, "A", "", NOW));
+                assert!(
+                    matches!(log.on_browser(&store, &e), Err(EventError::Validation(_))),
+                    "{browser:?} {kind:?}"
+                );
+            }
+        }
+        assert_eq!(count(&store, "SELECT count(*) FROM events"), 0);
+        // A pending (unapproved) one is still just a pairing request.
+        let mut e = from(None, focus("Work", "A", "", NOW));
+        e.token_ok = false;
+        assert!(matches!(
+            log.on_browser(&store, &e).unwrap(),
+            BrowserOutcome::PairingRequest { .. }
+        ));
     }
 
     #[test]
