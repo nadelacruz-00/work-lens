@@ -12,7 +12,9 @@
 //!   Ignore. Its events are never stored.
 //! * [`approve`]: from then on its events are stored and count as work for
 //!   the capture gate. A profile whose bound browser is empty or unmapped
-//!   cannot be approved ([`PairingError::UnsupportedBrowser`]).
+//!   cannot be approved ([`PairingError::UnsupportedBrowser`]), nor one whose
+//!   browser and name an approved profile already has
+//!   ([`PairingError::DuplicateName`]).
 //! * [`rename`] (ruling S12, spec 407) drops the token: the row is deleted,
 //!   so the extension's next message asks to pair again under the name it
 //!   then sends and must be approved again.
@@ -20,7 +22,10 @@
 //!   [`approve`] still works); its events are still dropped.
 //! * [`revoke`] is final: later events with that token are
 //!   [`TokenStatus::Revoked`] and never stored. To pair again the extension
-//!   needs a new token.
+//!   needs a new token: its options page has **Reset pairing** (S6 copy:
+//!   "To pair this profile again, open the WorkLens extension's options and
+//!   choose Reset pairing"), after which it asks to pair as a new pending
+//!   profile.
 //!
 //! **Browser binding (rulings S2, S9).** `browser_profiles.browser` is set
 //! at the first observation (cut to [`MAX_BROWSER_BYTES`]) and never
@@ -136,6 +141,12 @@ pub enum PairingError {
     /// authorise a window: it cannot be approved.
     #[error("this profile's browser is not supported; it cannot be approved")]
     UnsupportedBrowser,
+    /// Another approved, unrevoked profile of the same browser already has
+    /// this name: the gate and the event log tell profiles apart by
+    /// (browser, name), so the two would merge. The Privacy view says so
+    /// (rename one of them in its extension options first).
+    #[error("a profile with this name is already approved for this browser")]
+    DuplicateName,
     #[error(transparent)]
     Store(#[from] StoreError),
 }
@@ -248,7 +259,10 @@ pub fn profile(store: &Store, id: i64) -> Result<Option<BrowserProfile>, Pairing
 
 /// Approve a pending or ignored profile. False when unknown, already
 /// approved or revoked; [`PairingError::UnsupportedBrowser`] when its bound
-/// browser is empty or has no family (it could never authorise a window).
+/// browser is empty or has no family (it could never authorise a window);
+/// [`PairingError::DuplicateName`] when another approved profile of the same
+/// browser has the same name (the two would merge in the gate and the event
+/// log).
 pub fn approve(store: &Store, id: i64, at: Millis) -> Result<bool, PairingError> {
     let Some(row) = profile(store, id)? else {
         return Ok(false);
@@ -258,6 +272,20 @@ pub fn approve(store: &Store, id: i64, at: Millis) -> Result<bool, PairingError>
     }
     if browser_family(&row.browser).is_none() {
         return Err(PairingError::UnsupportedBrowser);
+    }
+    // The gate's and the event log's profile key: browser (trimmed, any
+    // case) and name.
+    let key = |p: &BrowserProfile| {
+        (
+            p.browser.trim().to_ascii_lowercase(),
+            p.name.trim().to_owned(),
+        )
+    };
+    if approved(store)?
+        .iter()
+        .any(|p| p.id != id && key(p) == key(&row))
+    {
+        return Err(PairingError::DuplicateName);
     }
     let n = store.conn().execute(
         "UPDATE browser_profiles SET approved_at = ?2, ignored_at = NULL
@@ -815,10 +843,10 @@ mod tests {
     fn a_family_mismatch_is_warned_once_per_profile_and_reported_browser() {
         let (store, _) = setup();
         let mut ids = Vec::new();
-        for raw in [TOKEN, OTHER] {
-            observe(&store, "firefox", "Work", &token(raw), NOW).unwrap();
+        for (raw, name) in [(TOKEN, "Work"), (OTHER, "Work 2")] {
+            observe(&store, "firefox", name, &token(raw), NOW).unwrap();
             let id = pending(&store).unwrap()[0].id;
-            approve(&store, id, NOW).unwrap();
+            assert!(approve(&store, id, NOW).unwrap());
             ids.push(id);
         }
         // Reported browsers unique to this test: the set is per process.
@@ -898,6 +926,35 @@ mod tests {
         assert!(approve(&store, id, NOW + 2).unwrap());
         assert!(ignored(&store).unwrap().is_empty());
         assert_eq!(approved(&store).unwrap()[0].id, id);
+    }
+
+    #[test]
+    fn a_second_profile_with_the_same_browser_and_name_cannot_be_approved() {
+        const THIRD: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+        let (store, _) = setup();
+        observe(&store, "firefox", "Work", &token(TOKEN), NOW).unwrap();
+        observe(&store, "firefox", "Work", &token(OTHER), NOW + 1).unwrap();
+        observe(&store, "zen", "Work", &token(THIRD), NOW + 2).unwrap();
+        let ids: Vec<i64> = pending(&store).unwrap().iter().map(|p| p.id).collect();
+        assert!(approve(&store, ids[0], NOW).unwrap());
+        assert!(matches!(
+            approve(&store, ids[1], NOW),
+            Err(PairingError::DuplicateName)
+        ));
+        assert!(
+            PairingError::DuplicateName
+                .to_string()
+                .contains("already approved")
+        );
+        assert_eq!(
+            profile(&store, ids[1]).unwrap().unwrap().status,
+            TokenStatus::Pending
+        );
+        // Another browser may use the same name.
+        assert!(approve(&store, ids[2], NOW).unwrap());
+        // Once the first is revoked, the name is free again.
+        assert!(revoke(&store, ids[0], NOW).unwrap());
+        assert!(approve(&store, ids[1], NOW).unwrap());
     }
 
     #[test]
