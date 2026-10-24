@@ -1,0 +1,12 @@
+{
+  "manifest_version": 3,
+  "name": "WorkLens",
+  "version": "0.1.0",
+  "description": "Tells the WorkLens app which tab is focused in your work browser profile.",
+  "minimum_chrome_version": "110",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAli+9hsTeC6i0Quf+ZKTBjnKF40T9RcN/ovty7vOBCNaSpfD2/aVs9cnORhI2YmCtjuyPMoBvxKBzahL/fRLmcO7kIELbHMaDWNPA99K0JoKkOtm59VHkD4Yc125TYwFMaCJ64ExbHxJLAaBjbGXU7dvjm2QuhbbD+cR/wqd0RE85QLikVDu4dh2cP0Tf7PWqRTTHowbfQB6KgVXskDtHIM96At6NIP+WNSWCJe3VbXkvJdunAoCzC7akxmyJ61RS/u4KbnNtvpenreHthGA5PGs5YIrkN5UY+2ISHnpvLBU0VZbZqnIHwn9y0YQfX8d76g1rbdeZIhgHRcKzmHJ4VwIDAQAB",
+  "permissions": ["tabs", "nativeMessaging", "storage"],
+  "background": { "service_worker": "background.js" },
+  "options_ui": { "page": "options.html", "open_in_tab": true },
+  "incognito": "not_allowed"
+}
