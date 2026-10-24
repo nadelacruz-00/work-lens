@@ -8,7 +8,7 @@ import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 import {PairingState, pairFilePath, normalizePairFile} from './lib/pairing.js';
 import {
-    capturePlan, statusDecision, pickDecision, addHiddenApp, DEFAULT_STATUS, CAPTURE_FAILED,
+    capturePlan, captureReply, statusDecision, pickDecision, addHiddenApp, DEFAULT_STATUS, CAPTURE_FAILED,
 } from './lib/policy.js';
 import {
     focusPayload, shouldEmitFocus, idleTransition, idleThresholdMs, infoJson, lockState, lockTransition,
@@ -53,6 +53,8 @@ export default class WorkLensExtension extends Extension {
             info: () => infoJson(this.metadata['version-name']),
             captureFocused: (sender, token, cursor, scale, quality) =>
                 this._captureFocused(sender, token, cursor, scale, quality),
+            captureWindow: (sender, token, windowId, cursor, scale, quality) =>
+                this._captureWindow(sender, token, windowId, cursor, scale, quality),
             pickWindow: (sender, token) => this._pickWindow(sender, token),
             setStatus: (sender, token, state, label) => this._setStatus(sender, token, state, label),
             nameVanished: name => this._nameVanished(name),
@@ -143,11 +145,23 @@ export default class WorkLensExtension extends Extension {
     }
 
     async _captureFocused(sender, token, includeCursor, scale, quality) {
+        const shot = await this._capture('CaptureFocused', sender, token, 0, includeCursor, scale, quality);
+        return shot.ok ? {ok: true, value: shot.jpeg} : shot;
+    }
+
+    async _captureWindow(sender, token, windowId, includeCursor, scale, quality) {
+        const shot = await this._capture('CaptureWindow', sender, token, windowId, includeCursor, scale, quality);
+        return shot.ok ? captureReply(shot.windowId, shot.jpeg) : shot;
+    }
+
+    /** Captures the focused window; with a non-zero windowId only if it is that window. */
+    async _capture(method, sender, token, windowId, includeCursor, scale, quality) {
         const win = global.display.focus_window;
         const plan = capturePlan({
-            authorized: this._authorized('CaptureFocused', sender, token),
-            scale, quality,
+            authorized: this._authorized(method, sender, token),
+            scale, quality, windowId,
             focusWindow: win,
+            focusWindowId: win?.get_id() ?? null,
             wmClass: win?.get_wm_class() ?? null,
             hiddenApps: this._settings.get_strv('hidden-apps'),
             locked: this._locked || this._lockedNow(),
@@ -156,9 +170,10 @@ export default class WorkLensExtension extends Extension {
             return plan;
         try {
             const started = GLib.get_monotonic_time();
+            const capturedId = win.get_id();
             const jpeg = await captureWindowJpeg(win, {includeCursor, scalePercent: scale, quality});
             console.log(captureLogLine(jpeg.length, GLib.get_monotonic_time() - started));
-            return {ok: true, value: jpeg};
+            return {ok: true, jpeg, windowId: capturedId};
         } catch (e) {
             console.warn(`WorkLens: capture failed: ${e.message}`);
             return CAPTURE_FAILED;

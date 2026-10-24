@@ -14,7 +14,7 @@ import System from 'system';
 import {WorkLensService} from '../lib/dbus-service.js';
 import {INTERFACE_XML} from '../lib/dbus-interface.js';
 import {PairingState} from '../lib/pairing.js';
-import {BUS_NAME, OBJECT_PATH, INTERFACE_NAME} from '../lib/policy.js';
+import {BUS_NAME, OBJECT_PATH, INTERFACE_NAME, captureReply} from '../lib/policy.js';
 import {isIsolatedBus} from './bus-guard.js';
 
 Gio._promisify(Gio.DBusConnection.prototype, 'call');
@@ -63,6 +63,8 @@ async function remoteError(promise) {
 }
 
 const ERR = 'org.gnome.Shell.Extensions.WorkLens.Error.';
+// Above 2^32, below 2^53: a window id survives the 't' round trip exactly.
+const FOCUSED_ID = 2 ** 40 + 5;
 
 async function main(address) {
     const serviceConn = connect(address);
@@ -95,6 +97,18 @@ async function main(address) {
             if (!pairing.isAuthorized(token, sender))
                 return {ok: false, error: 'AccessDenied', message: 'nope'};
             return {ok: true, value: new Uint8Array([0xff, 0xd8, 0xff, 0xd9])};
+        },
+        captureWindow: async (sender, token, windowId, includeCursor, scale, quality) => {
+            calls.push(['captureWindow', sender, token, windowId, includeCursor, scale, quality]);
+            await sleep(10);
+            if (mode === 'throw')
+                throw new Error('boom');
+            if (!pairing.isAuthorized(token, sender))
+                return {ok: false, error: 'AccessDenied', message: 'nope'};
+            // The focused window is FOCUSED_ID; any other non-zero id is refused.
+            if (windowId !== 0 && windowId !== FOCUSED_ID)
+                return {ok: false, error: 'NoFocus', message: 'the requested window is not focused'};
+            return captureReply(FOCUSED_ID, new Uint8Array([0xff, 0xd8, 0xff, 0xd9]));
         },
         pickWindow: async (_sender, token) => {
             if (mode === 'throw')
@@ -163,6 +177,26 @@ async function main(address) {
         new GLib.Variant('(sbuu)', ['good', false, 60, 70]), '(ay)'));
     check('unpaired caller with the right token gets AccessDenied', capErr === `${ERR}AccessDenied`, String(capErr));
 
+    const winReply = await busCall(client, 'CaptureWindow',
+        new GLib.Variant('(stbuu)', ['good', FOCUSED_ID, true, 60, 70]), '(tay)');
+    const capturedId = winReply.get_child_value(0).unpack();
+    const winBytes = winReply.get_child_value(1).get_data_as_bytes().toArray();
+    check('CaptureWindow returns the captured window id', capturedId === FOCUSED_ID, String(capturedId));
+    check('CaptureWindow returns ay bytes', winBytes.length === 4 && winBytes[0] === 0xff && winBytes[1] === 0xd8);
+    const capWin = calls.find(c => c[0] === 'captureWindow');
+    check('CaptureWindow unpacks stbuu', JSON.stringify(capWin?.slice(1)) ===
+        JSON.stringify([clientName, 'good', FOCUSED_ID, true, 60, 70]), JSON.stringify(capWin));
+    const [anyId] = (await busCall(client, 'CaptureWindow',
+        new GLib.Variant('(stbuu)', ['good', 0, false, 60, 70]), '(tay)')).deepUnpack();
+    check('CaptureWindow with window id 0 captures the focused window', anyId === FOCUSED_ID, String(anyId));
+    const wrongErr = await remoteError(busCall(client, 'CaptureWindow',
+        new GLib.Variant('(stbuu)', ['good', FOCUSED_ID + 1, false, 60, 70]), '(tay)'));
+    check('CaptureWindow for another window is NoFocus', wrongErr === `${ERR}NoFocus`, String(wrongErr));
+    const winDenied = await remoteError(busCall(other, 'CaptureWindow',
+        new GLib.Variant('(stbuu)', ['good', FOCUSED_ID, false, 60, 70]), '(tay)'));
+    check('CaptureWindow from an unpaired caller is AccessDenied', winDenied === `${ERR}AccessDenied`,
+        String(winDenied));
+
     const [picked] = (await busCall(client, 'PickWindow', new GLib.Variant('(s)', ['good']), '(s)')).deepUnpack();
     check('PickWindow returns the class', picked === 'firefox');
     const pickErr = await remoteError(busCall(client, 'PickWindow', new GLib.Variant('(s)', ['bad']), '(s)'));
@@ -180,12 +214,14 @@ async function main(address) {
         GetInfo: await remoteError(busCall(client, 'GetInfo', null, '(s)')),
         CaptureFocused: await remoteError(busCall(client, 'CaptureFocused',
             new GLib.Variant('(sbuu)', ['good', false, 60, 70]), '(ay)')),
+        CaptureWindow: await remoteError(busCall(client, 'CaptureWindow',
+            new GLib.Variant('(stbuu)', ['good', 0, false, 60, 70]), '(tay)')),
         PickWindow: await remoteError(busCall(client, 'PickWindow', new GLib.Variant('(s)', ['good']), '(s)')),
         SetStatus: await remoteError(busCall(client, 'SetStatus', new GLib.Variant('(sss)', ['good', 'idle', '']), '()')),
     };
     check('thrown handlers answer with the per-method error', JSON.stringify(thrown) === JSON.stringify({
         Pair: `${ERR}AccessDenied`, GetInfo: `${ERR}BadArgs`, CaptureFocused: `${ERR}Failed`,
-        PickWindow: `${ERR}Failed`, SetStatus: `${ERR}BadArgs`,
+        CaptureWindow: `${ERR}Failed`, PickWindow: `${ERR}Failed`, SetStatus: `${ERR}BadArgs`,
     }), JSON.stringify(thrown));
     mode = 'badreply';
     const packErr = await remoteError(busCall(client, 'PickWindow', new GLib.Variant('(s)', ['good']), '(s)'));

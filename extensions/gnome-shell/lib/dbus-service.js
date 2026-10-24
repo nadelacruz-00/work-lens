@@ -8,7 +8,8 @@ import GLib from 'gi://GLib';
 import {BUS_NAME, OBJECT_PATH, INTERFACE_NAME, dbusErrorName, failureError} from './policy.js';
 
 /**
- * Handler results are {ok: true, value?} or {ok: false, error, message}, where
+ * Handler results are {ok: true, value?}, {ok: true, values} (every out
+ * argument, in order: CaptureWindow) or {ok: false, error, message}, where
  * `error` is a short name such as 'NoFocus' (see dbusErrorName). Pair returns
  * a boolean and GetInfo a string.
  *
@@ -16,6 +17,7 @@ import {BUS_NAME, OBJECT_PATH, INTERFACE_NAME, dbusErrorName, failureError} from
  * @property {(sender: string, token: string) => boolean} pair
  * @property {() => string} info
  * @property {(sender, token, includeCursor, scale, quality) => Promise<object>} captureFocused
+ * @property {(sender, token, windowId, includeCursor, scale, quality) => Promise<object>} captureWindow
  * @property {(sender, token) => Promise<object>} pickWindow
  * @property {(sender, token, state, label) => object} setStatus
  * @property {(uniqueName: string) => void} nameVanished
@@ -55,6 +57,10 @@ export class WorkLensService {
             CaptureFocusedAsync([token, includeCursor, scale, quality], invocation) {
                 return run(invocation, 'CaptureFocused', '(ay)',
                     () => h.captureFocused(invocation.get_sender(), token, includeCursor, scale, quality));
+            },
+            CaptureWindowAsync([token, windowId, includeCursor, scale, quality], invocation) {
+                return run(invocation, 'CaptureWindow', '(tay)',
+                    () => h.captureWindow(invocation.get_sender(), token, windowId, includeCursor, scale, quality));
             },
             PickWindowAsync([token], invocation) {
                 return run(invocation, 'PickWindow', '(s)', () => h.pickWindow(invocation.get_sender(), token));
@@ -133,7 +139,7 @@ export class WorkLensService {
         }
         let reply;
         try {
-            reply = signature === null ? null : new GLib.Variant(signature, [result.value]);
+            reply = signature === null ? null : new GLib.Variant(signature, result.values ?? [result.value]);
         } catch (e) {
             console.warn(`WorkLens: ${method} from ${sender}: reply could not be packed: ${e.message}`);
             invocation.return_dbus_error(dbusErrorName(failureError(method, 'reply')), `${method} reply invalid`);
