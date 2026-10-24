@@ -13,7 +13,7 @@ use tokio::sync::Semaphore;
 use super::*;
 use crate::capture::CaptureError;
 use crate::capture::frames::OutgoingBatch;
-use crate::capture::policy::{CapturedImage, InlineBlocking};
+use crate::capture::policy::{CaptureTarget, CapturedImage, InlineBlocking};
 use crate::events::browser::BrowserKind;
 use crate::llm::fake::FakeLlmClient;
 use crate::llm::timeline::TimelineEntry;
@@ -69,22 +69,36 @@ fn stripes() -> Vec<u8> {
 }
 
 /// Alternates two clearly different frames; can fail, or hold every call
-/// until the test adds a permit.
+/// until the test adds a permit. It captures the target window unless
+/// `focused` says another window has the focus by then.
 struct FakeCapturer {
     clock: FakeClock,
     calls: AtomicUsize,
     fail: AtomicBool,
     hold: StdMutex<Option<Arc<Semaphore>>>,
+    /// Every target asked for, in order.
+    targets: StdMutex<Vec<CaptureTarget>>,
+    /// `Some(id)`: the window the platform captures, whatever the target.
+    focused: StdMutex<Option<Option<u64>>>,
 }
 
 impl FakeCapturer {
     fn calls(&self) -> usize {
         self.calls.load(Ordering::SeqCst)
     }
+
+    fn targets(&self) -> Vec<CaptureTarget> {
+        self.targets.lock().unwrap().clone()
+    }
+
+    /// Focus moves to `window` before the platform runs the capture.
+    fn focus_moves_to(&self, window: Option<u64>) {
+        *self.focused.lock().unwrap() = Some(window);
+    }
 }
 
 impl Capturer for FakeCapturer {
-    fn capture(&self) -> BoxFuture<'_, Result<CapturedImage, CaptureError>> {
+    fn capture(&self, target: CaptureTarget) -> BoxFuture<'_, Result<CapturedImage, CaptureError>> {
         let n = self.calls.fetch_add(1, Ordering::SeqCst);
         let jpeg = if n.is_multiple_of(2) {
             plain()
@@ -94,6 +108,8 @@ impl Capturer for FakeCapturer {
         let at = self.clock.now_ms();
         let fail = self.fail.load(Ordering::SeqCst);
         let hold = self.hold.lock().unwrap().clone();
+        let window_id = self.focused.lock().unwrap().unwrap_or(target.window_id);
+        self.targets.lock().unwrap().push(target);
         Box::pin(async move {
             if let Some(h) = hold {
                 h.acquire().await.unwrap().forget();
@@ -104,6 +120,7 @@ impl Capturer for FakeCapturer {
             Ok(CapturedImage {
                 jpeg,
                 captured_at_ms: at,
+                window_id,
             })
         })
     }
@@ -212,6 +229,8 @@ fn harness_with(store: Store, tweak: impl FnOnce(&mut SessionDeps)) -> Harness {
         calls: AtomicUsize::new(0),
         fail: AtomicBool::new(false),
         hold: StdMutex::new(None),
+        targets: StdMutex::new(Vec::new()),
+        focused: StdMutex::new(None),
     });
     let sender = Arc::new(FakeSender::default());
     let keys = Arc::new(FakeKeys {

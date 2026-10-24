@@ -54,18 +54,23 @@
 //! 3. A tick acquires the mutex, checks that its event is still the open one
 //!    (by a token unique to each scheduled event), the gate
 //!    (`gate.current()` is Allow for the settle tick, `gate.periodic_allowed()`
-//!    for later ticks), the caps and the pause, records the pause epoch, then
-//!    **releases** the mutex and its strong reference and awaits the
-//!    capturer.
+//!    for later ticks), the caps and the pause, records the pause epoch and
+//!    the [`CaptureTarget`] (the gate's current focus: window id and
+//!    class), then **releases** the mutex and its strong reference and
+//!    awaits the capturer with that target.
 //! 4. The JPEG decode and dHash then run on the [`BlockingExecutor`]
 //!    (`spawn_blocking` in production, so the CPU work never runs on an async
 //!    worker; a panicked job becomes [`CaptureError::Decode`]). The tick
 //!    upgrades its `Weak` again (a session dropped meanwhile discards the
 //!    frame and ends the timer), re-acquires the mutex and re-checks token,
 //!    gate and pause epoch. A frame whose event closed, was replaced, lost its
-//!    Allow, or overlapped a pause (even one already resumed) is discarded;
-//!    otherwise it calls [`Gate::on_capture`], applies dedup and caps and
-//!    hands the frame to the sink, all under the mutex.
+//!    Allow, or overlapped a pause (even one already resumed) is discarded,
+//!    and so is a frame of another window than the target's (the platform
+//!    reports [`CapturedImage::window_id`]; a target with an id keeps only a
+//!    frame of that id, fail closed): focus can move between the unlock and
+//!    the platform's capture before its focus change reaches the session.
+//!    Otherwise the tick calls [`Gate::on_capture`], applies dedup and caps
+//!    and hands the frame to the sink, all under the mutex.
 //!
 //! Aborting covers a tick that has not reached step 3; the re-check in step 4
 //! covers a tick already past an await when the event closed (abort takes
@@ -105,6 +110,7 @@ use tokio::task::JoinHandle;
 use super::dhash::{dhash_jpeg, has_changed};
 use super::{CapScope, CaptureError};
 use crate::BoxFuture;
+use crate::events::ShellFocus;
 use crate::events::gate::{Gate, GateDecision};
 use crate::llm::Sleeper;
 use crate::time::Millis;
@@ -186,12 +192,44 @@ impl CaptureConfig {
 pub struct CapturedImage {
     pub jpeg: Vec<u8>,
     pub captured_at_ms: Millis,
+    /// The window actually captured, as the platform reports it (`None` when
+    /// it cannot tell). A frame of an event with a window id is kept only
+    /// when this is that id (fail closed).
+    pub window_id: Option<u64>,
 }
 
-/// Captures the focused window. Supplied by the caller (the platform adapter;
-/// a fake in tests). Called without the session mutex held.
+/// The window a capture is for: the focus the gate approved (its
+/// [`ShellFocus`] when the tick checked the gate under the lock).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CaptureTarget {
+    /// The platform's window id; S6 passes it to the platform so that a
+    /// window focused since is refused, not captured
+    /// (`CaptureRequest::window_id`).
+    pub window_id: Option<u64>,
+    /// The window's class (app id), for logs and platforms without ids.
+    pub wm_class: Option<String>,
+}
+
+impl CaptureTarget {
+    fn of(focus: Option<&ShellFocus>) -> Self {
+        Self {
+            window_id: focus.and_then(|f| f.window_id),
+            wm_class: focus.and_then(|f| f.wm_class.clone()),
+        }
+    }
+}
+
+/// Captures `target`, the window the gate approved, if it still has the
+/// focus. Supplied by the caller (the platform adapter; a fake in tests).
+/// Called without the session mutex held.
+///
+/// S6: pass `target.window_id` to the platform (the GNOME extension's
+/// `CaptureWindow` refuses another focused window) and fill
+/// [`CapturedImage::window_id`] from what the platform captured. When the
+/// platform refuses because focus has moved on, return
+/// [`CaptureError::NotFocused`]: the capture is skipped without a notice.
 pub trait Capturer: Send + Sync {
-    fn capture(&self) -> BoxFuture<'_, Result<CapturedImage, CaptureError>>;
+    fn capture(&self, target: CaptureTarget) -> BoxFuture<'_, Result<CapturedImage, CaptureError>>;
 }
 
 /// What a [`HashJob`] returns: the image with its dHash.
@@ -459,17 +497,22 @@ impl CapturePolicy {
         }
         Begin::Capture {
             pause_epoch: self.pause_epoch,
+            target: CaptureTarget::of(gate.current_focus()),
         }
     }
 
     /// Under the lock again, with the capture result (and its dHash):
-    /// re-checks the event, the gate and the pause, then dedups, counts and
-    /// hands the frame to the sink. Returns whether the timer keeps running.
+    /// re-checks the event, the gate and the pause, drops a frame that is not
+    /// of `expected_window` (the target's id, when it had one), then dedups,
+    /// counts and hands the frame to the sink. Returns whether the timer
+    /// keeps running.
+    #[allow(clippy::too_many_arguments)]
     fn finish_capture(
         &mut self,
         token: u64,
         kind: Tick,
         pause_epoch: u64,
+        expected_window: Option<u64>,
         shot: Result<(CapturedImage, u64), CaptureError>,
         gate: &mut Gate,
         sink: &mut dyn FrameSink,
@@ -490,12 +533,28 @@ impl CapturePolicy {
         }
         let (image, dhash) = match shot {
             Ok(shot) => shot,
+            Err(CaptureError::NotFocused) => {
+                tracing::debug!(event_id, "capture skipped: focus moved on");
+                return true;
+            }
             Err(e) => {
                 tracing::warn!(event_id, error = %e, "capture failed");
                 sink.capture_error(event_id, &e);
                 return true;
             }
         };
+        if expected_window.is_some() && image.window_id != expected_window {
+            // Focus moved on before the platform captured (fail closed:
+            // also when it cannot say which window it captured). Ids only:
+            // no title or class is logged.
+            tracing::debug!(
+                event_id,
+                expected = ?expected_window,
+                captured = ?image.window_id,
+                "frame dropped: not the window the gate approved"
+            );
+            return true;
+        }
         // The current focus was captured: from now on a blur from its
         // allowing profile stops periodic capture instead of revoking it.
         gate.on_capture();
@@ -557,11 +616,14 @@ enum Tick {
 }
 
 /// What a tick does after its first check under the lock.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Begin {
-    /// Release the lock and capture; the frame is kept only if the pause
-    /// epoch is still `pause_epoch` afterwards.
-    Capture { pause_epoch: u64 },
+    /// Release the lock and capture `target`; the frame is kept only if the
+    /// pause epoch is still `pause_epoch` afterwards and it is of `target`.
+    Capture {
+        pause_epoch: u64,
+        target: CaptureTarget,
+    },
     /// Paused: no capture this tick; the timer keeps running.
     Skip,
     /// The event closed, the gate withdrew capture or a cap holds: end the
@@ -599,19 +661,23 @@ async fn tick<H: CaptureHost>(
     token: u64,
     kind: Tick,
 ) -> bool {
-    let pause_epoch = {
+    let (pause_epoch, target) = {
         let Some(state) = shared.upgrade() else {
             return false;
         };
         let mut guard = state.lock().await;
         let parts = guard.capture_parts();
         match parts.policy.begin_capture(token, kind, parts.gate) {
-            Begin::Capture { pause_epoch } => pause_epoch,
+            Begin::Capture {
+                pause_epoch,
+                target,
+            } => (pause_epoch, target),
             Begin::Skip => return true,
             Begin::Stop => return false,
         }
     };
-    let shot = match capturer.capture().await {
+    let expected_window = target.window_id;
+    let shot = match capturer.capture(target).await {
         Ok(image) => {
             blocking
                 .run(Box::new(move || {
@@ -628,9 +694,15 @@ async fn tick<H: CaptureHost>(
     };
     let mut guard = state.lock().await;
     let parts = guard.capture_parts();
-    parts
-        .policy
-        .finish_capture(token, kind, pause_epoch, shot, parts.gate, parts.sink)
+    parts.policy.finish_capture(
+        token,
+        kind,
+        pause_epoch,
+        expected_window,
+        shot,
+        parts.gate,
+        parts.sink,
+    )
 }
 
 #[cfg(test)]

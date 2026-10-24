@@ -1,7 +1,7 @@
 //! Tests for the capture policy; see the parent module docs.
 
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex as StdMutex, OnceLock};
 
 use image::{DynamicImage, Rgb, RgbImage};
 use tokio::sync::Semaphore;
@@ -47,26 +47,43 @@ fn stripes() -> Vec<u8> {
 }
 
 /// Returns its frames in turn (cycling); optionally holds every call
-/// until the test adds a permit to `hold`.
+/// until the test adds a permit to `hold`. It captures the target window
+/// unless `focused` says another window has the focus by then.
 struct FakeCapturer {
     clock: FakeClock,
     frames: Vec<Vec<u8>>,
     calls: AtomicUsize,
     hold: Option<Arc<Semaphore>>,
+    /// Every target asked for, in order.
+    targets: StdMutex<Vec<CaptureTarget>>,
+    /// `Some(id)`: the window focused when the capture runs (the platform
+    /// captures it, whatever the target). `None`: the target.
+    focused: StdMutex<Option<Option<u64>>>,
 }
 
 impl FakeCapturer {
     fn calls(&self) -> usize {
         self.calls.load(Ordering::SeqCst)
     }
+
+    fn targets(&self) -> Vec<CaptureTarget> {
+        self.targets.lock().unwrap().clone()
+    }
+
+    /// Focus moves to `window` (the platform now captures that one).
+    fn focus_moves_to(&self, window: Option<u64>) {
+        *self.focused.lock().unwrap() = Some(window);
+    }
 }
 
 impl Capturer for FakeCapturer {
-    fn capture(&self) -> BoxFuture<'_, Result<CapturedImage, CaptureError>> {
+    fn capture(&self, target: CaptureTarget) -> BoxFuture<'_, Result<CapturedImage, CaptureError>> {
         let n = self.calls.fetch_add(1, Ordering::SeqCst);
         let jpeg = self.frames[n % self.frames.len()].clone();
         let at = self.clock.now_ms();
         let hold = self.hold.clone();
+        let window_id = self.focused.lock().unwrap().unwrap_or(target.window_id);
+        self.targets.lock().unwrap().push(target);
         Box::pin(async move {
             if let Some(h) = hold {
                 h.acquire().await.unwrap().forget();
@@ -74,6 +91,7 @@ impl Capturer for FakeCapturer {
             Ok(CapturedImage {
                 jpeg,
                 captured_at_ms: at,
+                window_id,
             })
         })
     }
@@ -136,6 +154,8 @@ fn harness_on(
         frames,
         calls: AtomicUsize::new(0),
         hold,
+        targets: StdMutex::new(Vec::new()),
+        focused: StdMutex::new(None),
     });
     let policy = CapturePolicy::new(
         CaptureConfig::default(),
@@ -497,18 +517,26 @@ async fn frame_returning_after_its_event_closed_is_dropped_under_the_lock() {
     let token = st.policy.open.as_ref().unwrap().token;
     assert_eq!(
         st.policy.begin_capture(token, Tick::Settle, &st.gate),
-        Begin::Capture { pause_epoch: 0 }
+        Begin::Capture {
+            pause_epoch: 0,
+            target: CaptureTarget {
+                window_id: Some(1),
+                wm_class: Some("code".into()),
+            }
+        }
     );
     st.policy.on_event_closed(1);
     let image = CapturedImage {
         jpeg: stripes(),
         captured_at_ms: T0,
+        window_id: Some(1),
     };
     let hash = crate::capture::dhash::dhash_jpeg(&image.jpeg).unwrap();
     let keep_running = st.policy.finish_capture(
         token,
         Tick::Settle,
         0,
+        Some(1),
         Ok((image.clone(), hash)),
         &mut st.gate,
         &mut st.sink,
@@ -523,6 +551,7 @@ async fn frame_returning_after_its_event_closed_is_dropped_under_the_lock() {
         token,
         Tick::Settle,
         0,
+        Some(1),
         Ok((image, hash)),
         &mut st.gate,
         &mut st.sink,
@@ -789,7 +818,10 @@ async fn reannounced_allow_for_the_open_event_keeps_its_timer() {
 async fn capturer_failure_is_reported_and_the_cadence_continues() {
     struct Failing;
     impl Capturer for Failing {
-        fn capture(&self) -> BoxFuture<'_, Result<CapturedImage, CaptureError>> {
+        fn capture(
+            &self,
+            _target: CaptureTarget,
+        ) -> BoxFuture<'_, Result<CapturedImage, CaptureError>> {
             Box::pin(async { Err(CaptureError::Capture("no window".into())) })
         }
     }
@@ -829,7 +861,13 @@ async fn tick_reaching_the_lock_after_its_event_closed_stops_before_capturing() 
     let current = st.policy.open.as_ref().unwrap().token;
     assert_eq!(
         st.policy.begin_capture(current, Tick::Settle, &st.gate),
-        Begin::Capture { pause_epoch: 0 }
+        Begin::Capture {
+            pause_epoch: 0,
+            target: CaptureTarget {
+                window_id: Some(2),
+                wm_class: Some("code".into()),
+            }
+        }
     );
 }
 
@@ -944,6 +982,7 @@ async fn tokio_blocking_turns_a_panicked_job_into_a_decode_error() {
     let image = CapturedImage {
         jpeg: stripes(),
         captured_at_ms: T0,
+        window_id: Some(1),
     };
     let expected = crate::capture::dhash::dhash_jpeg(&image.jpeg).unwrap();
     let out = TokioBlocking
@@ -976,4 +1015,100 @@ async fn default_executor_hashes_on_the_blocking_pool() {
         frames[0].dhash,
         crate::capture::dhash::dhash_jpeg(&plain()).unwrap()
     );
+}
+
+// ---- capture target (S4 final review I1) ----
+
+#[tokio::test]
+async fn the_capture_names_the_window_the_gate_approved() {
+    let h = harness();
+    h.focus(5).await;
+    h.advance(1_500).await;
+    assert_eq!(
+        h.capturer.targets(),
+        vec![CaptureTarget {
+            window_id: Some(5),
+            wm_class: Some("code".into()),
+        }]
+    );
+    assert_eq!(h.frames().await.len(), 1, "the matching frame is kept");
+}
+
+/// Focus moved to a personal window between the gate check and the
+/// platform's capture, and the focus change has not been routed yet: the
+/// frame is of a window the gate never approved, so it is dropped (and the
+/// gate is not told the approved window was captured).
+#[tokio::test]
+async fn a_frame_of_another_window_is_dropped() {
+    let h = harness();
+    h.browser_allowed(1).await;
+    h.capturer.focus_moves_to(Some(99));
+    h.advance(1_500).await;
+    assert_eq!(h.capturer.calls(), 1);
+    assert!(h.frames().await.is_empty(), "frame of window 99 dropped");
+    assert!(h.errors().await.is_empty(), "no notice for a raced focus");
+    assert_eq!(h.shared.lock().await.policy.session_frames(), 0);
+    // Not captured as far as the gate knows: the work blur still revokes.
+    assert_eq!(
+        h.gate_only(BrowserKind::Blur).await,
+        Some(GateDecision::Deny {
+            reason: crate::events::HiddenReason::NoWorkSignal
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_frame_without_a_window_id_is_dropped_when_the_event_has_one() {
+    let h = harness();
+    h.focus(1).await;
+    h.capturer.focus_moves_to(None);
+    h.advance(1_500).await;
+    assert_eq!(h.capturer.calls(), 1);
+    assert!(h.frames().await.is_empty());
+    // The cadence goes on; once the platform captures window 1 again the
+    // frame is kept.
+    h.capturer.focus_moves_to(Some(1));
+    h.advance(60_000).await;
+    assert_eq!(h.capturer.calls(), 2);
+    assert_eq!(h.frames().await.len(), 1);
+}
+
+#[tokio::test]
+async fn an_event_without_a_window_id_keeps_the_frame() {
+    let h = harness();
+    let f = ShellFocus {
+        window_id: None,
+        ..win("code", "main.rs", 0, h.now())
+    };
+    h.focus_as(1, f).await;
+    h.capturer.focus_moves_to(Some(3));
+    h.advance(1_500).await;
+    assert_eq!(
+        h.capturer.targets()[0],
+        CaptureTarget {
+            window_id: None,
+            wm_class: Some("code".into()),
+        }
+    );
+    assert_eq!(h.frames().await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_capture_refused_as_not_focused_is_skipped_without_a_notice() {
+    struct Moved;
+    impl Capturer for Moved {
+        fn capture(
+            &self,
+            _target: CaptureTarget,
+        ) -> BoxFuture<'_, Result<CapturedImage, CaptureError>> {
+            Box::pin(async { Err(CaptureError::NotFocused) })
+        }
+    }
+    let h = harness();
+    h.shared.lock().await.policy.capturer = Arc::new(Moved);
+    h.focus(1).await;
+    run_ticks(&h, 1).await;
+    assert!(h.errors().await.is_empty(), "{:?}", h.errors().await);
+    assert!(h.frames().await.is_empty());
+    assert_eq!(h.timer.armed(), 1, "the cadence goes on");
 }

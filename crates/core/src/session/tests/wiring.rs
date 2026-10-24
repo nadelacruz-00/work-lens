@@ -573,3 +573,39 @@ async fn a_frame_the_store_cannot_take_raises_one_notice_per_streak() {
         "a new streak raises one new notice"
     );
 }
+
+/// S4 final review I1, end to end: the work browser window is allowed, then
+/// focus moves to a personal window after the settle tick checked the gate
+/// but before the platform captured, and its FocusChanged is not routed
+/// yet. The capture names the approved window; the platform reports the
+/// window it captured; the personal frame never reaches the frame store.
+#[tokio::test]
+async fn a_capture_raced_by_a_focus_change_is_dropped_and_a_matching_one_kept() {
+    let h = recording().await;
+    let work = allowed_firefox(&h).await;
+    h.capturer.focus_moves_to(Some(3)); // the personal window
+    h.advance(1_500).await;
+    assert_eq!(h.capturer.calls(), 1);
+    assert_eq!(
+        h.capturer.targets()[0],
+        CaptureTarget {
+            window_id: Some(2),
+            wm_class: Some("firefox".into()),
+        }
+    );
+    assert_eq!(h.i64("SELECT count(*) FROM frames").await, 0);
+    assert!(h.session.take_notices().await.is_empty());
+
+    // Back on the approved window: the next periodic frame is kept.
+    h.capturer.focus_moves_to(Some(2));
+    h.advance(60_000).await;
+    assert_eq!(h.capturer.calls(), 2);
+    assert_eq!(
+        h.i64(&format!(
+            "SELECT count(*) FROM frames WHERE event_id = {work}"
+        ))
+        .await,
+        1
+    );
+    h.assert_privacy().await;
+}

@@ -10,7 +10,7 @@ use worklens_core::BoxFuture;
 use worklens_core::capture::CaptureError;
 use worklens_core::capture::envelope::FrameKey;
 use worklens_core::capture::frames::{BatchSender, OutgoingBatch};
-use worklens_core::capture::policy::{CapturedImage, Capturer};
+use worklens_core::capture::policy::{CaptureTarget, CapturedImage, Capturer};
 use worklens_core::llm::{FakeLlmClient, RetryPolicy, SummariseReport};
 use worklens_core::session::{
     Command, FrameKeySource, Pass2Deps, Phase, Session, SessionDeps, SessionError,
@@ -44,7 +44,10 @@ impl<'a> MakeWriter<'a> for Buffer {
 struct Unused;
 
 impl Capturer for Unused {
-    fn capture(&self) -> BoxFuture<'_, Result<CapturedImage, CaptureError>> {
+    fn capture(
+        &self,
+        _target: CaptureTarget,
+    ) -> BoxFuture<'_, Result<CapturedImage, CaptureError>> {
         Box::pin(async { Err(CaptureError::Capture("unused".into())) })
     }
 }

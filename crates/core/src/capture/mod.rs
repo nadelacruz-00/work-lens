@@ -38,4 +38,9 @@ pub enum CaptureError {
     /// The caller-supplied capturer failed (platform error, no window, ...).
     #[error("capture failed: {0}")]
     Capture(String),
+    /// The target window no longer had the focus, so the platform captured
+    /// nothing (a focus change raced the capture). Not a failure: the tick
+    /// is skipped without a notice and the next focus decides again.
+    #[error("the target window no longer has the focus")]
+    NotFocused,
 }

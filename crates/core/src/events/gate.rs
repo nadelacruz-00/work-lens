@@ -494,6 +494,11 @@ impl Gate {
         std::mem::take(&mut self.revoked)
     }
 
+    /// The current focus (the one [`Gate::current`] decides for), if any.
+    pub fn current_focus(&self) -> Option<&ShellFocus> {
+        self.current.as_ref().map(|c| &c.shell)
+    }
+
     /// The decision for the current focus, if any.
     pub fn current(&self) -> Option<GateDecision> {
         self.current.as_ref().map(|c| c.state.decision())
