@@ -99,6 +99,10 @@ mod tests {
             .capture_focused(CaptureRequest::default())
             .await;
         assert_eq!(r, Err(CaptureError::ExtensionGone));
+        let r = NullPlatform
+            .capture_focused(CaptureRequest::default().for_window(Some(7)))
+            .await;
+        assert_eq!(r, Err(CaptureError::ExtensionGone));
         assert_eq!(
             NullPlatform.pick_window().await,
             Err(CaptureError::ExtensionGone)

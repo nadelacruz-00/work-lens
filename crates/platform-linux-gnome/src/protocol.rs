@@ -26,6 +26,7 @@ pub mod method {
     pub const PAIR: &str = "Pair";
     pub const GET_INFO: &str = "GetInfo";
     pub const CAPTURE_FOCUSED: &str = "CaptureFocused";
+    pub const CAPTURE_WINDOW: &str = "CaptureWindow";
     pub const PICK_WINDOW: &str = "PickWindow";
     pub const SET_STATUS: &str = "SetStatus";
 }
@@ -52,6 +53,12 @@ pub mod wire {
     /// `CaptureFocused(s token, b include_cursor, u scale_percent, u jpeg_quality) -> (ay jpeg)`
     pub type CaptureArgs<'a> = (&'a str, bool, u32, u32);
     pub type CaptureReply = Vec<u8>;
+    /// `CaptureWindow(s token, t window_id, b include_cursor, u scale_percent,
+    /// u jpeg_quality) -> (t captured_window_id, ay jpeg)`; `window_id` 0 means
+    /// no expectation, otherwise the extension answers `NoFocus` unless that
+    /// window has the focus.
+    pub type CaptureWindowArgs<'a> = (&'a str, u64, bool, u32, u32);
+    pub type CaptureWindowReply = (u64, Vec<u8>);
     /// `PickWindow(s token) -> (s wm_class)`
     pub type PickArgs<'a> = (&'a str,);
     pub type PickReply = String;
@@ -179,7 +186,7 @@ pub fn tray_status(state: &TrayState) -> (&'static str, &str) {
 ///
 /// | Error name     | Meaning                                    | Mapped to      |
 /// |----------------|--------------------------------------------|----------------|
-/// | `NoFocus`      | nothing is focused                         | `NoFocus`      |
+/// | `NoFocus`      | no focus, or another window has it         | `NoFocus`      |
 /// | `NoCapture`    | refused: hidden or own app, no class, lock | `Hidden`       |
 /// | `AccessDenied` | caller not paired (checked first)          | `AccessDenied` |
 /// | `BadArgs`      | invalid arguments or an unpackable reply   | `BadArgs`      |

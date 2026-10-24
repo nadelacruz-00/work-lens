@@ -825,10 +825,14 @@ impl Platform for GnomePlatform {
         Box::pin(async move {
             validate(&req)?;
             let shared = &self.shared;
-            let (jpeg, captured_at_ms) = shared
+            let ((captured_id, jpeg), captured_at_ms) = shared
                 .authorized(true, |s| async move {
-                    let args: wire::CaptureArgs<'_> = (
+                    // Always CaptureWindow: with a target the extension
+                    // refuses unless that window has the focus (0 = none),
+                    // and either way it names the window it captured.
+                    let args: wire::CaptureWindowArgs<'_> = (
                         s.token.expose().as_str(),
+                        req.window_id.unwrap_or(0),
                         req.include_cursor,
                         req.scale_percent,
                         req.jpeg_quality,
@@ -838,9 +842,9 @@ impl Platform for GnomePlatform {
                     // can come well after the frame was taken.
                     let requested_at = now_ms();
                     shared
-                        .call::<wire::CaptureReply>(&s.owner, method::CAPTURE_FOCUSED, &args)
+                        .call::<wire::CaptureWindowReply>(&s.owner, method::CAPTURE_WINDOW, &args)
                         .await
-                        .map(|jpeg| (jpeg, requested_at))
+                        .map(|reply| (reply, requested_at))
                 })
                 .await?;
             if jpeg.is_empty() {
@@ -851,6 +855,8 @@ impl Platform for GnomePlatform {
             Ok(CapturedFrame {
                 jpeg,
                 captured_at_ms,
+                // Mutter window ids are never 0.
+                window_id: (captured_id != 0).then_some(captured_id),
             })
         })
     }

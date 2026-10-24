@@ -171,6 +171,9 @@ impl FakeFailure {
     }
 }
 
+/// The window id the fake reports as focused unless told otherwise.
+pub const FAKE_FOCUSED_WINDOW: u64 = 17;
+
 /// How the fake starts.
 #[derive(Debug, Clone)]
 pub struct FakeOptions {
@@ -181,8 +184,12 @@ pub struct FakeOptions {
     pub interface_version: u32,
     /// The pair file the fake compares tokens against.
     pub pair_file: PathBuf,
-    /// Bytes `CaptureFocused` returns.
+    /// Bytes `CaptureFocused` and `CaptureWindow` return.
     pub jpeg: Vec<u8>,
+    /// The focused window's id (`None`: nothing focused, both captures
+    /// answer `NoFocus`). `CaptureWindow` for another non-zero id answers
+    /// `NoFocus`, like the extension.
+    pub focused_window: Option<u64>,
     /// The session is locked: `Pair` re-announces `Locked` (else `Unlocked`)
     /// and no focus.
     pub locked: bool,
@@ -192,7 +199,8 @@ pub struct FakeOptions {
     pub focus_json: Option<String>,
     /// Hold every `Pair` reply this long.
     pub pair_delay: Option<Duration>,
-    /// Hold every successful `CaptureFocused` reply this long.
+    /// Hold every successful `CaptureFocused` or `CaptureWindow` reply this
+    /// long.
     pub capture_delay: Option<Duration>,
     /// Let a later `replace_existing` fake take the WorkLens name over (this
     /// fake then waits in the name's queue and gets it back on release).
@@ -221,6 +229,7 @@ impl FakeOptions {
             interface_version: 1,
             pair_file: pair_file.into(),
             jpeg: b"\xff\xd8\xff\xe0fake-jpeg\xff\xd9".to_vec(),
+            focused_window: Some(FAKE_FOCUSED_WINDOW),
             locked: false,
             idle: false,
             focus_json: None,
@@ -248,6 +257,7 @@ struct FakeState {
     pick_result: String,
     last_status: Option<(String, String)>,
     last_capture: Option<(bool, u32, u32)>,
+    last_capture_window: Option<u64>,
 }
 
 impl FakeState {
@@ -395,12 +405,59 @@ impl FakeIface {
             if let Some(f) = st.take_failure("CaptureFocused") {
                 return Err(f.error());
             }
+            if st.opts.focused_window.is_none() {
+                return Err(FakeFailure::NoFocus.error());
+            }
             (st.opts.jpeg.clone(), st.opts.capture_delay)
         };
         if let Some(delay) = delay {
             tokio::time::sleep(delay).await;
         }
         Ok(jpeg)
+    }
+
+    async fn capture_window(
+        &self,
+        token: String,
+        window_id: u64,
+        include_cursor: bool,
+        scale_percent: u32,
+        jpeg_quality: u32,
+        #[zbus(header)] hdr: Header<'_>,
+    ) -> Result<(u64, Vec<u8>), FakeError> {
+        let sender = sender_of(&hdr);
+        let (captured, jpeg, delay) = {
+            let mut st = lock(&self.state);
+            st.calls.push(FakeCall {
+                method: "CaptureWindow",
+                sender: sender.clone(),
+            });
+            if !st.authorized(&sender, &token) {
+                return Err(FakeError::AccessDenied("caller is not paired".into()));
+            }
+            if !(10..=100).contains(&scale_percent) || !(30..=95).contains(&jpeg_quality) {
+                return Err(FakeError::BadArgs("out of range".into()));
+            }
+            st.last_capture = Some((include_cursor, scale_percent, jpeg_quality));
+            st.last_capture_window = Some(window_id);
+            if let Some(f) = st.take_failure("CaptureWindow") {
+                return Err(f.error());
+            }
+            // lib/policy.js capturePlan: no focus, or another window focused.
+            let Some(focused) = st.opts.focused_window else {
+                return Err(FakeFailure::NoFocus.error());
+            };
+            if window_id != 0 && window_id != focused {
+                return Err(FakeError::NoFocus(
+                    "the requested window is not focused".into(),
+                ));
+            }
+            (focused, st.opts.jpeg.clone(), st.opts.capture_delay)
+        };
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
+        Ok((captured, jpeg))
     }
 
     async fn pick_window(
@@ -510,6 +567,7 @@ impl FakeExtension {
             pick_result: "org.example.Picked".into(),
             last_status: None,
             last_capture: None,
+            last_capture_window: None,
         }));
         let conn = zbus::connection::Builder::address(address)?
             .serve_at(
@@ -582,7 +640,7 @@ impl FakeExtension {
     }
 
     /// Fails the next call of `method` (`"Pair"`, `"GetInfo"`,
-    /// `"CaptureFocused"` or `"PickWindow"`).
+    /// `"CaptureFocused"`, `"CaptureWindow"` or `"PickWindow"`).
     pub fn fail_next(&self, method: &'static str, failure: FakeFailure) {
         lock(&self.state).failures.push_back((method, failure));
     }
@@ -598,9 +656,19 @@ impl FakeExtension {
     }
 
     /// `(include_cursor, scale_percent, jpeg_quality)` of the last
-    /// authorized, in-range `CaptureFocused`.
+    /// authorized, in-range `CaptureFocused` or `CaptureWindow`.
     pub fn last_capture_args(&self) -> Option<(bool, u32, u32)> {
         lock(&self.state).last_capture
+    }
+
+    /// The `window_id` of the last authorized, in-range `CaptureWindow`.
+    pub fn last_capture_window(&self) -> Option<u64> {
+        lock(&self.state).last_capture_window
+    }
+
+    /// Which window has the focus from now on (`None`: nothing focused).
+    pub fn set_focused_window(&self, window_id: Option<u64>) {
+        lock(&self.state).opts.focused_window = window_id;
     }
 
     /// The last accepted `SetStatus` `(state, label)`.
@@ -609,8 +677,18 @@ impl FakeExtension {
     }
 
     /// Emits `name` (with `arg` for `FocusChanged`/`MenuAction`) to the bound
-    /// caller only; emits nothing while unbound, like the extension.
+    /// caller only; emits nothing while unbound, like the extension. A
+    /// `FocusChanged` naming a visible window (or nothing focused) also moves
+    /// the fake's focus there, as the extension reports `focus_window`; a
+    /// hidden focus leaves it unchanged (script hidden refusals with
+    /// [`Self::fail_next`]).
     pub async fn emit(&self, name: &str, arg: Option<&str>) -> zbus::Result<()> {
+        if name == signal::FOCUS_CHANGED
+            && let Some(focus) = arg.and_then(crate::protocol::parse_focus)
+            && !focus.hidden
+        {
+            lock(&self.state).opts.focused_window = focus.window_id;
+        }
         let Some(destination) = self.bound_sender() else {
             return Ok(());
         };
