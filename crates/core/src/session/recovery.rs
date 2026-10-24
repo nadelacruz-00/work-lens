@@ -10,7 +10,8 @@
 //! rows, AFK gaps (`afk = 1`, any `afk_reason`) and browser rows — ends at
 //! `max(its start, L)`. A row with no later evidence therefore ends at its
 //! own start (zero length): nothing after it is known, so no time is
-//! invented. No gap is left open, so focus is never `Ignored` after a
+//! invented. With no instant at or before now at all (the clock went
+//! backwards), every open row ends at its own start too. No gap is left open, so focus is never `Ignored` after a
 //! crash. Crashed `sessions` rows (anything but idle) become idle and end
 //! at `L` too.
 //!
@@ -67,6 +68,12 @@ pub(super) fn on_launch(
     let last = last_known_activity(store, now)?;
     let closed_rows = match last {
         Some(at) if open > 0 => log.close_open(store, at)?,
+        // Nothing the last run wrote is at or before now (the clock went
+        // backwards): every open row ends at its own start.
+        None if open > 0 => store.conn().execute(
+            "UPDATE events SET ended_at = started_at WHERE ended_at IS NULL",
+            [],
+        )?,
         _ => 0,
     };
     let ended_sessions = store.conn().execute(

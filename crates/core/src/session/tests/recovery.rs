@@ -109,3 +109,35 @@ async fn a_clean_database_needs_no_recovery() {
     let h = harness();
     assert_eq!(*h.session.recovery(), LaunchRecovery::default());
 }
+
+#[tokio::test]
+async fn with_no_activity_before_now_orphans_close_at_their_own_start() {
+    // The clock went backwards: everything the last run wrote is "later".
+    let later = T0 + 60 * MIN;
+    let store = Store::open_in_memory().unwrap();
+    store
+        .conn()
+        .execute_batch(&format!(
+            "INSERT INTO sessions(id, started_at, state) VALUES (1, {later}, 'recording');
+             INSERT INTO events(id, source, app_id, title, started_at)
+               VALUES (1, 'shell', 'code', 'main.rs', {later});
+             INSERT INTO events(id, source, started_at, afk, afk_reason)
+               VALUES (2, 'shell', {later} + {MIN}, 1, 'idle');"
+        ))
+        .unwrap();
+    let h = harness_with(store, |_| {});
+    let rec = *h.session.recovery();
+    assert_eq!((rec.closed_rows, rec.ended_sessions), (2, 1));
+    let rows = h.rows().await;
+    assert_eq!(rows[0].ended_at, Some(later));
+    assert_eq!(rows[1].ended_at, Some(later + MIN), "no gap is left open");
+    assert_eq!(h.session_row(1).await.0, "idle");
+
+    h.session.start().await.unwrap();
+    h.focus(win("term", "bash", 3, T0)).await;
+    assert_eq!(
+        h.shell_rows().await.pop().unwrap().app_id.as_deref(),
+        Some("term"),
+        "focus is recorded, not Ignored"
+    );
+}
