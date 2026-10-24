@@ -438,3 +438,97 @@ async fn the_frame_key_is_fetched_before_the_session_lock() {
         "the focus seen meanwhile is replayed"
     );
 }
+
+// Fix round 1, C1: a replayed focus is marked like a fresh one.
+
+#[tokio::test]
+async fn a_hidden_app_stays_hidden_when_resume_replays_its_focus() {
+    let h = recording().await;
+    h.focus(win("code", "secret.rs", 1, T0)).await;
+    h.advance(1_500).await;
+    assert_eq!(h.capturer.calls(), 1);
+    h.session.hide_app("code").await.unwrap();
+
+    h.session.pause(None).await.unwrap();
+    h.advance(MIN).await;
+    h.session.resume().await.unwrap();
+    let resumed_at = h.now();
+    let last = h.shell_rows().await.pop().unwrap();
+    assert_eq!(last.started_at, resumed_at, "the replayed row");
+    assert!(last.hidden && last.title.is_none() && last.app_id.is_none());
+    assert_eq!(last.hidden_reason.as_deref(), Some("hidden_app"));
+    h.advance(2 * MIN).await;
+    assert_eq!(
+        h.capturer.calls(),
+        1,
+        "a replayed hidden app is never captured"
+    );
+    h.assert_privacy().await;
+}
+
+#[tokio::test]
+async fn a_hidden_app_stays_hidden_when_start_replays_its_focus() {
+    let h = recording().await;
+    h.focus(win("code", "secret.rs", 1, T0)).await;
+    h.advance(1_500).await;
+    h.session.hide_app("code").await.unwrap();
+    h.session
+        .stop_and_summarize(pass2(Arc::new(FakeLlmClient::new())))
+        .await
+        .unwrap();
+    h.advance(MIN).await;
+
+    h.session.start().await.unwrap();
+    let last = h.shell_rows().await.pop().unwrap();
+    assert_eq!(last.started_at, h.now());
+    assert_eq!(last.hidden_reason.as_deref(), Some("hidden_app"));
+    assert!(last.title.is_none());
+    h.advance(2 * MIN).await;
+    assert_eq!(h.capturer.calls(), 1);
+    h.assert_privacy().await;
+}
+
+// Fix round 1, I1: a revocation still reaches a row that a gap or a pause
+// already closed.
+
+#[tokio::test]
+async fn a_blur_after_a_lock_closed_the_row_still_revokes_it() {
+    let h = recording().await;
+    let id = allowed_firefox(&h).await;
+    h.session
+        .on_session_signal(SessionSignal::Locked, h.now() + 100)
+        .await
+        .unwrap();
+    h.advance(300).await;
+    h.session
+        .on_browser(browser_ev(BrowserKind::Blur, "", h.now()))
+        .await
+        .unwrap();
+    run_ready().await;
+    let shell = row(&h.rows().await, id);
+    assert!(shell.ended_at.is_some(), "the lock closed it");
+    assert!(shell.hidden && shell.title.is_none());
+    assert_eq!(shell.hidden_reason.as_deref(), Some("no_work_signal"));
+    h.assert_privacy().await;
+}
+
+#[tokio::test]
+async fn a_blur_while_paused_still_revokes_an_uncaptured_row() {
+    let h = recording().await;
+    let id = allowed_firefox(&h).await;
+    h.session.pause(None).await.unwrap();
+    h.advance(300).await;
+    h.session
+        .on_browser(browser_ev(BrowserKind::Blur, "", h.now()))
+        .await
+        .unwrap();
+    run_ready().await;
+    let shell = row(&h.rows().await, id);
+    assert!(shell.hidden && shell.title.is_none());
+    assert_eq!(
+        h.rows().await.len(),
+        2,
+        "no new row is written while paused (the shell row and the browser row)"
+    );
+    h.assert_privacy().await;
+}

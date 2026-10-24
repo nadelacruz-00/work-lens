@@ -441,6 +441,18 @@ impl Session {
     }
 }
 
+/// "No window focused" (desktop/overview) at `ts_ms` (ruling R1).
+fn nothing_focused(ts_ms: Millis) -> ShellFocus {
+    ShellFocus {
+        wm_class: None,
+        title: None,
+        window_id: None,
+        hidden: false,
+        hidden_reason: None,
+        ts_ms,
+    }
+}
+
 fn new_policy(deps: &SessionDeps) -> CapturePolicy {
     CapturePolicy::new(deps.capture, deps.capturer.clone(), deps.sleeper.clone())
         .with_blocking(deps.blocking.clone())
@@ -591,14 +603,7 @@ impl SessionState {
     /// Closes the open shell row and stops capture: a "nothing focused"
     /// through the gate (pause, Stop).
     fn end_focus(&mut self, shared: &Shared) -> Result<(), SessionError> {
-        let nothing = ShellFocus {
-            wm_class: None,
-            title: None,
-            window_id: None,
-            hidden: false,
-            hidden_reason: None,
-            ts_ms: self.now(),
-        };
+        let nothing = nothing_focused(self.now());
         self.decide_and_write(shared, nothing)
     }
 

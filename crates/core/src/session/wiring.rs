@@ -5,12 +5,14 @@
 
 use crate::capture::CaptureError;
 use crate::capture::policy::{Frame, FrameSink};
-use crate::events::browser::{BrowserEvent, BrowserOutcome};
+use crate::events::browser::{BrowserEvent, BrowserKind, BrowserOutcome};
 use crate::events::gate::GateDecision;
 use crate::events::{FocusOutcome, HiddenReason, SessionOutcome, SessionSignal, ShellFocus};
 use crate::time::Millis;
 
-use super::{AwayReason, Pending, Phase, SessionError, SessionState, Shared, Storage};
+use super::{
+    AwayReason, Pending, Phase, SessionError, SessionState, Shared, Storage, nothing_focused,
+};
 
 impl SessionState {
     /// A shell focus: remembered always, routed only while recording.
@@ -28,12 +30,15 @@ impl SessionState {
     }
 
     /// Step 1 of the gate protocol: decide, then act on the answer. A new
-    /// focus replaces a pending one (its wait timer is cancelled).
+    /// focus replaces a pending one (its wait timer is cancelled). Every
+    /// path (live focus, replay on start/resume, wait timer) is marked for
+    /// apps hidden after the fact here.
     pub(super) fn decide_and_write(
         &mut self,
         shared: &Shared,
         focus: ShellFocus,
     ) -> Result<(), SessionError> {
+        let focus = self.mark_hidden_app(focus);
         self.cancel_pending();
         let decision = self.gate.decide(&focus, self.helper_connected);
         self.hide_revoked()?;
@@ -185,9 +190,17 @@ impl SessionState {
         shared: &Shared,
         event: &BrowserEvent,
     ) -> Result<Option<BrowserOutcome>, SessionError> {
-        // Only an unpaired profile's pairing request is reported (nothing is
-        // stored for it) while not recording.
+        // While not recording nothing is stored and only an unpaired
+        // profile's pairing request is reported; a blur still reaches the
+        // gate, since it can revoke a row written before the pause or Stop.
         if self.phase != Phase::Recording && event.token_ok {
+            if event.kind == BrowserKind::Blur {
+                let change = self.gate.on_browser_event(event);
+                self.hide_revoked()?;
+                if let Some(decision) = change {
+                    self.apply_gate_change(shared, decision)?;
+                }
+            }
             return Ok(None);
         }
         let outcome = self.log.on_browser(&self.storage.store, event)?;
@@ -224,6 +237,12 @@ impl SessionState {
                 if let Some(closed) = closed {
                     self.policy.on_event_closed(closed);
                 }
+                // Nothing is focused for the gate either: an uncaptured
+                // event-allowed row moves into its revocable "previous" set,
+                // so a blur arriving during the gap still hides it.
+                self.gate
+                    .decide(&nothing_focused(ts_ms), self.helper_connected);
+                self.hide_revoked()?;
                 self.current_row = None;
                 self.away = cause;
                 tracing::info!(reason = ?cause.map(AwayReason::as_str), "away: recording paused automatically");
@@ -271,6 +290,10 @@ impl SessionState {
             return Ok(0);
         }
         self.hidden_apps.insert(app_id.to_owned());
+        // A later replay (start, resume) must not resurrect it.
+        if let Some(last) = self.last_focus.take() {
+            self.last_focus = Some(self.mark_hidden_app(last));
+        }
         let since: Option<Millis> = match self.session_id {
             Some(id) => Some(self.storage.store.conn().query_row(
                 "SELECT started_at FROM sessions WHERE id = ?1",
