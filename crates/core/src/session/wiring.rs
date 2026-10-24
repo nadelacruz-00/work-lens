@@ -222,6 +222,7 @@ impl SessionState {
     /// and the phase never changes (spec 1255, R4).
     pub(super) fn route_signal(
         &mut self,
+        shared: &Shared,
         signal: SessionSignal,
         ts_ms: Millis,
     ) -> Result<(), SessionError> {
@@ -261,6 +262,11 @@ impl SessionState {
                 tracing::info!("back: automatic pause over");
             }
             SessionOutcome::StillAway | SessionOutcome::Unchanged => {}
+        }
+        // Back from a suspend or the lock screen: a timed pause that ended
+        // meanwhile is over now, not when its (monotonic) timer fires.
+        if matches!(signal, SessionSignal::Wake | SessionSignal::Unlocked) {
+            self.resume_if_due(shared);
         }
         Ok(())
     }

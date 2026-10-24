@@ -388,3 +388,72 @@ async fn a_rejected_start_or_stop_never_waits_for_the_keystore() {
     assert_eq!(rejected(again), (Phase::Recording, Command::Start));
     assert_eq!(h.keys.calls.load(Ordering::SeqCst), 1);
 }
+
+// ---- M3: a timed pause is over at once after a suspend ----
+
+/// Pause until T0 + 60 min, then the laptop sleeps from T0 + 10 min to
+/// T0 + 80 min. The timer runs on a monotonic clock that stood still, so it
+/// has not fired yet (the fake clock moves without firing timers).
+async fn suspended_past_the_pause() -> Harness {
+    let h = harness();
+    h.session.start().await.unwrap();
+    h.focus(win("code", "main.rs", 1, T0)).await;
+    h.session.pause(Some(T0 + 60 * MIN)).await.unwrap();
+    h.advance(10 * MIN).await;
+    h.session
+        .on_session_signal(SessionSignal::Sleep, h.now())
+        .await
+        .unwrap();
+    h.timer.clock().set_ms(T0 + 80 * MIN);
+    h
+}
+
+#[tokio::test]
+async fn wake_after_the_pause_ended_resumes_at_once() {
+    let h = suspended_past_the_pause().await;
+    h.session
+        .on_session_signal(SessionSignal::Wake, h.now())
+        .await
+        .unwrap();
+    assert_eq!(h.phase().await, Phase::Recording);
+    assert_eq!(h.session.status().await.paused_until_ms, None);
+    let rows = h.shell_rows().await;
+    let last = rows.last().unwrap();
+    assert_eq!(
+        (last.app_id.as_deref(), last.started_at),
+        (Some("code"), T0 + 80 * MIN),
+        "the last focus is replayed at the wake"
+    );
+}
+
+#[tokio::test]
+async fn unlock_after_the_pause_ended_resumes_at_once() {
+    let h = suspended_past_the_pause().await;
+    h.session
+        .on_session_signal(SessionSignal::Unlocked, h.now())
+        .await
+        .unwrap();
+    assert_eq!(h.phase().await, Phase::Recording);
+}
+
+#[tokio::test]
+async fn status_after_the_pause_ended_resumes_at_once() {
+    let h = suspended_past_the_pause().await;
+    let status = h.session.status().await;
+    assert_eq!(status.phase, Phase::Recording);
+    assert_eq!(status.paused_until_ms, None);
+}
+
+#[tokio::test]
+async fn wake_before_the_pause_ends_keeps_it() {
+    let h = harness();
+    h.session.start().await.unwrap();
+    h.session.pause(Some(T0 + 60 * MIN)).await.unwrap();
+    h.timer.clock().set_ms(T0 + 59 * MIN);
+    h.session
+        .on_session_signal(SessionSignal::Wake, h.now())
+        .await
+        .unwrap();
+    assert_eq!(h.phase().await, Phase::Paused);
+    assert_eq!(h.session.status().await.phase, Phase::Paused);
+}

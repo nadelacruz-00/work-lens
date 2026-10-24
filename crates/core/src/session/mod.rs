@@ -17,7 +17,9 @@
 //!
 //! Any other command is rejected with [`SessionError::InvalidTransition`]
 //! and logged at warn (pause from idle, stop from idle, start while
-//! summarizing, ...). A timed pause resumes by itself at `until_ms`.
+//! summarizing, ...). A timed pause resumes by itself at `until_ms`; since
+//! its timer stands still while the machine is suspended, wake, unlock and
+//! [`Session::status`] also resume a pause whose `until_ms` has passed.
 //! Lock, idle and sleep never change the user-visible [`Phase`]: they open
 //! an AFK gap in the event log and the reason is kept in memory
 //! ([`SessionStatus::away`], logged at info). `sessions.state` and
@@ -483,9 +485,12 @@ impl Session {
         st.resume(&self.shared)
     }
 
-    /// The current phase and auto-pause reason.
+    /// The current phase and auto-pause reason. A timed pause whose
+    /// `until_ms` has passed (its timer was late, e.g. across a suspend)
+    /// is resumed first.
     pub async fn status(&self) -> SessionStatus {
-        let st = self.shared.lock().await;
+        let mut st = self.shared.lock().await;
+        st.resume_if_due(&self.shared);
         SessionStatus {
             phase: st.phase,
             session_id: st.session_id,
@@ -594,7 +599,7 @@ impl Session {
         ts_ms: Millis,
     ) -> Result<(), SessionError> {
         let mut st = self.shared.lock().await;
-        st.route_signal(signal, ts_ms)
+        st.route_signal(&self.shared, signal, ts_ms)
     }
 
     /// Whether any browser native host is connected on the IPC socket.
@@ -899,6 +904,23 @@ impl SessionState {
         tracing::info!("timed pause over");
         self.pause_timer = None;
         self.resume(shared)
+    }
+
+    /// A timed pause is over when `until_ms` has passed, whatever its timer
+    /// says: the timer sleeps on a monotonic clock that stands still while
+    /// the machine is suspended, so after a suspend it fires late (M3).
+    /// Checked on wake and unlock and in `status`; the timer is the
+    /// fallback.
+    fn resume_if_due(&mut self, shared: &Shared) {
+        let due = self.phase == Phase::Paused
+            && self.paused_until.is_some_and(|until| until <= self.now());
+        if !due {
+            return;
+        }
+        tracing::info!("timed pause over (its timer was late)");
+        if let Err(e) = self.resume(shared) {
+            tracing::error!(error = %e, "timed pause not resumed");
+        }
     }
 
     /// Replaces the timed-pause timer, aborting the previous one.
