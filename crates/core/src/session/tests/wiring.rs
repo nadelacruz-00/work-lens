@@ -532,3 +532,44 @@ async fn a_blur_while_paused_still_revokes_an_uncaptured_row() {
     );
     h.assert_privacy().await;
 }
+
+// Fix round 1: a frame the store cannot take is a user notice, once per
+// failure streak.
+
+fn not_stored(notices: &[FrameNotice]) -> usize {
+    notices
+        .iter()
+        .filter(|n| matches!(n, FrameNotice::FrameNotStored { .. }))
+        .count()
+}
+
+#[tokio::test]
+async fn a_frame_the_store_cannot_take_raises_one_notice_per_streak() {
+    let h = recording().await;
+    let fail = "CREATE TRIGGER no_frames BEFORE INSERT ON frames
+                  BEGIN SELECT RAISE(ABORT, 'injected'); END;";
+    h.session
+        .with_store(|s| s.conn().execute_batch(fail).unwrap())
+        .await;
+    h.focus(win("code", "main.rs", 1, T0)).await;
+    h.advance(1_500).await;
+    h.advance(MIN).await;
+    assert_eq!(h.capturer.calls(), 2);
+    assert_eq!(not_stored(&h.session.take_notices().await), 1);
+
+    h.session
+        .with_store(|s| s.conn().execute_batch("DROP TRIGGER no_frames;").unwrap())
+        .await;
+    h.advance(MIN).await; // stored: the streak ends
+    assert_eq!(h.i64("SELECT count(*) FROM frames").await, 1);
+    h.session
+        .with_store(|s| s.conn().execute_batch(fail).unwrap())
+        .await;
+    h.advance(MIN).await;
+    h.advance(MIN).await;
+    assert_eq!(
+        not_stored(&h.session.take_notices().await),
+        1,
+        "a new streak raises one new notice"
+    );
+}

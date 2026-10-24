@@ -257,6 +257,9 @@ pub enum FrameNotice {
     BatchError { batch_id: i64, reason: String },
     /// A capture failed or reached a cap (forwarded from the capture policy).
     Capture { event_id: i64, error: CaptureError },
+    /// A kept frame could not be stored (a store error); its bytes are
+    /// gone. Raised by the session's sink, once per failure streak.
+    FrameNotStored { event_id: i64, reason: String },
 }
 
 /// Why frames were lost.

@@ -264,12 +264,15 @@ pub struct SessionStatus {
 
 /// The `Store` and the `FrameStore` in one struct, so the capture policy's
 /// sink and the frame store's [`FrameParts`] can both borrow them. As the
-/// sink it also de-duplicates capturer failures: one notice per failure
-/// streak (a kept frame ends the streak).
+/// sink it also de-duplicates capturer failures and frames the store could
+/// not take: one notice per failure streak (a kept, stored frame ends it).
 struct Storage {
     store: Store,
     frames: FrameStore,
     capture_failing: bool,
+    store_failing: bool,
+    /// Notices raised by the sink itself (merged by `take_notices`).
+    notices: Vec<FrameNotice>,
 }
 
 /// A browser focus the gate answered with Wait: no row yet; its timer
@@ -336,6 +339,8 @@ impl Session {
                 // fed (nothing is routed while idle).
                 frames: new_frames(0, &deps),
                 capture_failing: false,
+                store_failing: false,
+                notices: Vec::new(),
             },
             helper_connected: false,
             last_focus: None,
@@ -496,7 +501,10 @@ impl Session {
     /// Frame notices since the last call (capturer failures de-duplicated
     /// per failure streak).
     pub async fn take_notices(&self) -> Vec<FrameNotice> {
-        self.shared.lock().await.storage.frames.take_notices()
+        let mut st = self.shared.lock().await;
+        let mut notices = std::mem::take(&mut st.storage.notices);
+        notices.extend(st.storage.frames.take_notices());
+        notices
     }
 
     /// Runs `f` on the store under the session lock.
@@ -601,6 +609,7 @@ impl SessionState {
         // timers abort); Stop already drained its uploads.
         self.storage.frames = frames;
         self.storage.capture_failing = false;
+        self.storage.store_failing = false;
         self.policy = new_policy(&self.deps);
         for reason in &self.capture_paused {
             self.policy.pause(*reason);

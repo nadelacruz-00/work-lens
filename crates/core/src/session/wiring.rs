@@ -4,6 +4,7 @@
 //! under the session mutex.
 
 use crate::capture::CaptureError;
+use crate::capture::frames::FrameNotice;
 use crate::capture::policy::{Frame, FrameSink};
 use crate::events::browser::{BrowserEvent, BrowserKind, BrowserOutcome};
 use crate::events::gate::GateDecision;
@@ -335,11 +336,23 @@ impl SessionState {
 }
 
 impl FrameSink for Storage {
+    /// A kept frame ends a capturer failure streak; a store error raises
+    /// [`FrameNotice::FrameNotStored`] once per streak of such errors.
     fn accept(&mut self, frame: Frame) {
-        // A kept frame ends a capturer failure streak.
         self.capture_failing = false;
-        if let Err(e) = self.frames.accept(&self.store, frame) {
-            tracing::error!(error = %e, "frame not stored");
+        let event_id = frame.event_id;
+        match self.frames.accept(&self.store, frame) {
+            Ok(()) => self.store_failing = false,
+            Err(e) => {
+                tracing::error!(event_id, error = %e, "frame not stored");
+                if !self.store_failing {
+                    self.store_failing = true;
+                    self.notices.push(FrameNotice::FrameNotStored {
+                        event_id,
+                        reason: e.to_string(),
+                    });
+                }
+            }
         }
     }
 
