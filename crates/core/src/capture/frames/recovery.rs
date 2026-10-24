@@ -39,9 +39,9 @@ impl FrameStore {
     /// from their blobs into the upload (spec: spilled frames never re-enter
     /// memory or the memory cap). The rows stay `spilled` until the upload
     /// succeeds; a failure leaves them spilled. Batches already in flight
-    /// are skipped. Nothing is sent after Stop or without a frame key; an
-    /// envelope that fails to open is purged and reported as lost. Returns
-    /// the batches sent.
+    /// are skipped. Nothing is sent after Stop, without a frame key or while
+    /// summarising is stopped; an envelope that fails to open is purged and
+    /// reported as lost. Returns the batches sent.
     pub fn retry_spilled(&mut self, store: &Store, scope: RetryScope) -> Result<usize, StoreError> {
         if self.closed {
             tracing::info!("queue closed: spilled frames not retried");
@@ -49,6 +49,10 @@ impl FrameStore {
         }
         if self.key.is_none() {
             tracing::warn!("frame key unavailable: spilled frames not retried");
+            return Ok(0);
+        }
+        if self.stopped {
+            tracing::info!("summarising stopped: spilled frames not retried");
             return Ok(0);
         }
         let states = match scope {

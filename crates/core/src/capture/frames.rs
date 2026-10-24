@@ -21,7 +21,9 @@
 //!   `Permanent` (refusal, empty, rejected, `EmptyFrame`) →
 //!   `failed_permanent`. Either way the frames are spilled encrypted
 //!   (`WLF1` envelope, [`super::envelope`]) and kept 24 h. `Stopped` also
-//!   raises [`FrameNotice::SummarisingStopped`].
+//!   raises [`FrameNotice::SummarisingStopped`], pauses uploads and retries
+//!   (a sealed batch is spilled) until [`FrameStore::resume_summarising`],
+//!   and tells the host ([`FrameHost::summarising_stopped`]).
 //! * **No frame key** (keystore locked/absent): a spill drops the bytes, the
 //!   rows become `purged` with no bytes, and [`FrameNotice::FramesLost`]
 //!   records the loss with a [`LossReason`] (key unavailable, encryption
@@ -235,6 +237,10 @@ pub struct FrameParts<'a> {
 /// `Store` behind one `tokio::sync::Mutex`.
 pub trait FrameHost: Send + 'static {
     fn frame_parts(&mut self) -> FrameParts<'_>;
+
+    /// Summarising just stopped (401/402): the session pauses capture
+    /// (`key_rejected`). Called under the mutex, once per stop.
+    fn summarising_stopped(&mut self) {}
 }
 
 /// What the frame store reports to the session (drained by
@@ -330,6 +336,10 @@ pub struct FrameStore {
     /// Events whose frames were discarded (R20), for the store's life: any
     /// later spill or retry purges their frames instead.
     discarded_events: BTreeSet<i64>,
+    /// Summarising stopped (401/402): uploads and retries paused.
+    stopped: bool,
+    /// Summarising has just stopped; taken by the host once.
+    stop_signal: bool,
 }
 
 impl FrameStore {
@@ -354,6 +364,8 @@ impl FrameStore {
             closed: false,
             notices: Vec::new(),
             discarded_events: BTreeSet::new(),
+            stopped: false,
+            stop_signal: false,
         }
     }
 
@@ -384,6 +396,25 @@ impl FrameStore {
     /// Sets (or clears) the frame key.
     pub fn set_frame_key(&mut self, key: Option<FrameKey>) {
         self.key = key;
+    }
+
+    /// Summarising stopped (401/402, [`FrameNotice::SummarisingStopped`]):
+    /// until [`Self::resume_summarising`], a sealed batch is spilled instead
+    /// of sent and spills are not retried.
+    pub fn summarising_stopped(&self) -> bool {
+        self.stopped
+    }
+
+    /// The key was fixed: batches are sent and spills retried again.
+    pub fn resume_summarising(&mut self) {
+        if std::mem::take(&mut self.stopped) {
+            tracing::info!("summarising resumed");
+        }
+    }
+
+    /// True once after summarising stopped (the host pauses capture).
+    pub fn take_stop_signal(&mut self) -> bool {
+        std::mem::take(&mut self.stop_signal)
     }
 
     /// Whether a frame key is held.
@@ -783,6 +814,15 @@ impl FrameStore {
             self.spill(store, open.id, open.frames)?;
             return Ok(());
         }
+        if self.stopped {
+            tracing::warn!(
+                batch_id = open.id,
+                "summarising stopped; spilling the batch"
+            );
+            self.fail_batch(store, open.id, "summarising stopped")?;
+            self.spill(store, open.id, open.frames)?;
+            return Ok(());
+        }
         let now = self.clock.now_ms();
         // Build the request first; only a batch that can be sent is marked
         // `sending`. Any error fails and spills it (with a notice).
@@ -882,6 +922,11 @@ impl FrameStore {
                         batch_id,
                         error: e.clone(),
                     });
+                    if !self.stopped {
+                        tracing::warn!(batch_id, "summarising stopped: uploads paused");
+                        self.stopped = true;
+                        self.stop_signal = true;
+                    }
                     ("failed", e)
                 }
             };
@@ -1089,6 +1134,9 @@ async fn deliver(shared: &Weak<Mutex<dyn FrameHost>>, batch_id: i64, report: Sum
     let parts = guard.frame_parts();
     if let Err(e) = parts.frames.on_sent(parts.store, batch_id, report) {
         tracing::error!(batch_id, error = %e, "batch result not stored");
+    }
+    if parts.frames.take_stop_signal() {
+        guard.summarising_stopped();
     }
 }
 

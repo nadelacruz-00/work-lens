@@ -86,6 +86,30 @@
 //! [`Session::open`] (app launch) reports frames lost from memory and
 //! closes rows a crash left open at the last known activity; see
 //! [`LaunchRecovery`] and the `recovery` module for the attribution rule.
+//!
+//! # For S6 (driving the session)
+//!
+//! * **Capture target.** [`Capturer::capture`] gets the window the gate
+//!   approved: pass `target.window_id` to the platform
+//!   (`CaptureRequest::for_window`, the extension's `CaptureWindow`), fill
+//!   [`crate::capture::policy::CapturedImage::window_id`] from
+//!   `CapturedFrame::window_id`, and map the platform's `NoFocus` to
+//!   [`crate::capture::CaptureError::NotFocused`] (skipped, no notice).
+//! * **Notices are pull-only** ([`Session::take_notices`]): drain them after
+//!   each command and on a poll.
+//! * **Summarising stopped** (401/402) pauses capture as `key_rejected` and
+//!   pauses uploads and retries; [`Session::resume_capture`] with
+//!   `KeyRejected` (the user fixed the key) resumes both.
+//! * **Stop** takes a fresh [`CancelToken`] in [`Pass2Deps`] for the user's
+//!   Cancel; dropping the future is safe too. [`Session::shutdown`] is for
+//!   exit only.
+//! * **Spills:** call [`Session::retry_spilled`] after launch and on network
+//!   return; Retry and Discard map to `retry_spilled(FailedAndPermanent)`
+//!   and [`Session::discard_spilled`]; the header count is
+//!   [`Session::spilled_count`].
+//! * **Hide Windows:** [`Session::hide_app`] (with the local day) and
+//!   [`Session::unhide_app`]. Hiding is forward-only for what is already
+//!   summarised (pass-1 tasks are not rewritten): the picker copy says so.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -509,7 +533,9 @@ impl Session {
         st.policy.pause(reason);
     }
 
-    /// Clears `reason` only. Clearing `keystore_locked` fetches the frame
+    /// Clears `reason` only. Clearing `key_rejected` also resumes uploads
+    /// and retries, paused when summarising stopped (401/402). Clearing
+    /// `keystore_locked` fetches the frame
     /// key again (outside the lock) and, when the keystore has one, hands it
     /// to the frame store and retries the spills of failed batches (a
     /// `None` keeps the key already held).
@@ -522,6 +548,9 @@ impl Session {
         let mut st = self.shared.lock().await;
         st.capture_paused.remove(&reason);
         st.policy.resume(reason);
+        if reason == PauseReason::KeyRejected {
+            st.storage.frames.resume_summarising();
+        }
         if let Some(key) = key {
             tracing::info!(available = key.is_some(), "frame key refreshed");
             // A None never drops a key already held (it still encrypts).
@@ -608,16 +637,29 @@ impl Session {
         st.set_helper_connected(&self.shared, connected)
     }
 
-    /// The user hid `app_id` after the fact (R20): its rows of the current
-    /// (or last) session are hidden, their frames discarded, and its later
-    /// focuses are hidden. Returns the rows hidden.
+    /// The user hid `app_id` after the fact (R20): its rows of the local
+    /// `day` (every session that day) and of the current recording are
+    /// hidden, their frames discarded, and its later focuses are hidden
+    /// until [`Self::unhide_app`]. Forward-only for what is already
+    /// summarised: pass-1 tasks are not rewritten (S6's picker copy says
+    /// so). Returns the rows hidden.
     pub async fn hide_app(&self, app_id: &str, day: &DayRange) -> Result<usize, SessionError> {
         let mut st = self.shared.lock().await;
         st.hide_app(&self.shared, app_id, day)
     }
 
+    /// The user took `app_id` off Hide Windows: its later focuses are
+    /// recorded and captured again, and when it has the focus now it is
+    /// recorded at once (a new, visible row). Rows hidden before stay
+    /// hidden: their titles are gone.
+    pub async fn unhide_app(&self, app_id: &str) -> Result<(), SessionError> {
+        let mut st = self.shared.lock().await;
+        st.unhide_app(&self.shared, app_id)
+    }
+
     /// Frame notices since the last call (capturer failures de-duplicated
-    /// per failure streak).
+    /// per failure streak). Pull-only: nothing is pushed, so S6 drains them
+    /// after each command and on a poll.
     pub async fn take_notices(&self) -> Vec<FrameNotice> {
         let mut st = self.shared.lock().await;
         let mut notices = std::mem::take(&mut st.storage.notices);
@@ -995,6 +1037,15 @@ impl FrameHost for SessionState {
             frames: &mut self.storage.frames,
             store: &self.storage.store,
         }
+    }
+
+    /// 401/402 (spec): uploads and retries are paused by the frame store;
+    /// capture pauses as `key_rejected` until `resume_capture(KeyRejected)`
+    /// (the user fixed the key), which resumes both.
+    fn summarising_stopped(&mut self) {
+        tracing::warn!("summarising stopped: capture paused (key rejected)");
+        self.capture_paused.insert(PauseReason::KeyRejected);
+        self.policy.pause(PauseReason::KeyRejected);
     }
 }
 

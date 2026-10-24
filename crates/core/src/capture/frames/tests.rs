@@ -1633,3 +1633,29 @@ async fn accept_drops_a_frame_of_a_discarded_event() {
         vec![("captured".to_string(), false)]
     );
 }
+
+/// M7: once summarising stopped (401/402), uploads pause: the next sealed
+/// batch is spilled, not sent, and retries send nothing until the session
+/// resumes summarising.
+#[tokio::test]
+async fn after_summarising_stopped_uploads_and_retries_pause_until_resumed() {
+    let sender = FakeSender::new();
+    sender.push(Err(BatchFailure::Stopped(LlmError::Unauthorized)));
+    sender.push(ok("After the new key"));
+    let h = harness(sender.clone()).await;
+    h.accept(6).await; // batch 1: stopped, spilled
+    assert!(h.lock().await.frames.summarising_stopped());
+    h.accept(6).await; // batch 2: sealed while stopped
+    assert_eq!(sender.received().len(), 1, "batch 2 is not sent");
+    assert_eq!(h.batches().await, vec!["failed", "failed"]);
+    {
+        let mut guard = h.lock().await;
+        let State { store, frames } = &mut *guard;
+        assert_eq!(frames.retry_spilled(store, RetryScope::Failed).unwrap(), 0);
+        frames.resume_summarising();
+        assert!(!frames.summarising_stopped());
+        assert_eq!(frames.retry_spilled(store, RetryScope::Failed).unwrap(), 2);
+    }
+    run_ready().await;
+    assert_eq!(sender.received().len(), 3);
+}

@@ -135,6 +135,8 @@ struct FakeSender {
     sent: StdMutex<Vec<i64>>,
     /// Per-send failure flags, consumed in order; empty means succeed.
     failures: StdMutex<VecDeque<bool>>,
+    /// The next send answers 401 (summarising stopped).
+    stop_next: AtomicBool,
     hold: StdMutex<Option<Arc<Semaphore>>>,
 }
 
@@ -148,6 +150,7 @@ impl BatchSender for FakeSender {
     fn send(&self, batch: OutgoingBatch) -> BoxFuture<'_, SummariseReport> {
         self.sent.lock().unwrap().push(batch.batch_id);
         let fail = self.failures.lock().unwrap().pop_front().unwrap_or(false);
+        let stop = self.stop_next.swap(false, Ordering::SeqCst);
         let hold = self.hold.lock().unwrap().clone();
         let start = batch
             .frames
@@ -159,6 +162,12 @@ impl BatchSender for FakeSender {
         Box::pin(async move {
             if let Some(h) = hold {
                 h.acquire().await.unwrap().forget();
+            }
+            if stop {
+                return SummariseReport {
+                    result: Err(BatchFailure::Stopped(LlmError::Unauthorized)),
+                    calls: Vec::new(),
+                };
             }
             if fail {
                 return SummariseReport {

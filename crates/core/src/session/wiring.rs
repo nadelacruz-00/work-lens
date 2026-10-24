@@ -361,6 +361,44 @@ impl SessionState {
     }
 }
 
+impl SessionState {
+    /// Takes `app_id` off the after-the-fact hidden list; a remembered or
+    /// pending focus of it is no longer hidden, and while recording the
+    /// current focus of it is routed again (recorded and captured anew).
+    pub(super) fn unhide_app(&mut self, shared: &Shared, app_id: &str) -> Result<(), SessionError> {
+        let app_id = app_id.trim();
+        if !self.hidden_apps.remove(app_id) {
+            return Ok(());
+        }
+        let is_app = |f: &ShellFocus| f.wm_class.as_deref().map(str::trim) == Some(app_id);
+        // Only our own marking is undone: a focus the shell sent hidden has
+        // no class and stays hidden.
+        let unmark = |f: ShellFocus| {
+            if is_app(&f) && f.hidden && f.hidden_reason == Some(HiddenReason::HiddenApp) {
+                ShellFocus {
+                    hidden: false,
+                    hidden_reason: None,
+                    ..f
+                }
+            } else {
+                f
+            }
+        };
+        let current = self.last_focus.as_ref().is_some_and(is_app);
+        if let Some(last) = self.last_focus.take() {
+            self.last_focus = Some(unmark(last));
+        }
+        if let Some(pending) = self.pending.as_mut() {
+            pending.focus = unmark(pending.focus.clone());
+        }
+        tracing::info!("app no longer hidden");
+        if current && self.phase == Phase::Recording {
+            self.replay_focus(shared)?;
+        }
+        Ok(())
+    }
+}
+
 impl FrameSink for Storage {
     /// A kept frame ends a capturer failure streak; a store error raises
     /// [`FrameNotice::FrameNotStored`] once per streak of such errors.

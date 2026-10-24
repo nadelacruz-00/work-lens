@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::capture::envelope::MAGIC;
+use crate::capture::frames::{FrameNotice, RetryScope};
 use crate::capture::policy::PauseReason;
 
 #[tokio::test]
@@ -238,4 +239,79 @@ async fn resuming_keystore_locked_keeps_the_key_when_the_keystore_answers_none()
     h.focus(win("code", "main.rs", 1, T0)).await;
     h.advance(1_500).await;
     assert_eq!(only_frame(&h).await, ("spilled".into(), true));
+}
+
+// ---- M7: summarising stopped pauses capture; un-hide ----
+
+#[tokio::test]
+async fn summarising_stopped_pauses_capture_as_key_rejected_until_resumed() {
+    let h = harness_with(Store::open_in_memory().unwrap(), |d| {
+        d.frames.batch_frames = 1;
+    });
+    h.sender.stop_next.store(true, Ordering::SeqCst);
+    h.session.start().await.unwrap();
+    h.focus(win("code", "main.rs", 1, T0)).await;
+    h.advance(1_500).await;
+    assert_eq!(h.sender.sent(), vec![1]);
+    assert_eq!(
+        h.session.status().await.capture_paused,
+        vec![PauseReason::KeyRejected]
+    );
+    assert!(
+        h.session
+            .take_notices()
+            .await
+            .iter()
+            .any(|n| matches!(n, FrameNotice::SummarisingStopped { .. }))
+    );
+    h.advance(MIN).await;
+    assert_eq!(
+        h.capturer.calls(),
+        1,
+        "no capture while the key is rejected"
+    );
+    assert_eq!(
+        h.session.retry_spilled(RetryScope::Failed).await.unwrap(),
+        0,
+        "no retry either"
+    );
+
+    // The user fixed the key.
+    h.session.resume_capture(PauseReason::KeyRejected).await;
+    assert!(h.session.status().await.capture_paused.is_empty());
+    assert_eq!(
+        h.session.retry_spilled(RetryScope::Failed).await.unwrap(),
+        1
+    );
+    h.advance(MIN).await;
+    assert_eq!(h.capturer.calls(), 2, "capture resumes");
+}
+
+#[tokio::test]
+async fn unhiding_an_app_records_and_captures_it_again() {
+    let h = harness();
+    h.session.start().await.unwrap();
+    h.focus(win("code", "main.rs", 1, T0)).await;
+    h.session.hide_app("code", &day()).await.unwrap();
+    h.advance(1_500).await;
+    assert_eq!(h.capturer.calls(), 0);
+
+    h.advance(MIN).await;
+    h.session.unhide_app("code").await.unwrap();
+    // The focused window is recorded again at once, as a visible row.
+    let rows = h.shell_rows().await;
+    let last = rows.last().unwrap();
+    assert_eq!(
+        (last.app_id.as_deref(), last.title.as_deref(), last.hidden),
+        (Some("code"), Some("main.rs"), false)
+    );
+    assert_eq!(last.started_at, h.now());
+    h.advance(1_500).await;
+    assert_eq!(h.capturer.calls(), 1, "captured again");
+    // Rows hidden earlier stay hidden (their titles are gone).
+    assert!(rows[0].hidden && rows[0].title.is_none());
+    // Later focuses are no longer hidden.
+    h.focus(win("code", "lib.rs", 1, h.now())).await;
+    assert!(!h.shell_rows().await.last().unwrap().hidden);
+    h.assert_privacy().await;
 }
