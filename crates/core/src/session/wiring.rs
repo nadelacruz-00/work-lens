@@ -192,10 +192,12 @@ impl SessionState {
         event: &BrowserEvent,
     ) -> Result<Option<BrowserOutcome>, SessionError> {
         // While not recording nothing is stored and only an unpaired
-        // profile's pairing request is reported; a blur still reaches the
-        // gate, since it can revoke a row written before the pause or Stop.
+        // profile's pairing request is reported. A blur is still written to
+        // the log (it ends the profile's row, M1) and reaches the gate,
+        // since it can revoke a row written before the pause or Stop.
         if self.phase != Phase::Recording && event.token_ok {
             if event.kind == BrowserKind::Blur {
+                self.log.on_browser(&self.storage.store, event)?;
                 let change = self.gate.on_browser_event(event);
                 self.hide_revoked()?;
                 if let Some(decision) = change {
@@ -238,6 +240,8 @@ impl SessionState {
                 if let Some(closed) = closed {
                     self.policy.on_event_closed(closed);
                 }
+                // Work time ends here for the browser rows too (M1).
+                self.log.close_open_browser(&self.storage.store, ts_ms)?;
                 // Nothing is focused for the gate either: an uncaptured
                 // event-allowed row moves into its revocable "previous" set,
                 // so a blur arriving during the gap still hides it.

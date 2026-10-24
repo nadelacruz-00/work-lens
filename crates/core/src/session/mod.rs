@@ -31,8 +31,11 @@
 //! helper-connected flag, and supplies the [`Capturer`], the
 //! [`BatchSender`], the [`FrameKeySource`], a [`Sleeper`] and a [`Clock`].
 //! Focus and browser events that arrive while not recording are not
-//! written; the last focus is remembered and replayed (at the current time)
-//! when recording starts or resumes.
+//! written (a browser blur only ends its profile's open row); the last
+//! focus is remembered and replayed (at the current time) when recording
+//! starts or resumes. A pause and an AFK gap end the open shell row and
+//! every open browser row at their instant: time inside them is attributed
+//! to nothing.
 //!
 //! # Locking protocol
 //!
@@ -833,10 +836,16 @@ impl SessionState {
         } else {
             "user"
         };
-        // Close the open row, then write the row; if either fails, recording
-        // goes on (the focus is replayed) and the phase stays recording.
+        // Close the open rows (shell and browser), then write the row; if
+        // any fails, recording goes on (the focus is replayed) and the
+        // phase stays recording.
+        let now = self.now();
         let committed = self
             .end_focus(shared)
+            .and_then(|()| {
+                self.log.close_open_browser(&self.storage.store, now)?;
+                Ok(())
+            })
             .and_then(|()| Ok(self.write_phase(Phase::Paused, Some(reason))?));
         if let Err(e) = committed {
             self.replay_after_transition(shared);

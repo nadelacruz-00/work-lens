@@ -609,3 +609,76 @@ async fn a_capture_raced_by_a_focus_change_is_dropped_and_a_matching_one_kept() 
     );
     h.assert_privacy().await;
 }
+
+// ---- M1: browser rows end with the work time ----
+
+/// The open Work browser row (allowed_firefox's, from T0 + 150 ms).
+async fn open_browser_row(h: &Harness) -> Row {
+    let rows: Vec<Row> = h
+        .rows()
+        .await
+        .into_iter()
+        .filter(|r| r.source == "browser")
+        .collect();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    rows[0].clone()
+}
+
+#[tokio::test]
+async fn a_pause_closes_the_open_browser_row_at_the_pause() {
+    let h = recording().await;
+    allowed_firefox(&h).await;
+    assert_eq!(open_browser_row(&h).await.ended_at, None);
+    h.advance(10 * MIN).await;
+    let paused_at = h.now();
+    h.session.pause(None).await.unwrap();
+    assert_eq!(open_browser_row(&h).await.ended_at, Some(paused_at));
+    // Thirty minutes of pause and a blur later, it still ends at the pause.
+    h.advance(30 * MIN).await;
+    h.session
+        .on_browser(browser_ev(BrowserKind::Blur, "", h.now()))
+        .await
+        .unwrap();
+    assert_eq!(open_browser_row(&h).await.ended_at, Some(paused_at));
+}
+
+#[tokio::test]
+async fn an_away_gap_closes_the_open_browser_row_at_the_gap() {
+    let h = recording().await;
+    allowed_firefox(&h).await;
+    h.advance(10 * MIN).await;
+    let idle_at = h.now() - MIN;
+    h.session
+        .on_session_signal(SessionSignal::Idle, idle_at)
+        .await
+        .unwrap();
+    assert_eq!(open_browser_row(&h).await.ended_at, Some(idle_at));
+}
+
+#[tokio::test]
+async fn a_blur_while_not_recording_is_written_to_the_log() {
+    let h = harness();
+    // A browser row left open while idle (nothing else could open one).
+    h.session
+        .with_store(|s| {
+            s.conn()
+                .execute(
+                    "INSERT INTO events(source, profile, title, started_at) VALUES ('browser', 'Work', 'Docs', ?1)",
+                    [T0 - MIN],
+                )
+                .unwrap()
+        })
+        .await;
+    let out = h
+        .session
+        .on_browser(browser_ev(BrowserKind::Blur, "", T0))
+        .await
+        .unwrap();
+    assert_eq!(out, None, "nothing reported while not recording");
+    assert_eq!(
+        h.i64("SELECT ended_at FROM events WHERE source = 'browser'")
+            .await,
+        T0,
+        "the blur ends the profile's row"
+    );
+}

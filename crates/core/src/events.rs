@@ -468,6 +468,22 @@ impl EventLog {
         )?)
     }
 
+    /// Close every open browser row at `at_ms` (never before its own start):
+    /// work time ends at a pause or an AFK gap, and a stale browser row
+    /// would otherwise overlap everything after it (M1). Returns the rows
+    /// closed.
+    pub fn close_open_browser(
+        &mut self,
+        store: &Store,
+        at_ms: Millis,
+    ) -> Result<usize, EventError> {
+        Ok(store.conn().execute(
+            "UPDATE events SET ended_at = max(?1, started_at)
+             WHERE source = 'browser' AND ended_at IS NULL",
+            params![at_ms],
+        )?)
+    }
+
     fn close_open_shell(&self, store: &Store, ts: Millis) -> Result<Option<i64>, EventError> {
         match self.open_shell_row(store)? {
             Some(o) => {
