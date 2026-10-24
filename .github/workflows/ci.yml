@@ -142,3 +142,30 @@ jobs:
 
       - name: node --check
         run: find extensions/gnome-shell -name '*.js' -print0 | xargs -0 -n1 node --check
+
+  browser-extension:
+    name: browser-extension
+    timeout-minutes: 10
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: extensions/browser/package-lock.json
+
+      - name: npm ci
+        working-directory: extensions/browser
+        run: npm ci
+
+      - name: npm test
+        working-directory: extensions/browser
+        run: npm test
+
+      - name: npm run build
+        working-directory: extensions/browser
+        run: npm run build
