@@ -87,7 +87,7 @@ impl FakeCapturer {
 impl Capturer for FakeCapturer {
     fn capture(&self) -> BoxFuture<'_, Result<CapturedImage, CaptureError>> {
         let n = self.calls.fetch_add(1, Ordering::SeqCst);
-        let jpeg = if n % 2 == 0 { plain() } else { stripes() };
+        let jpeg = if n.is_multiple_of(2) { plain() } else { stripes() };
         let at = self.clock.now_ms();
         let fail = self.fail.load(Ordering::SeqCst);
         let hold = self.hold.lock().unwrap().clone();
