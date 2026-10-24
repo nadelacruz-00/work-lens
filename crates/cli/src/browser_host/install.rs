@@ -108,6 +108,20 @@ fn host_binary(home: &Path) -> PathBuf {
     bin_dir(home).join(HOST_BINARY)
 }
 
+/// Records the sha256 of the copy `install` wrote, so `uninstall` removes
+/// only that exact file.
+fn owner_marker(home: &Path) -> PathBuf {
+    bin_dir(home).join(".worklens-browser-host.owner")
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 fn wrapper_path(home: &Path, b: &Browser) -> PathBuf {
     bin_dir(home).join(format!("{HOST_BINARY}-{}", b.family))
 }
@@ -144,11 +158,14 @@ fn is_our_wrapper(text: &str) -> bool {
     text.starts_with("#!/bin/sh\nexec \"") && text.contains("browser-host --browser ")
 }
 
-fn manifest_text(home: &Path, b: &Browser) -> String {
+/// The manifest as JSON; fails when the wrapper path is not valid UTF-8.
+fn manifest_value(home: &Path, b: &Browser) -> Result<serde_json::Value, String> {
+    let path = serde_json::to_value(wrapper_path(home, b))
+        .map_err(|_| format!("{} is not valid UTF-8; pass --home <dir>", home.display()))?;
     let mut m = serde_json::json!({
         "name": HOST_NAME,
         "description": "WorkLens browser helper",
-        "path": wrapper_path(home, b),
+        "path": path,
         "type": "stdio",
     });
     match b.kind {
@@ -158,9 +175,14 @@ fn manifest_text(home: &Path, b: &Browser) -> String {
         }
         Kind::Gecko => m["allowed_extensions"] = serde_json::json!([GECKO_ID]),
     }
-    let mut text = serde_json::to_string_pretty(&m).expect("a JSON value serialises");
+    Ok(m)
+}
+
+fn manifest_text(home: &Path, b: &Browser) -> Result<String, String> {
+    let mut text = serde_json::to_string_pretty(&manifest_value(home, b)?)
+        .map_err(|e| format!("cannot serialise the manifest: {e}"))?;
     text.push('\n');
-    text
+    Ok(text)
 }
 
 /// Writes `bytes` to `path` through a temp file and a rename, so a reader
@@ -193,6 +215,12 @@ pub fn install(home: &Path, source: &Path) -> Result<Vec<&'static str>, String> 
         return Ok(vec![]);
     }
     let err = |what: &str, p: &Path, e: io::Error| format!("{what} {}: {e}", p.display());
+    if home.to_str().is_none() {
+        return Err(format!(
+            "{} is not valid UTF-8; pass --home <dir>",
+            home.display()
+        ));
+    }
     let dest = host_binary(home);
     let same = fs::canonicalize(source)
         .ok()
@@ -200,13 +228,16 @@ pub fn install(home: &Path, source: &Path) -> Result<Vec<&'static str>, String> 
     if !same {
         let bytes = fs::read(source).map_err(|e| err("cannot read", source, e))?;
         write_atomic(&dest, &bytes, 0o755).map_err(|e| err("cannot write", &dest, e))?;
+        let marker = owner_marker(home);
+        write_atomic(&marker, sha256_hex(&bytes).as_bytes(), 0o644)
+            .map_err(|e| err("cannot write", &marker, e))?;
     }
     for b in &browsers {
         let w = wrapper_path(home, b);
         write_atomic(&w, wrapper_text(home, b).as_bytes(), 0o755)
             .map_err(|e| err("cannot write", &w, e))?;
         let m = manifest_path(home, b);
-        write_atomic(&m, manifest_text(home, b).as_bytes(), 0o644)
+        write_atomic(&m, manifest_text(home, b)?.as_bytes(), 0o644)
             .map_err(|e| err("cannot write", &m, e))?;
     }
     Ok(browsers.iter().map(|b| b.family).collect())
@@ -232,10 +263,17 @@ pub fn status(home: &Path, app_version: &str) -> Vec<StatusLine> {
         .iter()
         .filter(|b| home.join(b.config_dir).is_dir() || manifest_path(home, b).exists())
         .map(|b| {
-            let present = manifest_path(home, b).is_file() && wrapper_path(home, b).is_file();
+            let on_disk = fs::read_to_string(manifest_path(home, b)).ok();
+            let present = on_disk.is_some() && wrapper_path(home, b).is_file();
+            let current = on_disk
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                .is_some_and(|v| manifest_value(home, b).is_ok_and(|want| v == want));
             let state = match (&host, present) {
-                (Some(h), true) if h == app_version => "installed".to_owned(),
-                (Some(h), true) => format!("outdated (host {h} != app {app_version})"),
+                (Some(h), true) if h != app_version => {
+                    format!("outdated (host {h} != app {app_version})")
+                }
+                (Some(_), true) if !current => "outdated (manifest differs)".to_owned(),
+                (Some(_), true) => "installed".to_owned(),
                 _ => "missing".to_owned(),
             };
             StatusLine {
@@ -246,9 +284,17 @@ pub fn status(home: &Path, app_version: &str) -> Vec<StatusLine> {
         .collect()
 }
 
+/// What `uninstall` did.
+#[derive(Debug, Default)]
+pub struct Uninstalled {
+    pub removed: Vec<PathBuf>,
+    /// Files left in place, each with the reason.
+    pub kept: Vec<String>,
+}
+
 /// Removes our manifests (name matches), our wrappers (content matches) and
 /// the stable copy; returns what was removed.
-pub fn uninstall(home: &Path) -> Result<Vec<PathBuf>, String> {
+pub fn uninstall(home: &Path) -> Result<Uninstalled, String> {
     let mut removed = Vec::new();
     let mut remove = |p: PathBuf| -> Result<(), String> {
         match fs::remove_file(&p) {
@@ -265,7 +311,10 @@ pub fn uninstall(home: &Path) -> Result<Vec<PathBuf>, String> {
         let ours = fs::read_to_string(&m)
             .ok()
             .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-            .is_some_and(|v| v["name"] == HOST_NAME);
+            .is_some_and(|v| {
+                v["name"] == HOST_NAME
+                    && manifest_value(home, b).is_ok_and(|want| v["path"] == want["path"])
+            });
         if ours {
             remove(m)?;
         }
@@ -274,19 +323,47 @@ pub fn uninstall(home: &Path) -> Result<Vec<PathBuf>, String> {
             remove(w)?;
         }
     }
-    remove(host_binary(home))?;
-    Ok(removed)
+    let host = host_binary(home);
+    let marker = owner_marker(home);
+    let mut kept = Vec::new();
+    if host.exists() {
+        let recorded = fs::read_to_string(&marker).ok();
+        let actual = fs::read(&host).ok().map(|b| sha256_hex(&b));
+        match (recorded, actual) {
+            (None, _) => kept.push(format!(
+                "{}: not installed by WorkLens (no ownership marker)",
+                host.display()
+            )),
+            (Some(r), Some(a)) if r.trim() == a => {
+                remove(host)?;
+                remove(marker)?;
+            }
+            _ => kept.push(format!(
+                "{}: changed since install (does not match the recorded checksum)",
+                host.display()
+            )),
+        }
+    } else {
+        remove(marker)?;
+    }
+    Ok(Uninstalled { removed, kept })
 }
 
 fn home_dir(arg: Option<PathBuf>) -> Result<PathBuf, Failure> {
-    arg.or_else(|| {
-        std::env::var_os("HOME")
-            .filter(|h| !h.is_empty())
-            .map(PathBuf::from)
-    })
-    .ok_or_else(|| Failure {
+    let home = arg
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|h| !h.is_empty())
+                .map(PathBuf::from)
+        })
+        .ok_or_else(|| Failure {
+            code: 2,
+            message: "HOME is not set; pass --home <dir>".into(),
+        })?;
+    // Manifest paths must be absolute.
+    std::path::absolute(&home).map_err(|e| Failure {
         code: 2,
-        message: "HOME is not set; pass --home <dir>".into(),
+        message: format!("cannot resolve {}: {e}", home.display()),
     })
 }
 
@@ -311,8 +388,12 @@ pub fn run(args: BrowserHelper) -> Result<(), Failure> {
             }
         }
         Action::Uninstall => {
-            for p in uninstall(&home).map_err(fail)? {
+            let done = uninstall(&home).map_err(fail)?;
+            for p in done.removed {
                 println!("removed {}", p.display());
+            }
+            for why in done.kept {
+                println!("kept {why}");
             }
         }
     }
@@ -467,7 +548,7 @@ mod tests {
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
-        assert_eq!(names.len(), 2, "{names:?}");
+        assert_eq!(names.len(), 3, "{names:?}");
     }
 
     #[test]
@@ -522,8 +603,8 @@ mod tests {
         fs::write(&other_m, "{}").unwrap();
         let other_b = home.path().join(".local/bin/mytool");
         fs::write(&other_b, "x").unwrap();
-        let removed = uninstall(home.path()).unwrap();
-        assert_eq!(removed.len(), 2 + 2 + 1);
+        let removed = uninstall(home.path()).unwrap().removed;
+        assert_eq!(removed.len(), 2 + 2 + 1 + 1);
         assert!(other_m.exists() && other_b.exists());
         assert!(!manifest(home.path(), ".mozilla/native-messaging-hosts").exists());
         assert!(
@@ -540,7 +621,7 @@ mod tests {
         );
         assert!(home.path().join(".config/chromium").exists());
         // Idempotent.
-        assert!(uninstall(home.path()).unwrap().is_empty());
+        assert!(uninstall(home.path()).unwrap().removed.is_empty());
     }
 
     #[test]
@@ -552,7 +633,124 @@ mod tests {
         let w = home.path().join(".local/bin/worklens-browser-host-firefox");
         fs::create_dir_all(w.parent().unwrap()).unwrap();
         fs::write(&w, "#!/bin/sh\necho mine\n").unwrap();
-        assert!(uninstall(home.path()).unwrap().is_empty());
+        assert!(uninstall(home.path()).unwrap().removed.is_empty());
         assert!(m.exists() && w.exists());
+    }
+
+    fn bin(home: &Path) -> PathBuf {
+        home.join(".local/bin")
+    }
+
+    #[test]
+    fn a_foreign_host_binary_survives_uninstall() {
+        let home = temp_home(&[]);
+        let foreign = bin(home.path()).join("worklens-browser-host");
+        fs::create_dir_all(foreign.parent().unwrap()).unwrap();
+        fs::write(&foreign, "mine").unwrap();
+        let done = uninstall(home.path()).unwrap();
+        assert!(foreign.exists() && done.removed.is_empty());
+        assert_eq!(done.kept.len(), 1, "{:?}", done.kept);
+        assert!(
+            done.kept[0].contains("not installed by WorkLens"),
+            "{:?}",
+            done.kept
+        );
+    }
+
+    #[test]
+    fn an_installed_host_binary_and_its_marker_are_removed() {
+        let home = temp_home(&[".mozilla"]);
+        install(home.path(), &stub(home.path(), "1.0.0")).unwrap();
+        let marker = bin(home.path()).join(".worklens-browser-host.owner");
+        assert_eq!(fs::read_to_string(&marker).unwrap().trim().len(), 64);
+        let done = uninstall(home.path()).unwrap();
+        assert!(done.kept.is_empty());
+        assert!(!marker.exists());
+        assert!(!bin(home.path()).join("worklens-browser-host").exists());
+    }
+
+    #[test]
+    fn a_host_binary_modified_after_install_survives_with_a_reason() {
+        let home = temp_home(&[".mozilla"]);
+        install(home.path(), &stub(home.path(), "1.0.0")).unwrap();
+        let host = bin(home.path()).join("worklens-browser-host");
+        fs::write(&host, "edited").unwrap();
+        let done = uninstall(home.path()).unwrap();
+        assert!(host.exists());
+        assert!(
+            done.kept[0].contains("changed since install"),
+            "{:?}",
+            done.kept
+        );
+    }
+
+    #[test]
+    fn a_relative_home_becomes_absolute() {
+        let h = home_dir(Some(PathBuf::from("rel/home"))).unwrap();
+        assert!(h.is_absolute(), "{h:?}");
+        assert!(h.ends_with("rel/home"));
+    }
+
+    #[test]
+    fn a_non_utf8_home_is_an_error_not_a_panic() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = temp_home(&[]);
+        let home = root.path().join(std::ffi::OsStr::from_bytes(b"h\xff"));
+        fs::create_dir_all(home.join(".mozilla")).unwrap();
+        let src = stub(root.path(), "1.0.0");
+        assert!(install(&home, &src).is_err());
+    }
+
+    #[test]
+    fn wrapper_quoting_survives_spaces_quotes_and_dollars() {
+        let root = temp_home(&[]);
+        let home = root.path().join("a b\"c$d`e");
+        fs::create_dir_all(home.join(".mozilla")).unwrap();
+        let src = root.path().join("echo-stub");
+        fs::write(&src, "#!/bin/sh\necho \"$@\"\n").unwrap();
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o755)).unwrap();
+        install(&home, &src).unwrap();
+        let out = std::process::Command::new(bin(&home).join("worklens-browser-host-firefox"))
+            .args(["m.json", "x y"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "browser-host --browser firefox m.json x y\n"
+        );
+    }
+
+    #[test]
+    fn uninstall_keeps_a_manifest_not_pointing_at_our_wrapper() {
+        let home = temp_home(&[".mozilla"]);
+        let m = manifest(home.path(), ".mozilla/native-messaging-hosts");
+        fs::create_dir_all(m.parent().unwrap()).unwrap();
+        fs::write(
+            &m,
+            format!(r#"{{"name":"{HOST_NAME}","path":"/usr/bin/other"}}"#),
+        )
+        .unwrap();
+        uninstall(home.path()).unwrap();
+        assert!(m.exists());
+    }
+
+    #[test]
+    fn status_is_outdated_when_a_manifest_differs_from_what_install_writes() {
+        let home = temp_home(&[".config/chromium", ".mozilla"]);
+        install(home.path(), &stub(home.path(), "1.0.0")).unwrap();
+        let m = manifest(home.path(), ".config/chromium/NativeMessagingHosts");
+        let text = fs::read_to_string(&m).unwrap();
+        fs::write(&m, text.replace("hnhcocffihjhpjbbimhpfipdafcbaebe", "aaaa")).unwrap();
+        let f = manifest(home.path(), ".mozilla/native-messaging-hosts");
+        let text = fs::read_to_string(&f).unwrap();
+        fs::write(
+            &f,
+            text.replace("worklens-browser-host-firefox", "elsewhere"),
+        )
+        .unwrap();
+        let s = status(home.path(), "1.0.0");
+        for l in &s {
+            assert!(l.state.starts_with("outdated (manifest differs"), "{s:?}");
+        }
     }
 }
