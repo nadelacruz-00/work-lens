@@ -330,8 +330,8 @@ pub fn approved(store: &Store) -> Result<Vec<BrowserProfile>, PairingError> {
 }
 
 /// One focus or blur message from an extension profile, as S6 receives it
-/// from the IPC listener. `Debug` hides the token and the URL's query,
-/// fragment and userinfo.
+/// from the IPC listener. `Debug` hides the token, the title (only its
+/// length) and the URL's query, fragment and userinfo.
 #[derive(Clone)]
 pub struct ExtensionMessage {
     /// The connection's `hostHello.browser`; `None` when it sent none.
@@ -353,7 +353,7 @@ impl fmt::Debug for ExtensionMessage {
             .field("token", &self.token)
             .field("kind", &self.kind)
             .field("url", &clean_url(self.url.as_deref()))
-            .field("title", &self.title)
+            .field("title_len", &self.title.as_ref().map(String::len))
             .field("ts_ms", &self.ts_ms)
             .finish()
     }
@@ -605,8 +605,10 @@ mod tests {
         ] {
             assert!(!out.contains(TOKEN), "{out}");
             assert!(!out.contains("secret=q"), "{out}");
+            assert!(!out.contains("Design doc"), "title shown: {out}");
         }
         assert!(format!("{m:?}").contains("https://docs.example/d/1"));
+        assert!(format!("{m:?}").contains("title_len: Some(10)"));
     }
 
     #[test]
