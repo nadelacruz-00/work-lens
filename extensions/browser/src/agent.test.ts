@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createAgent, HOST_NAME, type Agent } from "./agent";
-import { FakeBrowser, WORK_TOKEN, workStore } from "./testing/fake-browser";
+import { FakeBrowser, HOST_HELLO, WORK_TOKEN, workStore } from "./testing/fake-browser";
 
 const T0 = 1_760_000_000_000;
 
@@ -18,7 +18,7 @@ function start(store: Record<string, unknown> = workStore()): void {
   fake.store = store;
   logs = [];
   const log = (...args: unknown[]) => logs.push(args);
-  agent = createAgent(fake, { log: { warn: log, info: log } });
+  agent = createAgent(fake, { log: { warn: log } });
 }
 
 /** One focused normal window (1) with an active work tab (11) and a background tab (12). */
@@ -200,6 +200,7 @@ describe("the native port", () => {
   });
 
   it("doubles the backoff on each failed attempt up to 30 s, and resets after the host's hello", async () => {
+    fake.autoReply = false;
     start();
     await settle();
     const delays: number[] = [];
@@ -215,7 +216,7 @@ describe("the native port", () => {
     }
     expect(delays).toEqual([1000, 2000, 4000, 8000, 16000, 30000, 30000]);
 
-    fake.port.reply({ type: "hello", hostVersion: "0.1.0", protocol: 1 });
+    fake.port.reply(HOST_HELLO);
     fake.port.hostDisconnect();
     await vi.advanceTimersByTimeAsync(1000);
     expect(fake.connectCalls).toHaveLength(9);
@@ -274,6 +275,7 @@ describe("the native port", () => {
   });
 
   it("drops a host that speaks another protocol and retries later", async () => {
+    fake.autoReply = false;
     start();
     await settle();
     const first = fake.port;
@@ -283,6 +285,111 @@ describe("the native port", () => {
     await vi.advanceTimersByTimeAsync(1000);
     expect(fake.connectCalls).toHaveLength(2);
     expect(logs.flat().join(" ")).toMatch(/protocol/);
+  });
+});
+
+describe("the last focus state", () => {
+  const FOCUS_W1 = { type: "focus", profile: "Work", token: WORK_TOKEN, url: "https://jira.test/browse/W-1?q=secret", title: "W-1 Jira", ts: T0 };
+  const HELLO = { type: "hello", profile: "Work", token: WORK_TOKEN, extVersion: "0.1.0" };
+
+  it("is not posted before the host answers hello", async () => {
+    oneWindow();
+    fake.autoReply = false;
+    start();
+    await settle();
+    fake.focusWindow(1);
+    await settle();
+    expect(fake.port.posted).toEqual([HELLO]);
+    fake.port.reply(HOST_HELLO);
+    await settle();
+    expect(fake.port.posted).toEqual([HELLO, FOCUS_W1]);
+  });
+
+  it("survives a reconnect whose port dies before the host answers, and reaches the next one", async () => {
+    oneWindow();
+    fake.autoReply = false;
+    start();
+    await settle();
+    fake.port.reply(HOST_HELLO);
+    fake.port.hostDisconnect();
+    fake.focusWindow(1);
+    await settle();
+    await vi.advanceTimersByTimeAsync(1000);
+    await settle();
+    expect(fake.connectCalls).toHaveLength(2);
+    fake.port.hostDisconnect("Native host has exited.");
+    await vi.advanceTimersByTimeAsync(2000);
+    await settle();
+    expect(fake.connectCalls).toHaveLength(3);
+    fake.port.reply(HOST_HELLO);
+    await settle();
+    expect(fake.port.posted).toEqual([HELLO, FOCUS_W1]);
+  });
+
+  it("is re-sent after every answered hello, so a restarted host learns the current state", async () => {
+    oneWindow();
+    start();
+    await settle();
+    fake.focusWindow(1);
+    await settle();
+    expect(fake.port.posted).toEqual([HELLO, FOCUS_W1]);
+    fake.port.hostDisconnect();
+    await vi.advanceTimersByTimeAsync(1000);
+    await settle();
+    expect(fake.connectCalls).toHaveLength(2);
+    expect(fake.port.posted).toEqual([HELLO, FOCUS_W1]);
+  });
+
+  it("is re-sent under the current profile name after a rename", async () => {
+    oneWindow();
+    start();
+    await settle();
+    fake.focusWindow(1);
+    await settle();
+    await fake.storage.local.set({ profile: "Client A" });
+    fake.port.hostDisconnect();
+    await vi.advanceTimersByTimeAsync(1000);
+    await settle();
+    expect(fake.port.posted).toMatchObject([
+      { type: "hello", profile: "Client A" },
+      { type: "focus", profile: "Client A", ts: T0 },
+    ]);
+  });
+
+  it("is kept when postMessage throws on a port that looked live, and delivered after reconnecting", async () => {
+    oneWindow();
+    start();
+    await settle();
+    const first = fake.port;
+    first.disconnected = true; // died without onDisconnect yet: postMessage throws
+    fake.focusWindow(1);
+    await settle();
+    await vi.advanceTimersByTimeAsync(1000);
+    await settle();
+    expect(fake.connectCalls).toHaveLength(2);
+    expect(fake.port).not.toBe(first);
+    expect(fake.port.posted).toEqual([HELLO, FOCUS_W1]);
+  });
+});
+
+describe("unreadable windows and tabs", () => {
+  it("reports blur when the newly focused window cannot be read (e.g. devtools)", async () => {
+    oneWindow();
+    start();
+    await settle();
+    fake.windows.onFocusChanged.fire(99);
+    await settle();
+    expect(fake.events).toEqual([{ type: "blur", profile: "Work", token: WORK_TOKEN, ts: T0 }]);
+  });
+
+  it("reports blur when the activated tab of the focused window cannot be read", async () => {
+    oneWindow();
+    fake.winList[0]!.focused = true;
+    start();
+    await settle();
+    fake.tabs.onActivated.fire({ tabId: 404, windowId: 1 });
+    await settle();
+    expect(fake.events).toEqual([{ type: "blur", profile: "Work", token: WORK_TOKEN, ts: T0 }]);
   });
 });
 

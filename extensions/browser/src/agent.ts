@@ -4,11 +4,16 @@
 // * Nothing is sent, and no native port is opened, until the options page
 //   has named the profile and marked it work (settings.isActive).
 // * Private (incognito) windows and tabs are never reported; focusing one
-//   reports `blur`.
+//   reports `blur`, as does focusing a window that cannot be read
+//   (devtools).
 // * MV3 service workers sleep, so the port is opened lazily: on start (the
 //   worker woke), on runtime.onStartup/onInstalled and on any event. Each
 //   connect says `hello`. A disconnect reconnects after 1 s, doubling to
 //   30 s; the host's `hello` reply resets the delay.
+// * The last focus/blur state is remembered. Events are posted only once
+//   the host has answered `hello` on the open port, and after every such
+//   answer the last state is posted again (under the current profile
+//   name), so a reconnect or a restarted host never loses the final state.
 // * Events are handled one at a time in arrival order; the timestamp is
 //   taken when the event arrives.
 // * URLs, titles and the token are never logged.
@@ -24,7 +29,6 @@ export const MAX_BACKOFF_MS = 30_000;
 
 export interface Logger {
   warn(...args: unknown[]): void;
-  info(...args: unknown[]): void;
 }
 
 export interface AgentOptions {
@@ -37,10 +41,8 @@ export interface Agent {
   settled(): Promise<void>;
 }
 
-type Identity = { profile: string; token: string };
-type Outgoing =
-  | ({ type: "focus"; url: string | null; title: string | null; ts: number } & Identity)
-  | ({ type: "blur"; ts: number } & Identity);
+/** A focus state, without the profile identity (added when posted). */
+type State = { type: "focus"; url: string | null; title: string | null; ts: number } | { type: "blur"; ts: number };
 
 function errorName(err: unknown): string {
   return err instanceof Error ? err.name : typeof err;
@@ -52,10 +54,12 @@ export function createAgent(api: ExtensionApi, opts: AgentOptions = {}): Agent {
 
   let settings: Settings | null = null;
   let port: Port | null = null;
+  /** The open port's host has answered `hello`. */
+  let ready = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let backoff = MIN_BACKOFF_MS;
-  /** The latest event that arrived while no port was open. */
-  let pending: Outgoing | null = null;
+  /** The latest focus/blur state, re-sent after every answered hello. */
+  let last: State | null = null;
   let queue: Promise<void> = Promise.resolve();
 
   function enqueue(task: () => Promise<void> | void): void {
@@ -70,8 +74,11 @@ export function createAgent(api: ExtensionApi, opts: AgentOptions = {}): Agent {
     return settings;
   }
 
-  function identity(s: Settings & { token: string }): Identity {
-    return { profile: s.profile, token: s.token };
+  function message(s: Settings & { token: string }, state: State): Record<string, unknown> {
+    const id = { profile: s.profile, token: s.token };
+    return state.type === "focus"
+      ? { type: "focus", ...id, url: state.url, title: state.title, ts: state.ts }
+      : { type: "blur", ...id, ts: state.ts };
   }
 
   // ---- native port -------------------------------------------------------
@@ -98,31 +105,29 @@ export function createAgent(api: ExtensionApi, opts: AgentOptions = {}): Agent {
       return;
     }
     port = p;
+    ready = false;
     p.onMessage.addListener((msg) => onHostMessage(p, msg));
     p.onDisconnect.addListener(() => {
       if (port !== p) return;
       port = null;
+      ready = false;
       const reason = p.error?.message ?? api.runtime.lastError?.message ?? "unknown reason";
       log.warn("worklens: native host disconnected:", reason);
       scheduleReconnect();
     });
-    const hello = {
+    post(p, {
       type: "hello",
-      ...identity(settings),
+      profile: settings.profile,
+      token: settings.token,
       extVersion: api.runtime.getManifest().version,
-    };
-    if (!post(p, hello)) return;
-    if (pending) {
-      const msg = pending;
-      pending = null;
-      if (!post(p, msg)) pending = msg;
-    }
+    });
   }
 
   /** Forgets `p` (if it is the open port) and retries later. */
   function dropPort(p: Port): void {
     if (port !== p) return;
     port = null;
+    ready = false;
     try {
       p.disconnect();
     } catch {
@@ -141,10 +146,12 @@ export function createAgent(api: ExtensionApi, opts: AgentOptions = {}): Agent {
     }, delay);
   }
 
+  /** The profile stopped being an active work profile: stop everything. */
   function closePort(): void {
     if (timer) clearTimeout(timer);
     timer = null;
-    pending = null;
+    last = null;
+    ready = false;
     backoff = MIN_BACKOFF_MS;
     const p = port;
     port = null;
@@ -156,34 +163,39 @@ export function createAgent(api: ExtensionApi, opts: AgentOptions = {}): Agent {
   }
 
   function onHostMessage(p: Port, msg: unknown): void {
+    if (port !== p) return;
     if (typeof msg !== "object" || msg === null || (msg as { type?: unknown }).type !== "hello") return;
     const protocol = (msg as { protocol?: unknown }).protocol;
-    if (protocol === PROTOCOL) {
-      backoff = MIN_BACKOFF_MS;
+    if (protocol !== PROTOCOL) {
+      log.warn("worklens: native host speaks protocol", protocol, "but this extension speaks", PROTOCOL);
+      dropPort(p);
       return;
     }
-    log.warn("worklens: native host speaks protocol", protocol, "but this extension speaks", PROTOCOL);
-    dropPort(p);
+    ready = true;
+    backoff = MIN_BACKOFF_MS;
+    if (last && isActive(settings)) post(p, message(settings, last));
   }
 
-  function send(msg: Outgoing): void {
+  function send(state: State): void {
+    last = state;
     if (!port) {
-      pending = msg;
       connect();
       return;
     }
-    if (!post(port, msg)) pending = msg;
+    if (ready && isActive(settings)) post(port, message(settings, state));
   }
 
   // ---- events ------------------------------------------------------------
 
+  const blur = (ts: number): State => ({ type: "blur", ts });
+
   /** `focus` for a normal tab, `blur` for a private window or tab. */
-  function report(s: Settings & { token: string }, win: Window, tab: Tab | undefined, ts: number): void {
+  function report(win: Window, tab: Tab | undefined, ts: number): void {
     if (win.incognito || !tab || tab.incognito) {
-      send({ type: "blur", ...identity(s), ts });
+      send(blur(ts));
       return;
     }
-    send({ type: "focus", ...identity(s), url: tab.url ?? null, title: tab.title ?? null, ts });
+    send({ type: "focus", url: tab.url ?? null, title: tab.title ?? null, ts });
   }
 
   async function activeTab(windowId: number): Promise<Tab | undefined> {
@@ -192,42 +204,54 @@ export function createAgent(api: ExtensionApi, opts: AgentOptions = {}): Agent {
   }
 
   async function onWindowFocus(windowId: number, ts: number): Promise<void> {
-    const s = await current();
-    if (!isActive(s)) return;
+    if (!isActive(await current())) return;
     if (windowId === api.windows.WINDOW_ID_NONE) {
-      send({ type: "blur", ...identity(s), ts });
+      send(blur(ts));
       return;
     }
-    const win = await api.windows.get(windowId);
-    report(s, win, await activeTab(windowId), ts);
+    let win: Window;
+    let tab: Tab | undefined;
+    try {
+      win = await api.windows.get(windowId);
+      tab = await activeTab(windowId);
+    } catch {
+      // A focused window we cannot read (devtools, closed meanwhile).
+      send(blur(ts));
+      return;
+    }
+    report(win, tab, ts);
   }
 
   async function onTabActivated(tabId: number, windowId: number, ts: number): Promise<void> {
-    const s = await current();
-    if (!isActive(s)) return;
+    if (!isActive(await current())) return;
     const win = await api.windows.get(windowId);
     if (!win.focused) return;
-    report(s, win, await api.tabs.get(tabId), ts);
+    let tab: Tab;
+    try {
+      tab = await api.tabs.get(tabId);
+    } catch {
+      send(blur(ts));
+      return;
+    }
+    report(win, tab, ts);
   }
 
   async function onTabUpdated(tab: Tab, ts: number): Promise<void> {
-    const s = await current();
-    if (!isActive(s) || !tab.active || tab.incognito) return;
+    if (!isActive(await current()) || !tab.active || tab.incognito) return;
     const win = await api.windows.get(tab.windowId);
     if (!win.focused || win.incognito) return;
-    report(s, win, tab, ts);
+    report(win, tab, ts);
   }
 
   /** The focused window's active tab, or `blur` when the browser is not focused. */
   async function reportCurrent(ts: number): Promise<void> {
-    const s = await current();
-    if (!isActive(s)) return;
+    if (!isActive(await current())) return;
     const win = await api.windows.getLastFocused();
     if (!win.focused || win.id === undefined) {
-      send({ type: "blur", ...identity(s), ts });
+      send(blur(ts));
       return;
     }
-    report(s, win, await activeTab(win.id), ts);
+    report(win, await activeTab(win.id), ts);
   }
 
   async function connectIfActive(): Promise<void> {

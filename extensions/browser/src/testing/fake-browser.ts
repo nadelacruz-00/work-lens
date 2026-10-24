@@ -28,13 +28,18 @@ export class FakePort {
   onMessage = new FakeEvent<(msg: unknown) => void>();
   onDisconnect = new FakeEvent<(port: FakePort) => void>();
 
-  constructor(name: string) {
+  private onPost: (port: FakePort, msg: Record<string, unknown>) => void;
+
+  constructor(name: string, onPost: (port: FakePort, msg: Record<string, unknown>) => void = () => {}) {
     this.name = name;
+    this.onPost = onPost;
   }
   postMessage(msg: unknown): void {
     if (this.disconnected) throw new Error("Attempting to use a disconnected port object");
     // Structured clone, like the real port.
-    this.posted.push(JSON.parse(JSON.stringify(msg)));
+    const copy = JSON.parse(JSON.stringify(msg));
+    this.posted.push(copy);
+    this.onPost(this, copy);
   }
   disconnect(): void {
     this.disconnected = true;
@@ -75,11 +80,18 @@ export class FakeBrowser {
   tabList: FakeTab[] = [];
   optionsOpened = 0;
   version = "0.1.0";
+  /** The fake host answers each `hello` (asynchronously, like a real host). */
+  autoReply = true;
 
   runtime = {
     connectNative: (name: string): FakePort => {
       this.connectCalls.push(name);
-      const port = new FakePort(name);
+      const port = new FakePort(name, (p, msg) => {
+        if (!this.autoReply || msg.type !== "hello") return;
+        queueMicrotask(() => {
+          if (!p.disconnected) p.reply(HOST_HELLO);
+        });
+      });
       this.ports.push(port);
       return port;
     },
@@ -179,6 +191,9 @@ export class FakeBrowser {
 }
 
 export const WORK_TOKEN = "ab".repeat(32);
+
+/** The WorkLens host's answer to `hello`. */
+export const HOST_HELLO = { type: "hello", hostVersion: "0.1.0", protocol: 1 };
 
 /** Storage of a profile named "Work" marked as work, with a token. */
 export function workStore(): Record<string, unknown> {
