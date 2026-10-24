@@ -11,19 +11,28 @@
 //!   Privacy & Browser Rules view lists it ([`pending`]) with Approve and
 //!   Ignore. Its events are never stored.
 //! * [`approve`]: from then on its events are stored and count as work for
-//!   the capture gate. [`rename`] changes the allow-list name and keeps the
-//!   token and the approval.
-//! * [`ignore`]: hidden from [`pending`]; its events are still dropped.
+//!   the capture gate. A profile whose bound browser is empty or unmapped
+//!   cannot be approved ([`PairingError::UnsupportedBrowser`]).
+//! * [`rename`] (ruling S12, spec 407) drops the token: the row is deleted,
+//!   so the extension's next message asks to pair again under the name it
+//!   then sends and must be approved again.
+//! * [`ignore`]: hidden from [`pending`] (listed by [`ignored`], and
+//!   [`approve`] still works); its events are still dropped.
 //! * [`revoke`] is final: later events with that token are
 //!   [`TokenStatus::Revoked`] and never stored. To pair again the extension
 //!   needs a new token.
 //!
-//! **Browser binding (ruling S2).** `browser_profiles.browser` is set at
-//! the first observation and never changes. [`admit`] gives an event the
-//! bound browser only when the browser reported now is of the same
-//! [`BrowserFamily`](crate::rules::browser_title::BrowserFamily); otherwise
-//! (another family, unknown or unmapped browser) the event's `browser` is
-//! `None` and it cannot authorise any window (fail closed).
+//! **Browser binding (rulings S2, S9).** `browser_profiles.browser` is set
+//! at the first observation (cut to [`MAX_BROWSER_BYTES`]) and never
+//! changes. [`admit`] gives an event the bound browser only when the browser
+//! reported now is of the same
+//! [`BrowserFamily`](crate::rules::browser_title::BrowserFamily) (every
+//! browser is its own); otherwise (another family, unknown or unmapped
+//! browser) the event's `browser` is `None` and it cannot authorise any
+//! window (fail closed).
+//!
+//! The profile name is checked (trimmed, non-empty, cut to
+//! [`MAX_PROFILE_NAME_BYTES`]) only when a token is first inserted.
 //!
 //! # For S6 (feeding the session)
 //!
@@ -36,8 +45,10 @@
 //! (refresh the "Profiles asking to pair" list), an ignored or revoked one
 //! as `None`. A message whose token or profile is missing or malformed is
 //! dropped by S6 (the extension sends nothing until it is named as work).
-//! The Privacy view calls `Session::{pending_profiles, approved_profiles,
-//! approve_profile, ignore_profile, revoke_profile, rename_profile}`.
+//! The Privacy view calls `Session::{pending_profiles, ignored_profiles,
+//! approved_profiles, approve_profile, ignore_profile, revoke_profile,
+//! rename_profile}`. Revoke and rename also end the profile's open browser
+//! row at that instant and drop its events from the gate.
 
 use std::fmt;
 
@@ -274,13 +285,15 @@ pub fn revoke(store: &Store, id: i64, at: Millis) -> Result<bool, PairingError> 
     Ok(n > 0)
 }
 
-/// Rename a profile in the allow-list; the token and the approval stay.
-/// Later events carry the new name. False when unknown or revoked.
-pub fn rename(store: &Store, id: i64, name: &str) -> Result<bool, PairingError> {
-    let name = clean_name(name)?;
+/// The Privacy view's Rename (ruling S12, spec 407): the app cannot rename
+/// the extension's profile, so it drops the token — the row is deleted, not
+/// revoked. The extension's next message (under the name it then sends,
+/// which the user sets in its options page) asks to pair again and must be
+/// approved again. False when unknown or revoked (a revoke stays final).
+pub fn rename(store: &Store, id: i64) -> Result<bool, PairingError> {
     let n = store.conn().execute(
-        "UPDATE browser_profiles SET name = ?2 WHERE id = ?1 AND revoked_at IS NULL",
-        params![id, name],
+        "DELETE FROM browser_profiles WHERE id = ?1 AND revoked_at IS NULL",
+        params![id],
     )?;
     Ok(n > 0)
 }
@@ -645,25 +658,37 @@ mod tests {
     }
 
     #[test]
-    fn renaming_keeps_the_token_and_the_approval() {
+    fn renaming_drops_the_token_so_the_profile_must_pair_again() {
         let (store, mut log) = setup();
         observe(&store, "chromium", "Work", &token(TOKEN), NOW).unwrap();
         let id = only_pending(&store).id;
         approve(&store, id, NOW).unwrap();
-        assert!(rename(&store, id, "  Client A  ").unwrap());
-        assert!(matches!(
-            rename(&store, id, " "),
-            Err(PairingError::EmptyName)
-        ));
-        let (status, ev) = admit(&store, &focus(TOKEN, NOW), NOW).unwrap();
-        assert_eq!(status, TokenStatus::Approved);
-        assert!(ev.token_ok);
-        assert_eq!(ev.profile, "Client A", "events carry the allow-list name");
-        assert_eq!(approved(&store).unwrap()[0].name, "Client A");
-        assert!(matches!(
-            log.on_browser(&store, &ev).unwrap(),
-            BrowserOutcome::Stored { .. }
-        ));
+        assert!(rename(&store, id).unwrap());
+        assert_eq!(profile(&store, id).unwrap(), None, "the row is gone");
+        assert!(approved(&store).unwrap().is_empty());
+        // The extension's next message, under its new name, asks to pair.
+        let mut m = focus(TOKEN, NOW + 1);
+        m.profile = "Client A".into();
+        let (status, out) = ingest(&store, &mut log, &m);
+        assert_eq!(status, TokenStatus::Pending);
+        assert_eq!(
+            out,
+            BrowserOutcome::PairingRequest {
+                profile: "Client A".into()
+            }
+        );
+        assert_eq!(browser_rows(&store), 0);
+        let again = only_pending(&store);
+        assert_ne!(again.id, id);
+        assert_eq!((again.name.as_str(), again.first_seen), ("Client A", NOW));
+        // A revoked or unknown profile cannot be renamed (a revoke stays final).
+        revoke(&store, again.id, NOW + 2).unwrap();
+        assert!(!rename(&store, again.id).unwrap());
+        assert!(!rename(&store, 999).unwrap());
+        assert_eq!(
+            observe(&store, "chromium", "Client A", &token(TOKEN), NOW + 3).unwrap(),
+            TokenStatus::Revoked
+        );
     }
 
     #[test]

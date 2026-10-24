@@ -97,15 +97,17 @@ struct ProfileKey {
 }
 
 impl ProfileKey {
-    fn of(ev: &BrowserEvent) -> Self {
+    fn new(browser: Option<&str>, name: &str) -> Self {
         Self {
-            browser: ev
-                .browser
-                .as_deref()
+            browser: browser
                 .map(|b| b.trim().to_ascii_lowercase())
                 .filter(|b| !b.is_empty()),
-            name: ev.profile.trim().to_owned(),
+            name: name.trim().to_owned(),
         }
+    }
+
+    fn of(ev: &BrowserEvent) -> Self {
+        Self::new(ev.browser.as_deref(), &ev.profile)
     }
 }
 
@@ -510,6 +512,16 @@ impl Gate {
             _ => return None,
         }
         Some(c.state.decision())
+    }
+
+    /// The profile (`browser`, `name`) was revoked or renamed: drop its
+    /// buffered events, so none can authorise a later focus, and its
+    /// entries in the revocable previous set. The current decision is
+    /// left alone.
+    pub fn forget_profile(&mut self, browser: &str, name: &str) {
+        let key = ProfileKey::new(Some(browser), name);
+        self.recent.retain(|r| r.profile != key);
+        self.previous.retain(|p| p.profile != key);
     }
 
     /// The session wrote `event_id` as the shell row of the current focus.
@@ -1872,6 +1884,29 @@ mod tests {
         ));
         h.browser(focus_ev(WORK, "Gmail", T0 + 80), T0 + 80);
         assert_eq!(h.expire(), NO_WORK);
+    }
+
+    #[test]
+    fn a_forgotten_profile_neither_authorises_nor_revokes() {
+        // A buffered pre-forget focus cannot authorise a window afterwards.
+        let mut h = H::new();
+        h.browser(focus_ev(WORK, "Docs", T0 - 50), T0 - 50);
+        h.browser(focus_ev("Other", "Mail", T0 - 40), T0 - 40);
+        h.gate.forget_profile("firefox", WORK);
+        h.shell(firefox("Docs", WORK_WIN, T0));
+        assert_eq!(h.expire(), NO_WORK);
+        // Another profile's buffered events still count.
+        h.shell(firefox("Mail", PERSONAL_WIN, T0 + 10));
+        assert_eq!(h.allows(PERSONAL_WIN), 1, "{:?}", h.decisions);
+
+        // An uncaptured allow that lost focus is no longer revocable by the
+        // forgotten profile: its entry left the previous set.
+        let mut h = H::new();
+        work_new_tab_allowed(&mut h, T0);
+        h.shell(firefox("Elsewhere", PERSONAL_WIN, T0 + 300));
+        h.gate.forget_profile(" FireFox ", WORK);
+        h.browser(blur_ev(WORK, T0 + 400), T0 + 400);
+        assert!(h.revoked_seen().is_empty(), "{:?}", h.revoked_seen());
     }
 
     #[test]

@@ -169,20 +169,73 @@ async fn revoked_and_ignored_profiles_are_dropped() {
 }
 
 #[tokio::test]
-async fn a_renamed_profile_keeps_its_approval_and_events_carry_the_new_name() {
+async fn a_renamed_profile_must_pair_again_under_its_new_name() {
     let h = harness();
     let id = paired(&h, "firefox", TOKEN).await;
-    assert!(h.session.rename_profile(id, "Client A").await.unwrap());
+    assert!(h.session.rename_profile(id).await.unwrap());
+    assert!(h.session.approved_profiles().await.unwrap().is_empty());
     h.session.start().await.unwrap();
     h.session.set_helper_connected(true).await.unwrap();
-    h.session
-        .on_extension(ext("firefox", TOKEN, BrowserKind::Focus, h.now()))
-        .await
-        .unwrap();
+    let mut msg = ext("firefox", TOKEN, BrowserKind::Focus, h.now());
+    msg.profile = "Client A".into();
+    let out = h.session.on_extension(msg).await.unwrap();
     assert_eq!(
-        h.text("SELECT profile FROM events WHERE source = 'browser'")
-            .await
-            .as_deref(),
-        Some("Client A")
+        out,
+        Some(BrowserOutcome::PairingRequest {
+            profile: "Client A".into()
+        })
     );
+    assert_eq!(browser_rows(&h).await, 0);
+    let pending = h.session.pending_profiles().await.unwrap();
+    assert_eq!(
+        pending.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+        ["Client A"]
+    );
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Drop {
+    Revoke,
+    Rename,
+}
+
+/// Revoke and rename, mid-recording, end the profile's open browser row at
+/// that instant and forget its buffered events: an earlier focus event can
+/// no longer authorise a window.
+#[tokio::test]
+async fn revoking_or_renaming_ends_the_open_row_and_forgets_buffered_events() {
+    for how in [Drop::Revoke, Drop::Rename] {
+        let h = harness();
+        let id = paired(&h, "firefox", TOKEN).await;
+        h.session.start().await.unwrap();
+        h.session.set_helper_connected(true).await.unwrap();
+        let e = h.now();
+        h.session
+            .on_extension(ext("firefox", TOKEN, BrowserKind::Focus, e))
+            .await
+            .unwrap();
+        h.advance(20).await;
+        let at = h.now();
+        let changed = match how {
+            Drop::Revoke => h.session.revoke_profile(id).await.unwrap(),
+            Drop::Rename => h.session.rename_profile(id).await.unwrap(),
+        };
+        assert!(changed, "{how:?}");
+        // The window the event named gains focus 20 ms later: within skew.
+        h.focus(firefox("Docs", 2, at)).await;
+        h.advance(1_000).await;
+        let rows = h.rows().await;
+        let browser = rows.iter().find(|r| r.source == "browser").unwrap();
+        assert_eq!(browser.ended_at, Some(at), "{how:?}: ended at the {how:?}");
+        let shell = h.shell_rows().await;
+        let row = shell.last().unwrap();
+        assert_eq!(
+            (row.hidden, row.hidden_reason.as_deref()),
+            (true, Some("no_work_signal")),
+            "{how:?}: the buffered event no longer authorises"
+        );
+        h.advance(2 * MIN).await;
+        assert_eq!(h.capturer.calls(), 0, "{how:?}");
+        h.assert_privacy().await;
+    }
 }

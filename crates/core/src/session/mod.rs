@@ -115,9 +115,12 @@
 //!   token, kind, url, title, ts) and call [`Session::on_extension`]; a
 //!   `PairingRequest` outcome means: refresh "Profiles asking to pair". The
 //!   Privacy view uses [`Session::pending_profiles`],
-//!   [`Session::approved_profiles`], [`Session::approve_profile`],
-//!   [`Session::ignore_profile`], [`Session::revoke_profile`] and
-//!   [`Session::rename_profile`]. See `crate::pairing`.
+//!   [`Session::ignored_profiles`], [`Session::approved_profiles`],
+//!   [`Session::approve_profile`] (its `UnsupportedBrowser` error is shown
+//!   to the user), [`Session::ignore_profile`], [`Session::revoke_profile`]
+//!   and [`Session::rename_profile`]. Rename drops the token (S12): the copy
+//!   should say to rename the profile in the extension, after which it asks
+//!   to pair again. See `crate::pairing`.
 //! * **Hide Windows:** [`Session::hide_app`] (with the local day) and
 //!   [`Session::unhide_app`]. Hiding is forward-only for what is already
 //!   summarised (pass-1 tasks are not rewritten): the picker copy says so.
@@ -681,18 +684,23 @@ impl Session {
     }
 
     /// Revoke a profile for good: its later events are dropped (the
-    /// extension needs a new token to pair again). Rows already stored
-    /// stay. False when unknown or already revoked.
+    /// extension needs a new token to pair again). Its open browser row ends
+    /// now and the gate forgets its events; rows already stored stay. False
+    /// when unknown or already revoked.
     pub async fn revoke_profile(&self, id: i64) -> Result<bool, SessionError> {
-        let st = self.shared.lock().await;
-        Ok(pairing::revoke(&st.storage.store, id, st.now())?)
+        let mut st = self.shared.lock().await;
+        let now = st.now();
+        st.drop_profile(id, |store| pairing::revoke(store, id, now))
     }
 
-    /// Rename a profile; its token and approval stay, later events carry
-    /// the new name. False when unknown or revoked.
-    pub async fn rename_profile(&self, id: i64, name: &str) -> Result<bool, SessionError> {
-        let st = self.shared.lock().await;
-        Ok(pairing::rename(&st.storage.store, id, name)?)
+    /// Rename (ruling S12): the profile's token is dropped (its row
+    /// deleted), so its next message asks to pair again under the name the
+    /// extension then sends and must be approved again. Its open browser
+    /// row ends now and the gate forgets its events. False when unknown or
+    /// revoked.
+    pub async fn rename_profile(&self, id: i64) -> Result<bool, SessionError> {
+        let mut st = self.shared.lock().await;
+        st.drop_profile(id, |store| pairing::rename(store, id))
     }
 
     /// A browser-extension event whose token the caller already checked.
@@ -835,6 +843,26 @@ fn new_frames(session_id: i64, deps: &SessionDeps) -> FrameStore {
 impl SessionState {
     fn now(&self) -> Millis {
         self.deps.clock.now_ms()
+    }
+
+    /// Revoke or rename profile `id` with `change`; when it changed, end the
+    /// profile's open browser rows now and drop its events from the gate.
+    fn drop_profile(
+        &mut self,
+        id: i64,
+        change: impl FnOnce(&Store) -> Result<bool, PairingError>,
+    ) -> Result<bool, SessionError> {
+        let Some(p) = pairing::profile(&self.storage.store, id)? else {
+            return Ok(false);
+        };
+        if !change(&self.storage.store)? {
+            return Ok(false);
+        }
+        let now = self.now();
+        self.log
+            .close_open_browser_profile(&self.storage.store, &p.browser, &p.name, now)?;
+        self.gate.forget_profile(&p.browser, &p.name);
+        Ok(true)
     }
 
     fn new_token(&mut self) -> u64 {

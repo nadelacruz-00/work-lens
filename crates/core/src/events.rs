@@ -484,6 +484,26 @@ impl EventLog {
         )?)
     }
 
+    /// Close the open browser rows of one profile — its (browser, name)
+    /// pair, as `on_browser` keys rows (S10) — at `at_ms` (never before
+    /// their start): the profile was revoked or renamed. Returns the rows
+    /// closed.
+    pub fn close_open_browser_profile(
+        &mut self,
+        store: &Store,
+        browser: &str,
+        profile: &str,
+        at_ms: Millis,
+    ) -> Result<usize, EventError> {
+        let browser = Some(browser.trim()).filter(|b| !b.is_empty());
+        Ok(store.conn().execute(
+            "UPDATE events SET ended_at = max(?1, started_at)
+             WHERE source = 'browser' AND profile = ?2 AND browser IS ?3
+               AND ended_at IS NULL",
+            params![at_ms, profile.trim(), browser],
+        )?)
+    }
+
     fn close_open_shell(&self, store: &Store, ts: Millis) -> Result<Option<i64>, EventError> {
         match self.open_shell_row(store)? {
             Some(o) => {
