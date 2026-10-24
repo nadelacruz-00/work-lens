@@ -36,7 +36,11 @@ enum Action {
         force: bool,
     },
     /// Print `installed | missing | outdated (host <v> != app <v>)` per browser.
-    Status,
+    Status {
+        /// One JSON object with stable field names (for the app).
+        #[arg(long)]
+        json: bool,
+    },
     /// Remove only the files `install` wrote.
     Uninstall,
 }
@@ -101,7 +105,14 @@ const BIN_DIR: &str = ".local/bin";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusLine {
     pub family: &'static str,
+    /// For people: `installed`, `missing`, `outdated (...)`.
     pub state: String,
+    /// For `status --json`: `installed`, `missing` or `outdated`.
+    pub code: &'static str,
+    /// For `status --json`, when outdated: `hostVersion` (the installed host
+    /// is another version than the app) or `manifest` (the manifest differs
+    /// from what install writes).
+    pub reason: Option<&'static str>,
 }
 
 fn bin_dir(home: &Path) -> PathBuf {
@@ -280,7 +291,34 @@ fn host_version(home: &Path) -> Option<String> {
 
 /// A line per detected browser, and per browser that still has our manifest.
 pub fn status(home: &Path, app_version: &str) -> Vec<StatusLine> {
+    status_lines(home, app_version, host_version(home).as_deref())
+}
+
+/// `status --json` (S6's Privacy view reads it): one object with stable
+/// field names, `{"appVersion", "hostVersion" (null when no runnable host
+/// is installed), "browsers": [{"family", "state", "reason"?}]}`, `state`
+/// one of `installed`, `missing`, `outdated`, and `reason` (outdated only)
+/// `hostVersion` or `manifest`.
+pub fn status_json(home: &Path, app_version: &str) -> serde_json::Value {
     let host = host_version(home);
+    let browsers: Vec<serde_json::Value> = status_lines(home, app_version, host.as_deref())
+        .into_iter()
+        .map(|l| {
+            let mut b = serde_json::json!({ "family": l.family, "state": l.code });
+            if let Some(reason) = l.reason {
+                b["reason"] = reason.into();
+            }
+            b
+        })
+        .collect();
+    serde_json::json!({
+        "appVersion": app_version,
+        "hostVersion": host,
+        "browsers": browsers,
+    })
+}
+
+fn status_lines(home: &Path, app_version: &str, host: Option<&str>) -> Vec<StatusLine> {
     BROWSERS
         .iter()
         .filter(|b| home.join(b.config_dir).is_dir() || manifest_path(home, b).exists())
@@ -290,17 +328,25 @@ pub fn status(home: &Path, app_version: &str) -> Vec<StatusLine> {
             let current = on_disk
                 .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
                 .is_some_and(|v| manifest_value(home, b).is_ok_and(|want| v == want));
-            let state = match (&host, present) {
-                (Some(h), true) if h != app_version => {
-                    format!("outdated (host {h} != app {app_version})")
-                }
-                (Some(_), true) if !current => "outdated (manifest differs)".to_owned(),
-                (Some(_), true) => "installed".to_owned(),
-                _ => "missing".to_owned(),
+            let (state, code, reason) = match (host, present) {
+                (Some(h), true) if h != app_version => (
+                    format!("outdated (host {h} != app {app_version})"),
+                    "outdated",
+                    Some("hostVersion"),
+                ),
+                (Some(_), true) if !current => (
+                    "outdated (manifest differs)".to_owned(),
+                    "outdated",
+                    Some("manifest"),
+                ),
+                (Some(_), true) => ("installed".to_owned(), "installed", None),
+                _ => ("missing".to_owned(), "missing", None),
             };
             StatusLine {
                 family: b.family,
                 state,
+                code,
+                reason,
             }
         })
         .collect()
@@ -404,7 +450,10 @@ pub fn run(args: BrowserHelper) -> Result<(), Failure> {
                 println!("{family}: installed");
             }
         }
-        Action::Status => {
+        Action::Status { json: true } => {
+            println!("{}", status_json(&home, env!("CARGO_PKG_VERSION")));
+        }
+        Action::Status { json: false } => {
             for line in status(&home, env!("CARGO_PKG_VERSION")) {
                 println!("{}: {}", line.family, line.state);
             }
@@ -530,6 +579,60 @@ mod tests {
         .unwrap();
         assert_eq!(EXTENSION_ID.trim(), file.trim());
         assert_eq!(EXTENSION_ID.trim().len(), 32);
+    }
+
+    /// The extension's copies of the host name and the Firefox-family id.
+    #[test]
+    fn host_name_and_gecko_id_match_the_extension() {
+        let protocol: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../extensions/browser/protocol.json"))
+                .unwrap();
+        assert_eq!(protocol["hostName"], HOST_NAME);
+        let firefox: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../extensions/browser/manifest.firefox.json"
+        ))
+        .unwrap();
+        assert_eq!(
+            firefox["browser_specific_settings"]["gecko"]["id"],
+            GECKO_ID
+        );
+    }
+
+    #[test]
+    fn status_json_has_stable_fields_for_every_state() {
+        let home = temp_home(&[".config/chromium", ".mozilla"]);
+        assert_eq!(
+            status_json(home.path(), "1.0.0"),
+            serde_json::json!({
+                "appVersion": "1.0.0",
+                "hostVersion": null,
+                "browsers": [
+                    {"family": "chromium", "state": "missing"},
+                    {"family": "firefox", "state": "missing"},
+                ]
+            })
+        );
+        install(home.path(), &stub(home.path(), "1.0.0"), false).unwrap();
+        assert_eq!(
+            status_json(home.path(), "1.0.0")["browsers"],
+            serde_json::json!([
+                {"family": "chromium", "state": "installed"},
+                {"family": "firefox", "state": "installed"},
+            ])
+        );
+        let old = status_json(home.path(), "2.0.0");
+        assert_eq!(old["hostVersion"], "1.0.0");
+        assert_eq!(
+            old["browsers"][0],
+            serde_json::json!({"family": "chromium", "state": "outdated", "reason": "hostVersion"})
+        );
+        let f = manifest(home.path(), ".mozilla/native-messaging-hosts");
+        let text = fs::read_to_string(&f).unwrap();
+        fs::write(&f, text.replace(GECKO_ID, "someone@else")).unwrap();
+        assert_eq!(
+            status_json(home.path(), "1.0.0")["browsers"][1],
+            serde_json::json!({"family": "firefox", "state": "outdated", "reason": "manifest"})
+        );
     }
 
     #[test]

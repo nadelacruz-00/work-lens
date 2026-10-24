@@ -4,8 +4,14 @@
 use std::process::Command;
 
 fn run(home: &std::path::Path, action: &str) -> String {
+    run_args(home, &[action])
+}
+
+fn run_args(home: &std::path::Path, args: &[&str]) -> String {
     let out = Command::new(env!("CARGO_BIN_EXE_worklens"))
-        .args(["browser-helper", action, "--home"])
+        .arg("browser-helper")
+        .args(args)
+        .arg("--home")
         .arg(home)
         .output()
         .unwrap();
@@ -75,4 +81,32 @@ fn the_installed_wrapper_accepts_each_browsers_extra_arguments() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
+}
+
+#[test]
+fn status_json_is_one_machine_readable_object() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir(home.path().join(".zen")).unwrap();
+    let parse = |out: String| -> serde_json::Value {
+        assert_eq!(out.lines().count(), 1, "{out}");
+        serde_json::from_str(&out).unwrap()
+    };
+    let version = env!("CARGO_PKG_VERSION");
+    let before = parse(run_args(home.path(), &["status", "--json"]));
+    assert_eq!(
+        before,
+        serde_json::json!({
+            "appVersion": version,
+            "hostVersion": null,
+            "browsers": [{"family": "zen", "state": "missing"}]
+        })
+    );
+    run(home.path(), "install");
+    let after = parse(run_args(home.path(), &["status", "--json"]));
+    assert_eq!(after["hostVersion"], version);
+    assert_eq!(
+        after["browsers"],
+        serde_json::json!([{"family": "zen", "state": "installed"}])
+    );
+    run(home.path(), "uninstall");
 }
