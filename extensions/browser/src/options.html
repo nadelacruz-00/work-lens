@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>WorkLens</title>
+    <style>
+      :root { color-scheme: light dark; font: 15px/1.5 system-ui, sans-serif; }
+      body { max-width: 34rem; margin: 2rem auto; padding: 0 1rem; }
+      h1 { font-size: 1.3rem; }
+      label { display: block; margin: 1rem 0 0.25rem; }
+      input[type="text"] { width: 100%; padding: 0.4rem; box-sizing: border-box; font: inherit; }
+      .check { display: flex; gap: 0.5rem; align-items: center; }
+      button { margin-top: 1.25rem; padding: 0.4rem 1.2rem; font: inherit; }
+      .hint, #status { opacity: 0.8; }
+    </style>
+  </head>
+  <body>
+    <h1>WorkLens for this browser profile</h1>
+    <p class="hint">
+      WorkLens records screenshots of a browser window only while this profile shows a work tab. Nothing is sent
+      to the WorkLens app until you name this profile and mark it as your work profile; then approve it in the
+      app.
+    </p>
+    <form>
+      <label for="profile">Profile name</label>
+      <input id="profile" type="text" maxlength="64" autocomplete="off" placeholder="e.g. Work" />
+      <label class="check"><input id="work" type="checkbox" /> This is my work profile</label>
+      <button type="submit">Save</button>
+    </form>
+    <p id="status" role="status"></p>
+    <script src="options.js"></script>
+  </body>
+</html>
