@@ -27,6 +27,8 @@ use worklens_platform_linux_gnome::{BusTarget, GnomeConfig, GnomePlatform};
 
 use crate::import_v1::Failure;
 
+mod browser;
+
 #[derive(Debug, Args)]
 pub struct Probe {
     #[command(subcommand)]
@@ -37,6 +39,8 @@ pub struct Probe {
 enum Target {
     /// Capture through the WorkLens GNOME Shell extension and report timings.
     Gnome(Gnome),
+    /// Listen for browser extension events and report their latency.
+    Browser(browser::Browser),
 }
 
 #[derive(Debug, Args)]
@@ -122,7 +126,13 @@ fn fail(code: i32, message: impl std::fmt::Display) -> Failure {
 }
 
 pub fn run(args: Probe) -> Result<(), Failure> {
-    let Target::Gnome(args) = args.target;
+    match args.target {
+        Target::Gnome(args) => run_gnome(args),
+        Target::Browser(args) => browser::run(args),
+    }
+}
+
+fn run_gnome(args: Gnome) -> Result<(), Failure> {
     let out = resolve_out(args.out, std::env::var_os("XDG_RUNTIME_DIR"))?;
     let duration = match (args.duration_ms, args.minutes) {
         (Some(ms), _) => Duration::from_millis(ms),
