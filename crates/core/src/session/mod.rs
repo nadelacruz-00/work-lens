@@ -76,7 +76,7 @@ use crate::capture::frames::{
 };
 use crate::capture::policy::{
     BlockingExecutor, CaptureConfig, CaptureHost, CaptureParts, CapturePolicy, Capturer,
-    TokioBlocking,
+    PauseReason, TokioBlocking,
 };
 use crate::eod::drafts::StoredDraft;
 use crate::events::browser::{BrowserEvent, BrowserOutcome};
@@ -258,6 +258,8 @@ pub struct SessionStatus {
     pub paused_until_ms: Option<Millis>,
     /// Lock/idle/sleep auto-pause in effect (the phase is unchanged).
     pub away: Option<AwayReason>,
+    /// Capture pause reasons in effect (D10, R21; the phase is unchanged).
+    pub capture_paused: Vec<PauseReason>,
 }
 
 /// The `Store` and the `FrameStore` in one struct, so the capture policy's
@@ -298,6 +300,8 @@ pub struct SessionState {
     current_row: Option<i64>,
     /// Apps hidden after the fact (R20); their later focuses are hidden.
     hidden_apps: BTreeSet<String>,
+    /// Capture pause reasons (R21), re-applied to each new policy.
+    capture_paused: BTreeSet<PauseReason>,
     next_token: u64,
     deps: SessionDeps,
 }
@@ -338,6 +342,7 @@ impl Session {
             pending: None,
             current_row: None,
             hidden_apps: BTreeSet::new(),
+            capture_paused: BTreeSet::new(),
             next_token: 0,
             deps: deps.clone(),
         };
@@ -386,7 +391,63 @@ impl Session {
             session_id: st.session_id,
             paused_until_ms: st.paused_until,
             away: st.away,
+            capture_paused: st.policy.pause_reasons(),
         }
+    }
+
+    /// Pauses capture for `reason` (D10, R21): keystore locked, spending
+    /// cap, key missing or rejected. The phase does not change; the reason
+    /// holds across recordings until [`Self::resume_capture`].
+    pub async fn pause_capture(&self, reason: PauseReason) {
+        let mut st = self.shared.lock().await;
+        st.capture_paused.insert(reason);
+        st.policy.pause(reason);
+    }
+
+    /// Clears `reason` only. Clearing `keystore_locked` fetches the frame
+    /// key again (outside the lock) and hands it to the frame store.
+    pub async fn resume_capture(&self, reason: PauseReason) {
+        // The keystore is awaited before the lock is taken.
+        let key = match reason {
+            PauseReason::KeystoreLocked => Some(self.deps.keys.frame_key().await),
+            _ => None,
+        };
+        let mut st = self.shared.lock().await;
+        st.capture_paused.remove(&reason);
+        st.policy.resume(reason);
+        if let Some(key) = key {
+            tracing::info!(available = key.is_some(), "frame key refreshed");
+            st.storage.frames.set_frame_key(key);
+        }
+    }
+
+    /// App exit: closes the open rows, then spills every frame held in
+    /// memory (`FrameStore::spill_all_on_exit`) and ends the recording.
+    /// Returns the frames spilled.
+    pub async fn shutdown(&self) -> Result<usize, SessionError> {
+        // A key that became available since start encrypts the spill.
+        let key = self.deps.keys.frame_key().await;
+        let mut st = self.shared.lock().await;
+        if key.is_some() {
+            st.storage.frames.set_frame_key(key);
+        }
+        st.shutdown(&self.shared)
+    }
+
+    /// A manual task on `day` (see `EventLog::add_manual_task`); during a
+    /// recording it carries the session's id.
+    pub async fn add_manual_task(
+        &self,
+        title: &str,
+        minutes: u32,
+        day: &DayRange,
+        at: Millis,
+    ) -> Result<i64, SessionError> {
+        let mut st = self.shared.lock().await;
+        let st = &mut *st;
+        Ok(st
+            .log
+            .add_manual_task(&st.storage.store, title, minutes, day, at)?)
     }
 
     /// A window-focus change from the shell.
@@ -529,7 +590,11 @@ impl SessionState {
         self.storage.frames = frames;
         self.storage.capture_failing = false;
         self.policy = new_policy(&self.deps);
+        for reason in &self.capture_paused {
+            self.policy.pause(*reason);
+        }
         self.gate = Gate::new(self.deps.clock.clone());
+        self.log.set_session(Some(id));
         self.cancel_pending();
         self.current_row = None;
         self.away = None;
@@ -537,6 +602,33 @@ impl SessionState {
         self.phase = Phase::Recording;
         tracing::info!(session_id = id, "recording started");
         self.replay_focus(shared)
+    }
+
+    /// App exit, under the lock: no timer or capture left, open rows
+    /// closed, then every frame in memory spilled; the recording ends.
+    fn shutdown(&mut self, shared: &Shared) -> Result<usize, SessionError> {
+        let now = self.now();
+        self.set_pause_timer(None);
+        self.paused_until = None;
+        self.end_focus(shared)?;
+        self.log.close_open(&self.storage.store, now)?;
+        let spilled = self.storage.frames.spill_all_on_exit(&self.storage.store)?;
+        if let Some(id) = self.session_id.filter(|_| self.phase != Phase::Idle) {
+            self.storage.store.conn().execute(
+                "UPDATE sessions SET state = 'idle', pause_reason = NULL,
+                        ended_at = COALESCE(ended_at, ?2)
+                 WHERE id = ?1",
+                rusqlite::params![id, now],
+            )?;
+        }
+        self.phase = Phase::Idle;
+        self.away = None;
+        self.log.set_session(None);
+        tracing::info!(
+            frames = spilled,
+            "shut down: open rows closed, frames spilled"
+        );
+        Ok(spilled)
     }
 
     fn pause(&mut self, shared: &Shared, until_ms: Option<Millis>) -> Result<(), SessionError> {

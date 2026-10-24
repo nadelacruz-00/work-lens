@@ -21,6 +21,7 @@ async fn every_valid_transition_moves_the_phase_and_the_sessions_row() {
             session_id: None,
             paused_until_ms: None,
             away: None,
+            capture_paused: Vec::new(),
         }
     );
 
@@ -82,9 +83,10 @@ async fn every_valid_transition_moves_the_phase_and_the_sessions_row() {
 }
 
 #[tokio::test]
-async fn pause_or_stop_from_idle_is_rejected_and_logged() {
-    let logs = LogBuffer::default();
-    let _guard = logs.install();
+async fn pause_or_stop_from_idle_is_rejected() {
+    // That rejections are logged is checked in tests/session_log.rs, a
+    // binary of its own: a scoped subscriber races tracing's callsite
+    // cache when other tests run in parallel threads.
     let h = harness();
     let client = Arc::new(FakeLlmClient::new());
 
@@ -103,15 +105,6 @@ async fn pause_or_stop_from_idle_is_rejected_and_logged() {
     assert_eq!(h.phase().await, Phase::Idle);
     assert_eq!(h.i64("SELECT count(*) FROM sessions").await, 0);
     assert!(client.requests().is_empty());
-
-    let text = logs.text();
-    assert!(
-        text.contains("session command rejected")
-            && text.contains("command=\"pause\"")
-            && text.contains("command=\"stop_and_summarize\"")
-            && text.contains("from=\"idle\""),
-        "rejections are logged: {text}"
-    );
 
     // The other invalid commands.
     h.session.start().await.unwrap();

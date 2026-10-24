@@ -3,14 +3,12 @@
 //! real.
 
 use std::collections::VecDeque;
-use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex as StdMutex, OnceLock};
 
 use chrono::Utc;
 use image::{DynamicImage, Rgb, RgbImage};
 use tokio::sync::Semaphore;
-use tracing_subscriber::fmt::MakeWriter;
 
 use super::*;
 use crate::capture::CaptureError;
@@ -25,6 +23,7 @@ use crate::secret::Secret;
 use crate::time::{FakeClock, FakeTimer};
 
 mod e2e;
+mod lifecycle;
 mod recovery;
 mod state_machine;
 mod stop;
@@ -430,44 +429,5 @@ impl Harness {
             0,
             "privacy invariant"
         );
-    }
-}
-
-/// Captures log output (current thread) for the duration of a test.
-#[derive(Clone, Default)]
-struct LogBuffer(Arc<StdMutex<Vec<u8>>>);
-
-struct LogWriter(LogBuffer);
-
-impl Write for LogWriter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> MakeWriter<'a> for LogBuffer {
-    type Writer = LogWriter;
-    fn make_writer(&'a self) -> LogWriter {
-        LogWriter(self.clone())
-    }
-}
-
-impl LogBuffer {
-    fn install(&self) -> tracing::subscriber::DefaultGuard {
-        tracing::subscriber::set_default(
-            tracing_subscriber::fmt()
-                .without_time()
-                .with_ansi(false)
-                .with_writer(self.clone())
-                .finish(),
-        )
-    }
-
-    fn text(&self) -> String {
-        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
     }
 }

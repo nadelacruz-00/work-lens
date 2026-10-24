@@ -195,6 +195,9 @@ pub struct EventLog {
     clock: Arc<dyn Clock>,
     /// Window id of the open shell row; the schema has no column for it.
     open_window: Option<(i64, Option<u64>)>,
+    /// The recording session rows are written for (`events.session_id`),
+    /// set by the session (R21); `None` outside a recording.
+    session_id: Option<i64>,
 }
 
 impl EventLog {
@@ -202,7 +205,13 @@ impl EventLog {
         Self {
             clock,
             open_window: None,
+            session_id: None,
         }
+    }
+
+    /// Rows written from now on belong to `session_id` (R21).
+    pub fn set_session(&mut self, session_id: Option<i64>) {
+        self.session_id = session_id;
     }
 
     /// Apply a focus change: close the open shell event and open a new one,
@@ -286,9 +295,16 @@ impl EventLog {
             None => (None, f.ts_ms),
         };
         tx.execute(
-            "INSERT INTO events (source, app_id, title, started_at, hidden, hidden_reason)
-             VALUES ('shell', ?1, ?2, ?3, ?4, ?5)",
-            params![plan.app_id, plan.title, at, plan.hidden, plan.reason],
+            "INSERT INTO events (source, app_id, title, started_at, hidden, hidden_reason, session_id)
+             VALUES ('shell', ?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                plan.app_id,
+                plan.title,
+                at,
+                plan.hidden,
+                plan.reason,
+                self.session_id
+            ],
         )?;
         let event_id = tx.last_insert_rowid();
         tx.commit()?;
@@ -345,9 +361,9 @@ impl EventLog {
                 None => (None, ts_ms),
             };
             tx.execute(
-                "INSERT INTO events (source, started_at, afk, afk_reason)
-                 VALUES ('shell', ?1, 1, ?2)",
-                params![at, cause.as_str()],
+                "INSERT INTO events (source, started_at, afk, afk_reason, session_id)
+                 VALUES ('shell', ?1, 1, ?2, ?3)",
+                params![at, cause.as_str(), self.session_id],
             )?;
             let event_id = tx.last_insert_rowid();
             tx.commit()?;
@@ -419,8 +435,9 @@ impl EventLog {
         }
         let end = start + len;
         store.conn().execute(
-            "INSERT INTO events (source, title, started_at, ended_at) VALUES ('manual', ?1, ?2, ?3)",
-            params![title, start, end],
+            "INSERT INTO events (source, title, started_at, ended_at, session_id)
+             VALUES ('manual', ?1, ?2, ?3, ?4)",
+            params![title, start, end, self.session_id],
         )?;
         Ok(store.conn().last_insert_rowid())
     }

@@ -149,6 +149,7 @@ impl SessionState {
     /// summarizing → idle, whatever happened.
     fn end_stop(&mut self) {
         self.phase = Phase::Idle;
+        self.log.set_session(None);
         if let Err(e) = self.write_phase(Phase::Idle, None) {
             tracing::error!(error = %e, "sessions row not marked idle");
         }

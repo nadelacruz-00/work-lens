@@ -211,9 +211,9 @@ impl EventLog {
                 // Out of order: a point row.
                 let ended_at = (!in_order).then_some(ev.ts_ms);
                 tx.execute(
-                    "INSERT INTO events (source, profile, url, title, started_at, ended_at)
-                     VALUES ('browser', ?1, ?2, ?3, ?4, ?5)",
-                    params![profile, url, title, ev.ts_ms, ended_at],
+                    "INSERT INTO events (source, profile, url, title, started_at, ended_at, session_id)
+                     VALUES ('browser', ?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![profile, url, title, ev.ts_ms, ended_at, self.session_id],
                 )?;
                 let event_id = tx.last_insert_rowid();
                 tx.commit()?;
