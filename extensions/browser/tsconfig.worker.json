@@ -1,0 +1,7 @@
+{
+  "//": "Background (service worker / event page): no DOM, no Node.",
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": { "lib": ["ES2022", "WebWorker"], "types": [] },
+  "files": ["src/background.ts"],
+  "include": []
+}

@@ -1,19 +1,6 @@
 {
-  "compilerOptions": {
-    "target": "ES2022",
-    "lib": ["ES2022", "DOM", "DOM.Iterable"],
-    "module": "ESNext",
-    "moduleResolution": "bundler",
-    "strict": true,
-    "noUnusedLocals": true,
-    "noUnusedParameters": true,
-    "noFallthroughCasesInSwitch": true,
-    "noUncheckedIndexedAccess": true,
-    "skipLibCheck": true,
-    "isolatedModules": true,
-    "resolveJsonModule": true,
-    "allowJs": true,
-    "types": ["node"]
-  },
-  "include": ["src", "scripts", "vitest.config.ts"]
+  "//": "Tests, test fakes, scripts and the vitest config: Node types. Browser code is checked by tsconfig.worker.json and tsconfig.page.json.",
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": { "lib": ["ES2022", "DOM", "DOM.Iterable"], "types": ["node"], "allowJs": true },
+  "include": ["src/**/*.test.ts", "src/testing", "scripts", "vitest.config.ts"]
 }

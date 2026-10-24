@@ -7,7 +7,9 @@ set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$here"
 
-node_modules/.bin/tsc --noEmit
+node_modules/.bin/tsc -p tsconfig.worker.json
+node_modules/.bin/tsc -p tsconfig.page.json
+node_modules/.bin/tsc -p tsconfig.json
 node scripts/build.mjs
 node scripts/extension-id.mjs
 
