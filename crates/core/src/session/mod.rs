@@ -676,12 +676,18 @@ impl Session {
 
     /// Approve a profile asking to pair: its later events are stored and
     /// count as work for the gate. False when unknown, approved or revoked.
-    /// `PairingError::UnsupportedBrowser` or `PairingError::DuplicateName`
-    /// (another approved profile of that browser has the name: show "Rename
-    /// one of the profiles in its WorkLens extension options first").
+    /// `PairingError::UnsupportedBrowser` when its browser is not supported.
+    /// When an approved profile of the same browser has the same name (the
+    /// extension's Reset pairing gives the profile a new token), approving
+    /// supersedes it like a revoke: the old profile is revoked, its open
+    /// browser row ends now and the gate forgets its events.
     pub async fn approve_profile(&self, id: i64) -> Result<bool, SessionError> {
-        let st = self.shared.lock().await;
-        Ok(pairing::approve(&st.storage.store, id, st.now())?)
+        let mut st = self.shared.lock().await;
+        let now = st.now();
+        match pairing::superseded_by(&st.storage.store, id)? {
+            Some(old) => st.drop_profile(old, |store| pairing::approve(store, id, now)),
+            None => Ok(pairing::approve(&st.storage.store, id, now)?),
+        }
     }
 
     /// Ignore a profile asking to pair: it leaves the list; its events stay

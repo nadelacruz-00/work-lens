@@ -364,3 +364,86 @@ async fn a_host_connecting_rechecks_a_window_denied_as_helper_offline() {
     assert_eq!(h.shell_rows().await.len(), rows);
     h.assert_privacy().await;
 }
+
+/// Ruling (S5 follow-up): after Reset pairing the extension's new token asks
+/// to pair under the same name; approving it supersedes the old profile like
+/// a revoke: the old row is revoked, its open browser row ends at that
+/// instant, the gate forgets its events, and its token is refused after.
+#[tokio::test]
+async fn approving_a_reset_profile_supersedes_and_revokes_the_old_token() {
+    let h = harness();
+    let old = paired(&h, "firefox", TOKEN).await;
+    h.session.set_helper_connected(true).await.unwrap();
+    h.session.start().await.unwrap();
+    h.session
+        .on_extension(ext("firefox", TOKEN, BrowserKind::Focus, h.now()))
+        .await
+        .unwrap();
+    assert_eq!(browser_rows(&h).await, 1);
+    h.advance(50).await;
+    // The new token after Reset pairing: a pairing request.
+    let out = h
+        .session
+        .on_extension(ext("firefox", OTHER, BrowserKind::Focus, h.now()))
+        .await
+        .unwrap();
+    assert_eq!(
+        out,
+        Some(BrowserOutcome::PairingRequest {
+            profile: "Work".into()
+        })
+    );
+    let new = h.session.pending_profiles().await.unwrap()[0].id;
+    h.advance(20).await;
+    let at = h.now();
+    assert!(h.session.approve_profile(new).await.unwrap());
+    let approved = h.session.approved_profiles().await.unwrap();
+    assert_eq!(approved.iter().map(|p| p.id).collect::<Vec<_>>(), [new]);
+    let rows = h.rows().await;
+    let browser = rows.iter().find(|r| r.source == "browser").unwrap();
+    assert_eq!(
+        browser.ended_at,
+        Some(at),
+        "the old profile's row ends at the approve"
+    );
+    // The gate forgot the old token's event: a window focused now is not
+    // allowed by it.
+    h.focus(firefox("Docs", 2, at)).await;
+    h.advance(1_000).await;
+    let shell = h.shell_rows().await;
+    assert_eq!(
+        shell.last().map(|r| r.hidden_reason.as_deref()),
+        Some(Some("no_work_signal"))
+    );
+    // The old token is refused; the new one is stored and authorises.
+    let refused = h
+        .session
+        .on_extension(ext("firefox", TOKEN, BrowserKind::Focus, h.now()))
+        .await
+        .unwrap();
+    assert_eq!(refused, None);
+    assert_eq!(
+        browser_rows(&h).await,
+        1,
+        "nothing stored for the old token"
+    );
+    let _ = old;
+    h.focus(firefox("Docs", 3, h.now())).await;
+    h.advance(100).await;
+    let out = h
+        .session
+        .on_extension(ext("firefox", OTHER, BrowserKind::Focus, h.now()))
+        .await
+        .unwrap();
+    assert!(
+        matches!(out, Some(BrowserOutcome::Stored { for_gate: true, .. })),
+        "{out:?}"
+    );
+    h.advance(2_000).await;
+    let shell = h.shell_rows().await;
+    assert_eq!(
+        shell.last().map(|r| (r.hidden, r.hidden_reason.clone())),
+        Some((false, None))
+    );
+    h.assert_privacy().await;
+}

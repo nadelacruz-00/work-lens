@@ -12,9 +12,9 @@
 //!   Ignore. Its events are never stored.
 //! * [`approve`]: from then on its events are stored and count as work for
 //!   the capture gate. A profile whose bound browser is empty or unmapped
-//!   cannot be approved ([`PairingError::UnsupportedBrowser`]), nor one whose
-//!   browser and name an approved profile already has
-//!   ([`PairingError::DuplicateName`]).
+//!   cannot be approved ([`PairingError::UnsupportedBrowser`]). Approving a
+//!   profile whose browser and name an approved profile already has (after
+//!   the extension's Reset pairing) supersedes that one: it is revoked.
 //! * [`rename`] (ruling S12, spec 407) drops the token: the row is deleted,
 //!   so the extension's next message asks to pair again under the name it
 //!   then sends and must be approved again.
@@ -25,7 +25,8 @@
 //!   needs a new token: its options page has **Reset pairing** (S6 copy:
 //!   "To pair this profile again, open the WorkLens extension's options and
 //!   choose Reset pairing"), after which it asks to pair as a new pending
-//!   profile.
+//!   profile. Reset pairing on a profile that is still approved works the
+//!   same way: approving the new request supersedes (revokes) the old one.
 //!
 //! **Browser binding (rulings S2, S9).** `browser_profiles.browser` is set
 //! at the first observation (cut to [`MAX_BROWSER_BYTES`]) and never
@@ -141,12 +142,6 @@ pub enum PairingError {
     /// authorise a window: it cannot be approved.
     #[error("this profile's browser is not supported; it cannot be approved")]
     UnsupportedBrowser,
-    /// Another approved, unrevoked profile of the same browser already has
-    /// this name: the gate and the event log tell profiles apart by
-    /// (browser, name), so the two would merge. The Privacy view says so
-    /// (rename one of them in its extension options first).
-    #[error("a profile with this name is already approved for this browser")]
-    DuplicateName,
     #[error(transparent)]
     Store(#[from] StoreError),
 }
@@ -259,10 +254,14 @@ pub fn profile(store: &Store, id: i64) -> Result<Option<BrowserProfile>, Pairing
 
 /// Approve a pending or ignored profile. False when unknown, already
 /// approved or revoked; [`PairingError::UnsupportedBrowser`] when its bound
-/// browser is empty or has no family (it could never authorise a window);
-/// [`PairingError::DuplicateName`] when another approved profile of the same
-/// browser has the same name (the two would merge in the gate and the event
-/// log).
+/// browser is empty or has no family (it could never authorise a window).
+///
+/// Approving a profile whose browser and name an approved profile already
+/// has ([`superseded_by`]; e.g. after Reset pairing in the extension)
+/// supersedes it: the old row is revoked in the same transaction, so its
+/// token's events are refused from then on. `Session::approve_profile` also
+/// ends the old profile's open browser rows and drops its gate events (the
+/// revoke path).
 pub fn approve(store: &Store, id: i64, at: Millis) -> Result<bool, PairingError> {
     let Some(row) = profile(store, id)? else {
         return Ok(false);
@@ -273,26 +272,46 @@ pub fn approve(store: &Store, id: i64, at: Millis) -> Result<bool, PairingError>
     if browser_family(&row.browser).is_none() {
         return Err(PairingError::UnsupportedBrowser);
     }
-    // The gate's and the event log's profile key: browser (trimmed, any
-    // case) and name.
+    let old = superseded_by(store, id)?;
+    let tx = store.conn().unchecked_transaction()?;
+    if let Some(old) = old {
+        tx.execute(
+            "UPDATE browser_profiles SET revoked_at = ?2 WHERE id = ?1 AND revoked_at IS NULL",
+            params![old, at],
+        )?;
+        // Never the token or the name.
+        tracing::info!(profile_id = old, by = id, "browser profile superseded");
+    }
+    let n = tx.execute(
+        "UPDATE browser_profiles SET approved_at = ?2, ignored_at = NULL
+         WHERE id = ?1 AND approved_at IS NULL AND revoked_at IS NULL",
+        params![id, at],
+    )?;
+    tx.commit()?;
+    Ok(n > 0)
+}
+
+/// The approved profile that approving `id` would supersede: another
+/// approved, unrevoked profile with the same browser (trimmed, any case) and
+/// name, the gate's and the event log's profile key. `None` when there is
+/// none or `id` is not a pending or ignored profile.
+pub fn superseded_by(store: &Store, id: i64) -> Result<Option<i64>, PairingError> {
+    let Some(row) = profile(store, id)? else {
+        return Ok(None);
+    };
+    if !matches!(row.status, TokenStatus::Pending | TokenStatus::Ignored) {
+        return Ok(None);
+    }
     let key = |p: &BrowserProfile| {
         (
             p.browser.trim().to_ascii_lowercase(),
             p.name.trim().to_owned(),
         )
     };
-    if approved(store)?
-        .iter()
-        .any(|p| p.id != id && key(p) == key(&row))
-    {
-        return Err(PairingError::DuplicateName);
-    }
-    let n = store.conn().execute(
-        "UPDATE browser_profiles SET approved_at = ?2, ignored_at = NULL
-         WHERE id = ?1 AND approved_at IS NULL AND revoked_at IS NULL",
-        params![id, at],
-    )?;
-    Ok(n > 0)
+    Ok(approved(store)?
+        .into_iter()
+        .find(|p| p.id != id && key(p) == key(&row))
+        .map(|p| p.id))
 }
 
 /// Ignore a pending request: it leaves [`pending`]. False unless pending.
@@ -929,32 +948,42 @@ mod tests {
     }
 
     #[test]
-    fn a_second_profile_with_the_same_browser_and_name_cannot_be_approved() {
+    fn approving_a_same_named_profile_supersedes_the_approved_one() {
         const THIRD: &str = "1111111111111111111111111111111111111111111111111111111111111111";
         let (store, _) = setup();
         observe(&store, "firefox", "Work", &token(TOKEN), NOW).unwrap();
-        observe(&store, "firefox", "Work", &token(OTHER), NOW + 1).unwrap();
+        let old = only_pending(&store).id;
+        assert!(approve(&store, old, NOW).unwrap());
+        // Reset pairing in the extension: the same profile, a new token.
+        observe(&store, "Firefox ", "Work", &token(OTHER), NOW + 1).unwrap();
         observe(&store, "zen", "Work", &token(THIRD), NOW + 2).unwrap();
-        let ids: Vec<i64> = pending(&store).unwrap().iter().map(|p| p.id).collect();
-        assert!(approve(&store, ids[0], NOW).unwrap());
-        assert!(matches!(
-            approve(&store, ids[1], NOW),
-            Err(PairingError::DuplicateName)
-        ));
-        assert!(
-            PairingError::DuplicateName
-                .to_string()
-                .contains("already approved")
+        let pending_ids: Vec<i64> = pending(&store).unwrap().iter().map(|p| p.id).collect();
+        let (new, zen) = (pending_ids[0], pending_ids[1]);
+        assert_eq!(superseded_by(&store, new).unwrap(), Some(old));
+        assert_eq!(superseded_by(&store, zen).unwrap(), None, "another browser");
+        assert!(approve(&store, new, NOW + 3).unwrap());
+        assert_eq!(
+            profile(&store, old).unwrap().unwrap().status,
+            TokenStatus::Revoked
         );
         assert_eq!(
-            profile(&store, ids[1]).unwrap().unwrap().status,
-            TokenStatus::Pending
+            profile(&store, new).unwrap().unwrap().status,
+            TokenStatus::Approved
         );
-        // Another browser may use the same name.
-        assert!(approve(&store, ids[2], NOW).unwrap());
-        // Once the first is revoked, the name is free again.
-        assert!(revoke(&store, ids[0], NOW).unwrap());
-        assert!(approve(&store, ids[1], NOW).unwrap());
+        // The old token's events are refused from now on.
+        assert_eq!(
+            admit(&store, &focus(TOKEN, NOW + 4), NOW + 4).unwrap(),
+            Admission::Refused {
+                status: TokenStatus::Revoked
+            }
+        );
+        // Another browser may use the same name without superseding.
+        assert!(approve(&store, zen, NOW + 5).unwrap());
+        assert_eq!(
+            profile(&store, new).unwrap().unwrap().status,
+            TokenStatus::Approved
+        );
+        assert_eq!(approved(&store).unwrap().len(), 2);
     }
 
     #[test]
