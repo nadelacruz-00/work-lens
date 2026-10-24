@@ -14,7 +14,7 @@ use super::*;
 use crate::capture::CaptureError;
 use crate::capture::frames::OutgoingBatch;
 use crate::capture::policy::{CaptureTarget, CapturedImage, InlineBlocking};
-use crate::events::browser::BrowserKind;
+use crate::events::browser::{BrowserEvent, BrowserKind};
 use crate::llm::fake::FakeLlmClient;
 use crate::llm::timeline::TimelineEntry;
 use crate::llm::types::{LlmCompletion, LlmUsage};
@@ -24,6 +24,7 @@ use crate::time::{FakeClock, FakeTimer};
 
 mod e2e;
 mod lifecycle;
+mod pairing;
 mod recovery;
 mod spills;
 mod state_machine;

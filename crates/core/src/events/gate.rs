@@ -8,19 +8,16 @@
 //! window cannot ride an earlier work event.
 //!
 //! A profile is bound to its browser family (S5 ruling S2): an event
-//! authorises only a window whose app id is of the same
-//! [`BrowserFamily`](crate::rules::browser_title::BrowserFamily) as the
-//! event's `browser`; an event with no or an unmapped browser, or a window of
-//! an unmapped browser, never matches. A profile is identified by its browser
-//! and name, so same-named profiles of two browsers do not mask or revoke each
-//! other. Titles are compared with
-//! [`tab_title_matches`](crate::rules::browser_title::tab_title_matches),
+//! authorises only a window whose app id is of the same [`BrowserFamily`]
+//! as the event's `browser`; an event with no or an unmapped browser, or a
+//! window of an unmapped browser, never matches. A profile is identified by
+//! its browser and name, so same-named profiles of two browsers do not mask
+//! or revoke each other. Titles are compared with [`tab_title_matches`],
 //! which accepts Firefox's one extra profile segment (ruling S3).
 //!
-//! Non-browser windows are allowed
-//! unless hidden; hidden, classless and WorkLens's own windows are always
-//! denied, and no browser event can change the decision for a non-browser
-//! window (spec T2).
+//! Non-browser windows are allowed unless hidden; hidden, classless and
+//! WorkLens's own windows are always denied, and no browser event can
+//! change the decision for a non-browser window (spec T2).
 //!
 //! # Driving the gate (Task 4 `CapturePolicy`, Task 6 `Session`)
 //!
