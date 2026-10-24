@@ -6,7 +6,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use worklens_core::browser_protocol::write_native_frame;
-use worklens_platform::ipc::{BrowserEvent, HostMessage, IpcListener};
+use worklens_platform::ipc::{BrowserEvent, HostMessage, IpcEvent, IpcListener};
 
 /// Killed on drop so a failing test leaves no process behind.
 struct Host(Child);
@@ -35,7 +35,7 @@ fn send(host: &mut Host, json: &str) {
     write_native_frame(host.0.stdin.as_mut().unwrap(), json.as_bytes()).unwrap();
 }
 
-async fn next(inc: &mut worklens_platform::BoxStream<'static, HostMessage>) -> HostMessage {
+async fn event(inc: &mut worklens_platform::BoxStream<'static, IpcEvent>) -> IpcEvent {
     tokio::time::timeout(
         Duration::from_secs(15),
         std::future::poll_fn(|cx| inc.as_mut().poll_next(cx)),
@@ -43,6 +43,15 @@ async fn next(inc: &mut worklens_platform::BoxStream<'static, HostMessage>) -> H
     .await
     .expect("timed out")
     .expect("stream ended")
+}
+
+/// The next focus/blur, skipping connection events.
+async fn next(inc: &mut worklens_platform::BoxStream<'static, IpcEvent>) -> HostMessage {
+    loop {
+        if let IpcEvent::Message { message, .. } = event(inc).await {
+            return message;
+        }
+    }
 }
 
 #[tokio::test]

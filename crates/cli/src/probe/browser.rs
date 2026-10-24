@@ -14,7 +14,7 @@ use std::time::Duration;
 use clap::Args;
 use worklens_core::time::Clock;
 use worklens_platform::BoxStream;
-use worklens_platform::ipc::{BrowserEvent, HostMessage, IpcError, IpcListener};
+use worklens_platform::ipc::{BrowserEvent, HostMessage, IpcError, IpcEvent, IpcListener};
 
 use super::{fail, percentile};
 use crate::import_v1::Failure;
@@ -141,14 +141,14 @@ pub fn run(args: Browser) -> Result<(), Failure> {
     Ok(())
 }
 
-async fn next_message(stream: &mut BoxStream<'static, HostMessage>) -> Option<HostMessage> {
+async fn next_event(stream: &mut BoxStream<'static, IpcEvent>) -> Option<IpcEvent> {
     std::future::poll_fn(|cx| futures_core::Stream::poll_next(Pin::new(&mut *stream), cx)).await
 }
 
 /// Reads messages until `duration` passes or `interrupt` completes, writing a
 /// line per message to `out`. `now_ms` is the host clock.
 pub async fn collect(
-    mut incoming: BoxStream<'static, HostMessage>,
+    mut incoming: BoxStream<'static, IpcEvent>,
     now_ms: &(dyn Fn() -> i64 + Sync),
     duration: Duration,
     mut interrupt: Pin<Box<dyn Future<Output = ()> + Send>>,
@@ -164,8 +164,12 @@ pub async fn collect(
                 stats.interrupted = true;
                 break;
             }
-            msg = next_message(&mut incoming) => {
-                let Some(msg) = msg else { break };
+            event = next_event(&mut incoming) => {
+                let msg = match event {
+                    None => break,
+                    Some(IpcEvent::Message { message, .. }) => message,
+                    Some(_) => continue,
+                };
                 let host_ts = now_ms();
                 let _ = writeln!(out, "{}", message_line(&msg, host_ts));
                 let _ = out.flush();
@@ -257,9 +261,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn collect_stamps_each_message_on_receipt_and_stops_at_the_deadline() {
         let (tx, rx) = tokio::sync::mpsc::channel(8);
-        let incoming: BoxStream<'static, HostMessage> = Box::pin(Rx(rx));
-        tx.send(focus("zen", 1_000)).await.unwrap();
-        tx.send(blur("zen", 1_000)).await.unwrap();
+        let incoming: BoxStream<'static, IpcEvent> = Box::pin(Rx(rx));
+        tx.send(msg(focus("zen", 1_000))).await.unwrap();
+        tx.send(msg(blur("zen", 1_000))).await.unwrap();
         let clock = std::sync::atomic::AtomicI64::new(1_030);
         let now = || clock.fetch_add(20, std::sync::atomic::Ordering::SeqCst);
         let mut out = Vec::new();
@@ -277,8 +281,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn collect_ends_on_interrupt_and_says_so() {
-        let (_tx, rx) = tokio::sync::mpsc::channel::<HostMessage>(1);
-        let incoming: BoxStream<'static, HostMessage> = Box::pin(Rx(rx));
+        let (_tx, rx) = tokio::sync::mpsc::channel::<IpcEvent>(1);
+        let incoming: BoxStream<'static, IpcEvent> = Box::pin(Rx(rx));
         let interrupt: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async {});
         let mut out = Vec::new();
         let stats = collect(
@@ -292,13 +296,17 @@ mod tests {
         assert!(stats.interrupted);
     }
 
-    struct Rx(tokio::sync::mpsc::Receiver<HostMessage>);
+    fn msg(message: HostMessage) -> IpcEvent {
+        IpcEvent::Message { conn: 1, message }
+    }
+
+    struct Rx(tokio::sync::mpsc::Receiver<IpcEvent>);
     impl futures_core::Stream for Rx {
-        type Item = HostMessage;
+        type Item = IpcEvent;
         fn poll_next(
             mut self: Pin<&mut Self>,
             cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<Option<HostMessage>> {
+        ) -> std::task::Poll<Option<IpcEvent>> {
             self.0.poll_recv(cx)
         }
     }

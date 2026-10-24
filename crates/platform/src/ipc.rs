@@ -4,8 +4,16 @@
 //! `<runtime_dir>/worklens/events.sock` and sends length-prefixed frames
 //! ([`worklens_core::browser_protocol`], 4-byte big-endian length + JSON):
 //! first `hostHello`, then `focus`/`blur`. [`IpcListener::incoming`] yields
-//! every connection's messages as [`HostMessage`]s, each carrying that
-//! connection's `hostHello` info.
+//! [`IpcEvent`]s: `Connected` when a host says `hostHello` (with its
+//! [`HostInfo`] and the count of buffered messages it is about to replay),
+//! a `Message` per focus/blur (a [`HostMessage`] carrying that connection's
+//! `hostHello` info), `Disconnected` when that connection ends for any
+//! reason, and `Rejected` for a host whose `hostHello` names another
+//! protocol (no message content; its connection is closed).
+//!
+//! The app can write to the hosts: [`IpcListener::request_resync`] sends
+//! `{"type":"resync"}` to every connected host, which forwards it to its
+//! extension; the extension then re-reports its current tab, freshly dated.
 //!
 //! A connection that sends anything before `hostHello`, a second
 //! `hostHello`, a `hostHello` with another protocol, a malformed frame, no
@@ -17,15 +25,30 @@
 //! before any body is read, so a peer cannot make us allocate more than
 //! 1 MiB.
 //!
-//! # For S6: `HostMessage` -> `pairing::ExtensionMessage`
+//! # For S6
 //!
-//! `browser` = `Some(host.browser.clone())`; for `BrowserEvent::Focus(f)`:
-//! `kind = BrowserKind::Focus`, `url = f.url`, `title = f.title`,
-//! `ts_ms = f.ts`; for `Blur(b)`: `kind = BrowserKind::Blur`, `url` and
-//! `title` `None`, `ts_ms = b.ts`. `profile` = the message's `profile`
-//! (drop the message when `None`); `token` = `PairingToken::parse` of the
-//! message's token (drop when `None` or malformed). The listener validates
-//! neither tokens nor profiles.
+//! * **Helper connected.** Keep the set of live [`ConnId`]s: insert on
+//!   `Connected`, remove on `Disconnected`, and call
+//!   `Session::set_helper_connected(!live.is_empty())` after each change
+//!   (connected while at least one host connection is live). Nothing else
+//!   is needed when a host connects: the host itself asks its extension to
+//!   resync, and the session re-checks a window it denied as
+//!   `helper_offline`.
+//! * **Start/Resume.** Call [`IpcListener::request_resync`] right after
+//!   `Session::start` and `Session::resume`, so an already focused work tab
+//!   is re-reported within the gate's wait.
+//! * **Stale helper.** Compare `Connected.host.host_version` with the app
+//!   version, and treat `Rejected { reason: RejectReason::Protocol { .. } }`
+//!   as "Reinstall browser helper".
+//! * **Messages.** `HostMessage` -> `pairing::ExtensionMessage`:
+//!   `browser` = `Some(host.browser.clone())`; for `BrowserEvent::Focus(f)`:
+//!   `kind = BrowserKind::Focus`, `url = f.url`, `title = f.title`,
+//!   `ts_ms = f.ts`; for `Blur(b)`: `kind = BrowserKind::Blur`, `url` and
+//!   `title` `None`, `ts_ms = b.ts`. `profile` = the message's `profile`
+//!   (drop the message when `None`); `token` = `PairingToken::parse` of the
+//!   message's token (drop when `None` or malformed). The listener validates
+//!   neither tokens nor profiles (the host already refuses a focus or blur
+//!   without both).
 //!
 //! Must be called inside a tokio runtime. Unix only.
 
@@ -38,11 +61,14 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::{AbortHandle, JoinSet};
-use worklens_core::browser_protocol::{Blur, Focus, IpcMessage, MAX_FRAME, PROTOCOL, socket_path};
+use worklens_core::browser_protocol::{
+    AppMessage, Blur, Focus, IpcMessage, MAX_FRAME, PROTOCOL, socket_path,
+};
 
 use crate::types::BoxStream;
 
@@ -84,11 +110,44 @@ pub struct HostMessage {
     pub event: BrowserEvent,
 }
 
-struct ReceiverStream(mpsc::Receiver<HostMessage>);
+/// Identifies one host connection for the listener's lifetime.
+pub type ConnId = u64;
+
+/// Why a host's connection was refused (no message content).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RejectReason {
+    /// Its `hostHello` named another protocol: the installed helper does not
+    /// match this app (S6: "Reinstall browser helper").
+    Protocol {
+        protocol: u32,
+        host_version: String,
+        browser: String,
+    },
+}
+
+/// What [`IpcListener::incoming`] yields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IpcEvent {
+    /// A host said `hostHello` with our protocol. `buffered` is how many of
+    /// its next messages are replayed from its buffer (0 from older hosts).
+    Connected {
+        conn: ConnId,
+        host: HostInfo,
+        buffered: u32,
+    },
+    /// A focus or blur from a connected host.
+    Message { conn: ConnId, message: HostMessage },
+    /// A connected host's connection ended (for any reason).
+    Disconnected { conn: ConnId },
+    /// A host was refused before connecting; its connection is closed.
+    Rejected { reason: RejectReason },
+}
+
+struct ReceiverStream(mpsc::Receiver<IpcEvent>);
 
 impl futures_core::Stream for ReceiverStream {
-    type Item = HostMessage;
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<HostMessage>> {
+    type Item = IpcEvent;
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<IpcEvent>> {
         self.0.poll_recv(cx)
     }
 }
@@ -115,7 +174,10 @@ pub struct IpcListener {
     ino: (u64, u64),
     /// Held for the listener's lifetime (released after `Drop::drop`).
     _lock: fs::File,
-    rx: Mutex<Option<mpsc::Receiver<HostMessage>>>,
+    rx: Mutex<Option<mpsc::Receiver<IpcEvent>>>,
+    /// Bumped by [`IpcListener::request_resync`]; each connected host's
+    /// writer watches it.
+    resync: watch::Sender<u64>,
     accept: AbortHandle,
 }
 
@@ -149,21 +211,24 @@ impl IpcListener {
         let meta = fs::symlink_metadata(&path)?;
         let ino = (meta.dev(), meta.ino());
         let (tx, rx) = mpsc::channel(QUEUE);
-        let accept = tokio::spawn(accept_loop(listener, tx, limits)).abort_handle();
+        let (resync, resync_rx) = watch::channel(0);
+        let accept = tokio::spawn(accept_loop(listener, tx, resync_rx, limits)).abort_handle();
         Ok(Self {
             path,
             ino,
             _lock: lock,
             rx: Mutex::new(Some(rx)),
+            resync,
             accept,
         })
     }
 
-    /// Messages from every connection.
+    /// Connection events and messages from every connection, in order per
+    /// connection: `Connected`, its `Message`s, then `Disconnected`.
     ///
     /// Single consumer: the first call returns the stream; later calls
     /// return a stream that ends immediately.
-    pub fn incoming(&self) -> BoxStream<'static, HostMessage> {
+    pub fn incoming(&self) -> BoxStream<'static, IpcEvent> {
         let rx = self
             .rx
             .lock()
@@ -171,6 +236,16 @@ impl IpcListener {
             .unwrap_or_default()
             .unwrap_or_else(|| mpsc::channel(1).1);
         Box::pin(ReceiverStream(rx))
+    }
+
+    /// Asks every connected host (one that said `hostHello`) to make its
+    /// extension re-report its current tab now: writes `{"type":"resync"}`
+    /// to each, which the host forwards. S6 calls it right after
+    /// `Session::start` and `Session::resume` (the replayed focus waits
+    /// `gate::WAIT_MS` for a fresh browser event). A host that connects later
+    /// does not get it (it resyncs by itself on connect). Never blocks.
+    pub fn request_resync(&self) {
+        self.resync.send_modify(|n| *n = n.wrapping_add(1));
     }
 }
 
@@ -268,15 +343,29 @@ fn clear_stale(path: &Path) -> Result<(), IpcError> {
     }
 }
 
-async fn accept_loop(listener: UnixListener, tx: mpsc::Sender<HostMessage>, limits: Limits) {
+async fn accept_loop(
+    listener: UnixListener,
+    tx: mpsc::Sender<IpcEvent>,
+    resync: watch::Receiver<u64>,
+    limits: Limits,
+) {
     let slots = Arc::new(Semaphore::new(limits.max_connections));
     let mut conns = JoinSet::new();
+    let mut next_id: ConnId = 0;
     loop {
         tokio::select! {
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => match slots.clone().try_acquire_owned() {
                     Ok(permit) => {
-                        conns.spawn(connection(stream, tx.clone(), limits.hello_timeout, permit));
+                        next_id += 1;
+                        conns.spawn(connection(Conn {
+                            id: next_id,
+                            stream,
+                            tx: tx.clone(),
+                            resync: resync.clone(),
+                            hello_timeout: limits.hello_timeout,
+                            _permit: permit,
+                        }));
                     }
                     // Over the cap: closed at once.
                     Err(_) => drop(stream),
@@ -304,29 +393,94 @@ async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> Option<Vec<u8>> {
     (got == len).then_some(body)
 }
 
-async fn connection(
-    mut stream: UnixStream,
-    tx: mpsc::Sender<HostMessage>,
+/// One accepted connection and what it needs.
+struct Conn {
+    id: ConnId,
+    stream: UnixStream,
+    tx: mpsc::Sender<IpcEvent>,
+    resync: watch::Receiver<u64>,
     hello_timeout: Duration,
     _permit: OwnedSemaphorePermit,
+}
+
+/// Aborts a task when dropped (also when the owning task is aborted).
+struct AbortOnDrop(AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+async fn connection(conn: Conn) {
+    let Conn {
+        id,
+        stream,
+        tx,
+        mut resync,
+        hello_timeout,
+        _permit,
+    } = conn;
+    let (mut rd, wr) = stream.into_split();
+    let Ok(Some(body)) = tokio::time::timeout(hello_timeout, read_frame(&mut rd)).await else {
+        return;
+    };
+    let (host, buffered) = match serde_json::from_slice::<IpcMessage>(&body) {
+        Ok(IpcMessage::HostHello {
+            host_version,
+            protocol,
+            browser,
+            buffered,
+        }) => {
+            let host = HostInfo {
+                host_version,
+                protocol,
+                browser,
+            };
+            if protocol != PROTOCOL {
+                let reason = RejectReason::Protocol {
+                    protocol: host.protocol,
+                    host_version: host.host_version,
+                    browser: host.browser,
+                };
+                let _ = tx.send(IpcEvent::Rejected { reason }).await;
+                return;
+            }
+            (host, buffered.unwrap_or(0))
+        }
+        // Anything else before hostHello (or malformed): closed.
+        _ => return,
+    };
+    // Only requests made from now on reach this host.
+    resync.borrow_and_update();
+    let _writer = AbortOnDrop(tokio::spawn(resync_writer(wr, resync)).abort_handle());
+    let connected = IpcEvent::Connected {
+        conn: id,
+        host: host.clone(),
+        buffered,
+    };
+    if tx.send(connected).await.is_err() {
+        return;
+    }
+    read_messages(id, &mut rd, &host, &tx).await;
+    let _ = tx.send(IpcEvent::Disconnected { conn: id }).await;
+}
+
+/// Messages after `hostHello` until the connection ends or misbehaves.
+async fn read_messages(
+    id: ConnId,
+    rd: &mut OwnedReadHalf,
+    host: &HostInfo,
+    tx: &mpsc::Sender<IpcEvent>,
 ) {
-    let mut host: Option<HostInfo> = None;
     let mut warned = false;
-    loop {
-        let body = if host.is_none() {
-            match tokio::time::timeout(hello_timeout, read_frame(&mut stream)).await {
-                Ok(Some(b)) => b,
-                _ => return,
-            }
-        } else {
-            match read_frame(&mut stream).await {
-                Some(b) => b,
-                None => return,
-            }
-        };
-        let msg = match serde_json::from_slice::<IpcMessage>(&body) {
-            Ok(m) => m,
-            Err(_) if host.is_some() && is_unknown_type(&body) => {
+    while let Some(body) = read_frame(rd).await {
+        let event = match serde_json::from_slice::<IpcMessage>(&body) {
+            Ok(IpcMessage::Focus(f)) => BrowserEvent::Focus(f),
+            Ok(IpcMessage::Blur(b)) => BrowserEvent::Blur(b),
+            // A second hostHello.
+            Ok(IpcMessage::HostHello { .. }) => return,
+            Err(_) if is_unknown_type(&body) => {
                 // Forward compatible: a newer host may send more types.
                 if !std::mem::replace(&mut warned, true) {
                     tracing::warn!("ignoring a browser-host message of an unknown type");
@@ -335,35 +489,33 @@ async fn connection(
             }
             Err(_) => return,
         };
-        match (msg, &host) {
-            (
-                IpcMessage::HostHello {
-                    host_version,
-                    protocol,
-                    browser,
-                    ..
-                },
-                None,
-            ) if protocol == PROTOCOL => {
-                host = Some(HostInfo {
-                    host_version,
-                    protocol,
-                    browser,
-                });
-            }
-            (IpcMessage::Focus(f), Some(h)) => {
-                if send(&tx, h, BrowserEvent::Focus(f)).await.is_err() {
-                    return;
-                }
-            }
-            (IpcMessage::Blur(b), Some(h)) => {
-                if send(&tx, h, BrowserEvent::Blur(b)).await.is_err() {
-                    return;
-                }
-            }
-            // Anything before hostHello, a second hostHello, a foreign
-            // protocol.
-            _ => return,
+        let message = HostMessage {
+            host: host.clone(),
+            event,
+        };
+        if tx
+            .send(IpcEvent::Message { conn: id, message })
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
+}
+
+/// Writes `{"type":"resync"}` to the host for every [`IpcListener::request_resync`]
+/// (requests made while one is being written coalesce into one more).
+async fn resync_writer(mut wr: OwnedWriteHalf, mut resync: watch::Receiver<u64>) {
+    let Ok(body) = serde_json::to_vec(&AppMessage::Resync) else {
+        return;
+    };
+    let mut frame = Vec::with_capacity(4 + body.len());
+    // A few bytes: always within MAX_FRAME and u32.
+    frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&body);
+    while resync.changed().await.is_ok() {
+        if wr.write_all(&frame).await.is_err() {
+            return;
         }
     }
 }
@@ -375,19 +527,6 @@ fn is_unknown_type(body: &[u8]) -> bool {
     };
     matches!(o.get("type"), Some(serde_json::Value::String(t))
         if !matches!(t.as_str(), "hostHello" | "focus" | "blur"))
-}
-
-async fn send(
-    tx: &mpsc::Sender<HostMessage>,
-    host: &HostInfo,
-    event: BrowserEvent,
-) -> Result<(), ()> {
-    tx.send(HostMessage {
-        host: host.clone(),
-        event,
-    })
-    .await
-    .map_err(|_| ())
 }
 
 #[cfg(test)]
@@ -404,11 +543,154 @@ mod tests {
 
     const T: Duration = Duration::from_secs(5);
 
-    async fn next(s: &mut BoxStream<'static, HostMessage>) -> HostMessage {
+    async fn event(s: &mut BoxStream<'static, IpcEvent>) -> IpcEvent {
         timeout(T, std::future::poll_fn(|cx| s.as_mut().poll_next(cx)))
             .await
             .expect("timed out")
             .expect("stream ended")
+    }
+
+    /// The next focus/blur, skipping connection lifecycle events.
+    async fn next(s: &mut BoxStream<'static, IpcEvent>) -> HostMessage {
+        loop {
+            if let IpcEvent::Message { message, .. } = event(s).await {
+                return message;
+            }
+        }
+    }
+
+    fn hello_with(browser: &str, buffered: Option<u32>) -> IpcMessage {
+        IpcMessage::HostHello {
+            host_version: "0.1.0".into(),
+            protocol: PROTOCOL,
+            browser: browser.into(),
+            buffered,
+        }
+    }
+
+    /// Reads one app -> host frame from a host-side stream.
+    async fn read_app(c: &mut UnixStream) -> Option<serde_json::Value> {
+        let mut header = [0u8; 4];
+        timeout(Duration::from_millis(500), c.read_exact(&mut header))
+            .await
+            .ok()?
+            .ok()?;
+        let mut body = vec![0u8; u32::from_be_bytes(header) as usize];
+        c.read_exact(&mut body).await.ok()?;
+        serde_json::from_slice(&body).ok()
+    }
+
+    #[tokio::test]
+    async fn a_hello_alone_is_a_connected_event_and_hanging_up_a_disconnected_one() {
+        let rt = tempfile::tempdir().unwrap();
+        let l = IpcListener::bind(rt.path()).unwrap();
+        let mut inc = l.incoming();
+        let mut a = connect(rt.path()).await;
+        a.write_all(&frame(&hello_with("zen", Some(3))))
+            .await
+            .unwrap();
+        let IpcEvent::Connected {
+            conn: a_id,
+            host,
+            buffered,
+        } = event(&mut inc).await
+        else {
+            panic!("expected Connected");
+        };
+        assert_eq!(
+            host,
+            HostInfo {
+                host_version: "0.1.0".into(),
+                protocol: PROTOCOL,
+                browser: "zen".into()
+            }
+        );
+        assert_eq!(buffered, 3);
+        // An older host sends no count.
+        let mut b = connect(rt.path()).await;
+        b.write_all(&frame(&hello("firefox"))).await.unwrap();
+        let IpcEvent::Connected {
+            conn: b_id,
+            buffered: 0,
+            ..
+        } = event(&mut inc).await
+        else {
+            panic!("expected Connected with buffered 0");
+        };
+        assert_ne!(a_id, b_id);
+        b.write_all(&frame(&blur("W", 4))).await.unwrap();
+        assert!(matches!(
+            event(&mut inc).await,
+            IpcEvent::Message { conn, message } if conn == b_id && message.host.browser == "firefox"
+        ));
+        drop(a);
+        assert_eq!(event(&mut inc).await, IpcEvent::Disconnected { conn: a_id });
+        // A connection closed for a bad frame after hello is disconnected too.
+        b.write_all(&raw_frame(b"{nope")).await.unwrap();
+        assert_eq!(event(&mut inc).await, IpcEvent::Disconnected { conn: b_id });
+    }
+
+    #[tokio::test]
+    async fn a_host_of_another_protocol_is_rejected_without_connecting() {
+        let rt = tempfile::tempdir().unwrap();
+        let l = IpcListener::bind(rt.path()).unwrap();
+        let mut inc = l.incoming();
+        let mut c = connect(rt.path()).await;
+        c.write_all(&frame(&IpcMessage::HostHello {
+            host_version: "0.0.9".into(),
+            protocol: PROTOCOL + 1,
+            browser: "brave".into(),
+            buffered: Some(2),
+        }))
+        .await
+        .unwrap();
+        assert_eq!(
+            event(&mut inc).await,
+            IpcEvent::Rejected {
+                reason: RejectReason::Protocol {
+                    protocol: PROTOCOL + 1,
+                    host_version: "0.0.9".into(),
+                    browser: "brave".into(),
+                }
+            }
+        );
+        assert!(closed(&mut c).await);
+        // Nothing else: no Connected, no Disconnected.
+        let mut ok = connect(rt.path()).await;
+        ok.write_all(&frame(&hello("zen"))).await.unwrap();
+        assert!(matches!(event(&mut inc).await, IpcEvent::Connected { .. }));
+    }
+
+    #[tokio::test]
+    async fn request_resync_reaches_every_connection_that_said_hello() {
+        let rt = tempfile::tempdir().unwrap();
+        let l = IpcListener::bind(rt.path()).unwrap();
+        let mut inc = l.incoming();
+        // Asked before anyone connected: delivered to no one later.
+        l.request_resync();
+        let mut a = connect(rt.path()).await;
+        let mut b = connect(rt.path()).await;
+        a.write_all(&frame(&hello("firefox"))).await.unwrap();
+        b.write_all(&frame(&hello("chromium"))).await.unwrap();
+        for _ in 0..2 {
+            assert!(matches!(event(&mut inc).await, IpcEvent::Connected { .. }));
+        }
+        let mut quiet = connect(rt.path()).await; // no hello yet
+        assert_eq!(
+            read_app(&mut a).await,
+            None,
+            "an old request is not replayed"
+        );
+        l.request_resync();
+        let want = serde_json::json!({"type": "resync"});
+        assert_eq!(read_app(&mut a).await, Some(want.clone()));
+        assert_eq!(read_app(&mut b).await, Some(want.clone()));
+        assert_eq!(read_app(&mut quiet).await, None, "not before hello");
+        // Still a normal connection afterwards, and a later request arrives.
+        a.write_all(&frame(&blur("A", 1))).await.unwrap();
+        assert_eq!(next(&mut inc).await.host.browser, "firefox");
+        l.request_resync();
+        assert_eq!(read_app(&mut a).await, Some(want));
     }
 
     fn frame(msg: &IpcMessage) -> Vec<u8> {
@@ -730,13 +1012,8 @@ mod tests {
             let mut c = connect(rt.path()).await;
             let _ = c.write_all(&frame(&hello("c"))).await;
             let _ = c.write_all(&frame(&blur("C", 1))).await;
-            if let Ok(m) = timeout(
-                Duration::from_millis(100),
-                std::future::poll_fn(|cx| inc.as_mut().poll_next(cx)),
-            )
-            .await
-            {
-                again = m;
+            if let Ok(m) = timeout(Duration::from_millis(100), next(&mut inc)).await {
+                again = Some(m);
                 break;
             }
         }
