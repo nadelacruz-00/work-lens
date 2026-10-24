@@ -119,39 +119,95 @@ pub fn is_browser(app: &str) -> bool {
         })
 }
 
+/// The browser family a profile is bound to (ruling S2): an event from a
+/// profile may only authorise a window of the same family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BrowserFamily {
+    /// Firefox and its forks (Zen, LibreWolf, Waterfox, Floorp).
+    Firefox,
+    Chromium,
+    Chrome,
+    Brave,
+    Vivaldi,
+    Edge,
+    Opera,
+}
+
+/// Whole lower-case id tokens naming a family (ruling S2): Firefox and its
+/// forks share one family; each Chromium-based browser is its own.
+const FAMILY_TOKENS: &[(&str, BrowserFamily)] = &[
+    ("firefox", BrowserFamily::Firefox),
+    ("zen", BrowserFamily::Firefox),
+    ("librewolf", BrowserFamily::Firefox),
+    ("waterfox", BrowserFamily::Firefox),
+    ("floorp", BrowserFamily::Firefox),
+    ("chromium", BrowserFamily::Chromium),
+    ("chrome", BrowserFamily::Chrome),
+    ("brave", BrowserFamily::Brave),
+    ("vivaldi", BrowserFamily::Vivaldi),
+    ("edge", BrowserFamily::Edge),
+    ("msedge", BrowserFamily::Edge),
+    ("opera", BrowserFamily::Opera),
+];
+
+/// The family of a browser id: a window app id, or the browser name the
+/// native host reported (case-insensitive, trimmed). Tokens are split as in
+/// [`is_browser`] and matched whole (R17), so `zenity` or `edgedb` have no
+/// family. `None` — the profile can authorise nothing — for an unmapped
+/// browser and for an id naming two families (fail closed).
+pub fn browser_family(id: &str) -> Option<BrowserFamily> {
+    let lower = id.trim().to_ascii_lowercase();
+    let mut found = None;
+    for token in lower.split(|c: char| matches!(c, '.' | '-' | '_') || c.is_whitespace()) {
+        let Some(&(_, family)) = FAMILY_TOKENS.iter().find(|(t, _)| *t == token) else {
+            continue;
+        };
+        match found {
+            Some(f) if f != family => return None,
+            _ => found = Some(family),
+        }
+    }
+    found
+}
+
 /// Turns a window title into a rule pattern: drops the browser's own suffix (for browsers),
 /// then truncates to `max_len` characters.
 pub fn sanitize_title_pattern(app: &str, title: &str, max_len: usize) -> String {
     let mut pattern = title.trim().to_string();
 
-    if is_browser(app) {
-        let trimmed_end = title.trim_end();
-        for suffix in BROWSER_SUFFIXES {
-            let Some(cut) = trimmed_end.len().checked_sub(suffix.len()) else {
-                continue;
-            };
-            if !trimmed_end.is_char_boundary(cut)
-                || !trimmed_end[cut..].eq_ignore_ascii_case(suffix)
-            {
-                continue;
-            }
-            let remainder = trimmed_end[..cut].trim();
-            // A window titled only " - Google Chrome" is the browser itself, so match that.
-            pattern = if remainder.is_empty() {
-                suffix
-                    .trim_start_matches([' ', '-', '\u{2014}'])
-                    .trim()
-                    .to_string()
-            } else {
-                remainder.to_string()
-            };
-            break;
-        }
+    if is_browser(app)
+        && let Some((remainder, suffix)) = split_browser_suffix(title)
+    {
+        // A window titled only " - Google Chrome" is the browser itself, so match that.
+        pattern = if remainder.is_empty() {
+            suffix
+                .trim_start_matches([' ', '-', '\u{2014}'])
+                .trim()
+                .to_string()
+        } else {
+            remainder.to_string()
+        };
     }
 
     if pattern.is_empty() {
         pattern = title.trim().to_string();
     }
+    truncate_chars(pattern, max_len)
+}
+
+/// The first [`BROWSER_SUFFIXES`] entry `title` ends with (case-insensitive,
+/// trailing whitespace ignored), and the trimmed text before it.
+fn split_browser_suffix(title: &str) -> Option<(&str, &'static str)> {
+    let trimmed_end = title.trim_end();
+    BROWSER_SUFFIXES.iter().find_map(|suffix| {
+        let cut = trimmed_end.len().checked_sub(suffix.len())?;
+        (trimmed_end.is_char_boundary(cut) && trimmed_end[cut..].eq_ignore_ascii_case(suffix))
+            .then(|| (trimmed_end[..cut].trim(), *suffix))
+    })
+}
+
+/// Cut to `max_len` characters, trimming the end of a cut string.
+fn truncate_chars(pattern: String, max_len: usize) -> String {
     if pattern.chars().count() <= max_len {
         pattern
     } else {
@@ -162,6 +218,53 @@ pub fn sanitize_title_pattern(app: &str, title: &str, max_len: usize) -> String 
             .trim_end()
             .to_string()
     }
+}
+
+/// Suffixes of the Firefox family (Firefox and Zen title joins).
+const FIREFOX_FAMILY_SUFFIXES: &[&str] = &[
+    " \u{2014} Mozilla Firefox",
+    " \u{2014} Mozilla Firefox Private Browsing",
+    " \u{2014} Zen Browser",
+    " \u{2014} Zen",
+    " - Mozilla Firefox",
+    " - Mozilla Firefox Private Browsing",
+];
+
+/// Separator Firefox puts before the profile name it shows in the title.
+const PROFILE_SEPARATOR: &str = " \u{2014} ";
+
+/// True when an extension tab title names the browser window `window_title`
+/// of `app`: both sanitised (the window's browser suffix dropped) and cut to
+/// `max_len` characters, then compared exactly.
+///
+/// Ruling S3: Firefox can show the profile name as one more
+/// `" — <segment>"` before its suffix, which the extension cannot read. For
+/// a Firefox-family `app` whose title ends in a Firefox-family suffix, the
+/// tab title also matches the window title with exactly ONE such trailing
+/// segment removed. The cost is a rare collision between two tabs of one
+/// browser (the gate still requires a fresh event of the same family).
+pub fn tab_title_matches(app: &str, window_title: &str, tab_title: &str, max_len: usize) -> bool {
+    let got = sanitize_title_pattern("", tab_title, max_len);
+    if got.is_empty() {
+        return false;
+    }
+    if got == sanitize_title_pattern(app, window_title, max_len) {
+        return true;
+    }
+    if browser_family(app) != Some(BrowserFamily::Firefox) {
+        return false;
+    }
+    let Some((remainder, suffix)) = split_browser_suffix(window_title) else {
+        return false;
+    };
+    if !FIREFOX_FAMILY_SUFFIXES.contains(&suffix) {
+        return false;
+    }
+    // `remainder` is trimmed, so the segment after the last separator is
+    // never blank, and `got` is not empty, so neither is a matching tab part.
+    remainder
+        .rsplit_once(PROFILE_SEPARATOR)
+        .is_some_and(|(tab, _segment)| truncate_chars(tab.trim().to_string(), max_len) == got)
 }
 
 #[cfg(test)]
@@ -356,6 +459,83 @@ mod tests {
     }
 
     #[test]
+    fn firefox_forks_share_the_firefox_family() {
+        for id in [
+            "firefox",
+            "org.mozilla.firefox",
+            "firefox-esr",
+            "firefox-bin",
+            "zen",
+            "zen-bin",
+            "app.zen_browser.zen",
+            "librewolf",
+            "io.gitlab.librewolf-community",
+            "waterfox",
+            "net.waterfox.waterfox",
+            "floorp",
+            "one.ablaze.floorp",
+            " Firefox ",
+        ] {
+            assert_eq!(browser_family(id), Some(BrowserFamily::Firefox), "{id}");
+        }
+    }
+
+    #[test]
+    fn chromium_browsers_are_each_their_own_family() {
+        use BrowserFamily::*;
+        let rows = [
+            ("chromium", Chromium),
+            ("chromium-browser", Chromium),
+            ("org.chromium.Chromium", Chromium),
+            ("chrome", Chrome),
+            ("google-chrome", Chrome),
+            ("com.google.Chrome", Chrome),
+            ("google-chrome-stable", Chrome),
+            ("brave", Brave),
+            ("brave-browser", Brave),
+            ("com.brave.Browser", Brave),
+            ("vivaldi", Vivaldi),
+            ("vivaldi-bin", Vivaldi),
+            ("com.vivaldi.Vivaldi", Vivaldi),
+            ("msedge", Edge),
+            ("microsoft-edge", Edge),
+            ("com.microsoft.Edge", Edge),
+            ("opera", Opera),
+            ("com.opera.Opera", Opera),
+        ];
+        for (id, family) in rows {
+            assert_eq!(browser_family(id), Some(family), "{id}");
+        }
+        assert_ne!(browser_family("chromium"), browser_family("google-chrome"));
+        assert_ne!(browser_family("brave-browser"), browser_family("chromium"));
+    }
+
+    #[test]
+    fn unmapped_ambiguous_and_lookalike_ids_have_no_family() {
+        for id in [
+            "",
+            "   ",
+            "thorium-browser",
+            "mullvad-browser",
+            "epiphany",
+            "qutebrowser",
+            "crx_mjoklplbddabcmpepnokjaffbmgbkkgg",
+            "com.github.Eloston.UngoogledChromium",
+            // Whole tokens only (R17).
+            "zenity",
+            "edgedb",
+            "operator",
+            "chromatic",
+            "code",
+            // Two families in one id: ambiguous, fail closed.
+            "chrome-firefox",
+            "brave-chromium",
+        ] {
+            assert_eq!(browser_family(id), None, "{id:?}");
+        }
+    }
+
+    #[test]
     fn strips_the_browser_suffix_from_window_titles() {
         let rows = [
             ("WhatsApp Web - Google Chrome", "WhatsApp Web"),
@@ -469,6 +649,134 @@ mod tests {
     #[test]
     fn em_dash_suffix_is_not_stripped_for_non_browsers() {
         assert_eq!(linux("code", "notes — Zen"), "notes — Zen");
+    }
+
+    // Ruling S3: Firefox shows the profile name as one more " — <segment>"
+    // before its suffix; the extension cannot read it.
+
+    #[test]
+    fn tab_title_matches_the_window_title_without_its_suffix() {
+        assert!(tab_title_matches(
+            "firefox",
+            "Gmail — Mozilla Firefox",
+            "Gmail",
+            1024
+        ));
+        assert!(tab_title_matches(
+            "chromium",
+            "Gmail - Chromium",
+            "Gmail",
+            1024
+        ));
+        assert!(!tab_title_matches(
+            "firefox",
+            "Gmail — Mozilla Firefox",
+            "Inbox",
+            1024
+        ));
+        assert!(!tab_title_matches(
+            "firefox",
+            "Gmail — Mozilla Firefox",
+            "  ",
+            1024
+        ));
+    }
+
+    #[test]
+    fn one_extra_segment_before_a_firefox_family_suffix_matches() {
+        let rows = [
+            ("firefox", "Gmail — Work — Mozilla Firefox"),
+            (
+                "org.mozilla.firefox",
+                "Gmail — Work — Mozilla Firefox Private Browsing",
+            ),
+            ("zen", "Gmail — Work — Zen"),
+            ("app.zen_browser.zen", "Gmail — Work — Zen Browser"),
+            ("librewolf", "Gmail — Client A — Mozilla Firefox"),
+        ];
+        for (app, window) in rows {
+            assert!(
+                tab_title_matches(app, window, "Gmail", 1024),
+                "{app}: {window}"
+            );
+        }
+        // The tab title itself may contain the separator.
+        assert!(tab_title_matches(
+            "firefox",
+            "Spec — Draft — Work — Mozilla Firefox",
+            "Spec — Draft",
+            1024
+        ));
+        // The exact window title (no profile segment) still matches.
+        assert!(tab_title_matches(
+            "firefox",
+            "Spec — Draft — Mozilla Firefox",
+            "Spec — Draft",
+            1024
+        ));
+    }
+
+    #[test]
+    fn exactly_one_extra_segment_and_only_for_the_firefox_family() {
+        // Two extra segments.
+        assert!(!tab_title_matches(
+            "firefox",
+            "Gmail — A — B — Mozilla Firefox",
+            "Gmail",
+            1024
+        ));
+        // Not a Firefox-family suffix or app.
+        assert!(!tab_title_matches(
+            "chromium",
+            "Gmail — Work - Chromium",
+            "Gmail",
+            1024
+        ));
+        assert!(!tab_title_matches(
+            "google-chrome",
+            "Gmail — Work — Mozilla Firefox",
+            "Gmail",
+            1024
+        ));
+        assert!(!tab_title_matches(
+            "firefox",
+            "Gmail — Work - Google Chrome",
+            "Gmail",
+            1024
+        ));
+        assert!(!tab_title_matches(
+            "code",
+            "Gmail — Work — Zen",
+            "Gmail",
+            1024
+        ));
+        // A plain hyphen is not the profile separator.
+        assert!(!tab_title_matches(
+            "firefox",
+            "Gmail - Work — Mozilla Firefox",
+            "Gmail",
+            1024
+        ));
+        // An empty segment or an empty tab part is no profile segment.
+        assert!(!tab_title_matches(
+            "firefox",
+            "Gmail —  — Mozilla Firefox",
+            "Gmail",
+            1024
+        ));
+        assert!(!tab_title_matches(
+            "firefox",
+            " — Work — Mozilla Firefox",
+            "",
+            1024
+        ));
+        // The tab title must equal what precedes the segment, not a prefix.
+        assert!(!tab_title_matches(
+            "firefox",
+            "Gmail Inbox — Work — Mozilla Firefox",
+            "Gmail",
+            1024
+        ));
     }
 
     #[test]
