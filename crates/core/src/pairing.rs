@@ -50,7 +50,9 @@
 //! rename_profile}`. Revoke and rename also end the profile's open browser
 //! row at that instant and drop its events from the gate.
 
+use std::collections::HashSet;
 use std::fmt;
+use std::sync::{Mutex, OnceLock};
 
 use rusqlite::{OptionalExtension, params};
 use sha2::{Digest, Sha256};
@@ -357,11 +359,23 @@ impl fmt::Debug for ExtensionMessage {
     }
 }
 
+/// True the first time this process sees profile `id` reported from
+/// `reported` with a browser that cannot authorise it (ruling S11: warn
+/// once per pair, not on every event).
+fn first_mismatch(id: i64, reported: &str) -> bool {
+    static SEEN: OnceLock<Mutex<HashSet<(i64, String)>>> = OnceLock::new();
+    SEEN.get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert((id, reported.to_owned()))
+}
+
 /// Look up (observing at `at`) the message's token and build the
 /// [`BrowserEvent`] for `EventLog::on_browser`: `token_ok` only when
 /// [`TokenStatus::Approved`], `profile` the allow-list name, and `browser`
 /// the bound browser when the reported one is of the same family, else
-/// `None` (cannot authorise any window).
+/// `None` (cannot authorise any window; warned once per profile and
+/// reported browser per process, S11).
 pub fn admit(
     store: &Store,
     msg: &ExtensionMessage,
@@ -372,7 +386,8 @@ pub fn admit(
     let bound = browser_family(&row.browser);
     let browser =
         (bound.is_some() && bound == browser_family(reported)).then(|| row.browser.clone());
-    if row.status == TokenStatus::Approved && browser.is_none() {
+    if row.status == TokenStatus::Approved && browser.is_none() && first_mismatch(row.id, reported)
+    {
         tracing::warn!(
             profile_id = row.id,
             bound = %row.browser,
@@ -711,6 +726,66 @@ mod tests {
         assert_eq!(browser_of(Some("thorium-browser")), None);
         assert_eq!(browser_of(None), None);
         assert_eq!(approved(&store).unwrap()[0].browser, "zen");
+    }
+
+    /// Log lines written while `f` runs (this thread only).
+    fn logs_of(f: impl FnOnce()) -> String {
+        use std::io::Write;
+        use std::sync::Mutex;
+
+        #[derive(Clone, Default)]
+        struct Buf(Arc<Mutex<Vec<u8>>>);
+        impl Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = Buf::default();
+        let writer = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, f);
+        String::from_utf8(buf.0.lock().unwrap().clone()).unwrap()
+    }
+
+    #[test]
+    fn a_family_mismatch_is_warned_once_per_profile_and_reported_browser() {
+        let (store, _) = setup();
+        let mut ids = Vec::new();
+        for raw in [TOKEN, OTHER] {
+            observe(&store, "firefox", "Work", &token(raw), NOW).unwrap();
+            let id = pending(&store).unwrap()[0].id;
+            approve(&store, id, NOW).unwrap();
+            ids.push(id);
+        }
+        // Reported browsers unique to this test: the set is per process.
+        let from = |raw: &str, b: &str| {
+            admit(&store, &msg(Some(b), raw, BrowserKind::Focus, NOW), NOW).unwrap();
+        };
+        let out = logs_of(|| {
+            for _ in 0..3 {
+                from(TOKEN, "chromium-s11-a");
+            }
+            from(TOKEN, "chromium-s11-b");
+            from(OTHER, "chromium-s11-a");
+            from(OTHER, "chromium-s11-a");
+            from(TOKEN, "firefox");
+        });
+        let warnings: Vec<&str> = out
+            .lines()
+            .filter(|l| l.contains("cannot authorise windows"))
+            .collect();
+        assert_eq!(warnings.len(), 3, "{out}");
+        assert!(warnings.iter().all(|l| l.contains("WARN")), "{out}");
+        assert!(!out.contains(TOKEN) && !out.contains(OTHER), "{out}");
+        assert!(out.contains(&format!("profile_id={}", ids[1])), "{out}");
     }
 
     #[test]
