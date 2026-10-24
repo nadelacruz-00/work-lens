@@ -8,9 +8,12 @@
 //! connection's `hostHello` info.
 //!
 //! A connection that sends anything before `hostHello`, a second
-//! `hostHello`, a `hostHello` with another protocol, a malformed frame, or a
-//! frame whose announced length exceeds [`MAX_FRAME`] is closed; the others
-//! are unaffected. The announced length is checked before any body is read,
+//! `hostHello`, a `hostHello` with another protocol, a malformed frame, no
+//! `hostHello` within 5 s, or a frame whose announced length exceeds
+//! [`MAX_FRAME`] is closed (as is any connection beyond the 32nd); the
+//! others are unaffected. After `hostHello`, a well-formed message of an
+//! unknown `type` is ignored (logged once per connection, without content)
+//! so a newer host can add message types. The announced length is checked before any body is read,
 //! so a peer cannot make us allocate more than 1 MiB.
 //!
 //! # For S6: `HostMessage` -> `pairing::ExtensionMessage`
@@ -27,15 +30,16 @@
 
 use std::fs;
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::{AbortHandle, JoinSet};
 use worklens_core::browser_protocol::{Blur, Focus, IpcMessage, MAX_FRAME, PROTOCOL, socket_path};
 
@@ -88,8 +92,28 @@ impl futures_core::Stream for ReceiverStream {
     }
 }
 
+/// Per-connection limits (injectable for tests).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Limits {
+    pub hello_timeout: std::time::Duration,
+    pub max_connections: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            hello_timeout: std::time::Duration::from_secs(5),
+            max_connections: 32,
+        }
+    }
+}
+
 pub struct IpcListener {
     path: PathBuf,
+    /// (dev, inode) of the socket we bound; Drop unlinks only that.
+    ino: (u64, u64),
+    /// Held for the listener's lifetime (released after `Drop::drop`).
+    _lock: fs::File,
     rx: Mutex<Option<mpsc::Receiver<HostMessage>>>,
     accept: AbortHandle,
 }
@@ -103,17 +127,32 @@ impl IpcListener {
     /// socket that accepts a connection means [`IpcError::AlreadyRunning`];
     /// one that refuses is unlinked. Other file types at the path are
     /// refused, never removed.
+    ///
+    /// check -> unlink -> bind runs under an exclusive lock on
+    /// `worklens/events.lock` (0600) that the listener holds for its whole
+    /// life, so two instances racing for a stale socket cannot both win: the
+    /// loser gets [`IpcError::AlreadyRunning`]. The connect used to detect a
+    /// live socket is a blocking `std` connect; the directory is 0700 and the
+    /// socket same-user, so a stalled peer is the user's own process.
     pub fn bind(runtime_dir: &Path) -> Result<Self, IpcError> {
+        Self::bind_with(runtime_dir, Limits::default())
+    }
+
+    pub(crate) fn bind_with(runtime_dir: &Path, limits: Limits) -> Result<Self, IpcError> {
         let dir = prepare_dir(runtime_dir)?;
+        let lock = take_lock(&dir)?;
         let path = socket_path(runtime_dir);
-        debug_assert_eq!(path.parent(), Some(dir.as_path()));
         clear_stale(&path)?;
         let listener = UnixListener::bind(&path)?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        let meta = fs::symlink_metadata(&path)?;
+        let ino = (meta.dev(), meta.ino());
         let (tx, rx) = mpsc::channel(QUEUE);
-        let accept = tokio::spawn(accept_loop(listener, tx)).abort_handle();
+        let accept = tokio::spawn(accept_loop(listener, tx, limits)).abort_handle();
         Ok(Self {
             path,
+            ino,
+            _lock: lock,
             rx: Mutex::new(Some(rx)),
             accept,
         })
@@ -138,12 +177,46 @@ impl Drop for IpcListener {
     fn drop(&mut self) {
         // Aborting the accept task drops its connection tasks too.
         self.accept.abort();
-        let _ = fs::remove_file(&self.path);
+        // Only our own socket: after a crash-and-restart race the path may
+        // hold another instance's.
+        if let Ok(meta) = fs::symlink_metadata(&self.path)
+            && (meta.dev(), meta.ino()) == self.ino
+        {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// The uid the socket directory must belong to. On Linux the owner of
+/// `/proc/self` is the process's effective uid (root-owned only for a
+/// non-dumpable process, which then refuses a user-owned directory: fail
+/// closed); elsewhere, or when `/proc` is unreadable, the runtime
+/// directory's owner stands in (it is the user's own `XDG_RUNTIME_DIR`).
+fn our_uid(runtime_dir: &Path) -> io::Result<u32> {
+    #[cfg(target_os = "linux")]
+    if let Ok(meta) = fs::metadata("/proc/self") {
+        return Ok(meta.uid());
+    }
+    Ok(fs::metadata(runtime_dir)?.uid())
+}
+
+fn take_lock(dir: &Path) -> Result<fs::File, IpcError> {
+    use std::fs::TryLockError;
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(dir.join("events.lock"))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(IpcError::AlreadyRunning),
+        Err(TryLockError::Error(e)) => Err(e.into()),
     }
 }
 
 fn prepare_dir(runtime_dir: &Path) -> Result<PathBuf, IpcError> {
-    let ours = fs::metadata(runtime_dir)?.uid();
+    let ours = our_uid(runtime_dir)?;
     let dir = runtime_dir.join("worklens");
     match fs::symlink_metadata(&dir) {
         Ok(meta) => {
@@ -194,16 +267,21 @@ fn clear_stale(path: &Path) -> Result<(), IpcError> {
     }
 }
 
-async fn accept_loop(listener: UnixListener, tx: mpsc::Sender<HostMessage>) {
+async fn accept_loop(listener: UnixListener, tx: mpsc::Sender<HostMessage>, limits: Limits) {
+    let slots = Arc::new(Semaphore::new(limits.max_connections));
     let mut conns = JoinSet::new();
     loop {
         tokio::select! {
             accepted = listener.accept() => match accepted {
-                Ok((stream, _)) => {
-                    conns.spawn(connection(stream, tx.clone()));
-                }
+                Ok((stream, _)) => match slots.clone().try_acquire_owned() {
+                    Ok(permit) => {
+                        conns.spawn(connection(stream, tx.clone(), limits.hello_timeout, permit));
+                    }
+                    // Over the cap: closed at once.
+                    Err(_) => drop(stream),
+                },
                 // fd exhaustion and the like: keep serving the others.
-                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
             },
             Some(_) = conns.join_next(), if !conns.is_empty() => {}
         }
@@ -225,11 +303,36 @@ async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> Option<Vec<u8>> {
     (got == len).then_some(body)
 }
 
-async fn connection(mut stream: UnixStream, tx: mpsc::Sender<HostMessage>) {
+async fn connection(
+    mut stream: UnixStream,
+    tx: mpsc::Sender<HostMessage>,
+    hello_timeout: Duration,
+    _permit: OwnedSemaphorePermit,
+) {
     let mut host: Option<HostInfo> = None;
-    while let Some(body) = read_frame(&mut stream).await {
-        let Ok(msg) = serde_json::from_slice::<IpcMessage>(&body) else {
-            return;
+    let mut warned = false;
+    loop {
+        let body = if host.is_none() {
+            match tokio::time::timeout(hello_timeout, read_frame(&mut stream)).await {
+                Ok(Some(b)) => b,
+                _ => return,
+            }
+        } else {
+            match read_frame(&mut stream).await {
+                Some(b) => b,
+                None => return,
+            }
+        };
+        let msg = match serde_json::from_slice::<IpcMessage>(&body) {
+            Ok(m) => m,
+            Err(_) if host.is_some() && is_unknown_type(&body) => {
+                // Forward compatible: a newer host may send more types.
+                if !std::mem::replace(&mut warned, true) {
+                    eprintln!("worklens: ignoring an unknown browser-host message type");
+                }
+                continue;
+            }
+            Err(_) => return,
         };
         match (msg, &host) {
             (
@@ -263,6 +366,15 @@ async fn connection(mut stream: UnixStream, tx: mpsc::Sender<HostMessage>) {
     }
 }
 
+/// A JSON object whose `"type"` is a string that is none of ours.
+fn is_unknown_type(body: &[u8]) -> bool {
+    let Ok(serde_json::Value::Object(o)) = serde_json::from_slice(body) else {
+        return false;
+    };
+    matches!(o.get("type"), Some(serde_json::Value::String(t))
+        if !matches!(t.as_str(), "hostHello" | "focus" | "blur"))
+}
+
 async fn send(
     tx: &mpsc::Sender<HostMessage>,
     host: &HostInfo,
@@ -279,7 +391,7 @@ async fn send(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::UnixStream;
@@ -557,5 +669,208 @@ mod tests {
         drop(l);
         assert!(closed(&mut c).await);
         assert!(!socket_path(rt.path()).exists());
+    }
+
+    fn limits(hello_ms: u64, max: usize) -> Limits {
+        Limits {
+            hello_timeout: Duration::from_millis(hello_ms),
+            max_connections: max,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_never_says_hello_is_closed_after_the_deadline() {
+        let rt = tempfile::tempdir().unwrap();
+        let l = IpcListener::bind_with(rt.path(), limits(150, 32)).unwrap();
+        let mut idle = connect(rt.path()).await;
+        assert!(closed(&mut idle).await);
+        // Others are unaffected.
+        let mut inc = l.incoming();
+        let mut c = connect(rt.path()).await;
+        c.write_all(&frame(&hello("firefox"))).await.unwrap();
+        c.write_all(&frame(&blur("W", 1))).await.unwrap();
+        assert_eq!(next(&mut inc).await.host.browser, "firefox");
+    }
+
+    #[tokio::test]
+    async fn the_deadline_does_not_apply_after_hello() {
+        let rt = tempfile::tempdir().unwrap();
+        let l = IpcListener::bind_with(rt.path(), limits(100, 32)).unwrap();
+        let mut inc = l.incoming();
+        let mut c = connect(rt.path()).await;
+        c.write_all(&frame(&hello("firefox"))).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        c.write_all(&frame(&blur("W", 1))).await.unwrap();
+        assert_eq!(next(&mut inc).await.host.browser, "firefox");
+    }
+
+    #[tokio::test]
+    async fn connections_over_the_cap_are_closed_immediately() {
+        let rt = tempfile::tempdir().unwrap();
+        let l = IpcListener::bind_with(rt.path(), limits(5000, 2)).unwrap();
+        let mut inc = l.incoming();
+        let mut a = connect(rt.path()).await;
+        let mut b = connect(rt.path()).await;
+        a.write_all(&frame(&hello("a"))).await.unwrap();
+        b.write_all(&frame(&hello("b"))).await.unwrap();
+        a.write_all(&frame(&blur("A", 1))).await.unwrap();
+        b.write_all(&frame(&blur("B", 1))).await.unwrap();
+        next(&mut inc).await;
+        next(&mut inc).await;
+        let mut extra = connect(rt.path()).await;
+        assert!(closed(&mut extra).await);
+        // A slot frees up when one of the two goes away.
+        drop(a);
+        let mut again = None;
+        for _ in 0..50 {
+            let mut c = connect(rt.path()).await;
+            let _ = c.write_all(&frame(&hello("c"))).await;
+            let _ = c.write_all(&frame(&blur("C", 1))).await;
+            if let Ok(m) = timeout(
+                Duration::from_millis(100),
+                std::future::poll_fn(|cx| inc.as_mut().poll_next(cx)),
+            )
+            .await
+            {
+                again = m;
+                break;
+            }
+        }
+        assert_eq!(again.unwrap().host.browser, "c");
+    }
+
+    #[tokio::test]
+    async fn drop_leaves_a_socket_that_is_no_longer_ours() {
+        let rt = tempfile::tempdir().unwrap();
+        let l = IpcListener::bind(rt.path()).unwrap();
+        let path = socket_path(rt.path());
+        // Move ours aside (keeps its inode alive), put someone else's there.
+        let aside = rt.path().join("worklens").join("aside.sock");
+        std::fs::rename(&path, &aside).unwrap();
+        let _other = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        drop(l);
+        assert!(path.exists(), "drop removed a socket that was not ours");
+    }
+
+    #[tokio::test]
+    async fn a_non_socket_file_at_the_socket_path_is_refused_and_left_alone() {
+        let rt = tempfile::tempdir().unwrap();
+        let dir = rt.path().join("worklens");
+        std::fs::create_dir(&dir).unwrap();
+        let path = socket_path(rt.path());
+        std::fs::write(&path, b"precious").unwrap();
+        let err = IpcListener::bind(rt.path()).err().expect("must refuse");
+        assert!(matches!(err, IpcError::UnsafeDir(_)), "{err:?}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"precious");
+    }
+
+    #[tokio::test]
+    async fn an_unknown_message_type_after_hello_is_ignored() {
+        let rt = tempfile::tempdir().unwrap();
+        let l = IpcListener::bind(rt.path()).unwrap();
+        let mut inc = l.incoming();
+        let mut c = connect(rt.path()).await;
+        c.write_all(&frame(&hello("firefox"))).await.unwrap();
+        c.write_all(&raw_frame(br#"{"type":"future","x":1}"#))
+            .await
+            .unwrap();
+        c.write_all(&raw_frame(br#"{"type":"future2"}"#))
+            .await
+            .unwrap();
+        c.write_all(&frame(&blur("W", 9))).await.unwrap();
+        let m = next(&mut inc).await;
+        assert!(matches!(m.event, BrowserEvent::Blur(Blur { ts: 9, .. })));
+    }
+
+    #[tokio::test]
+    async fn an_unknown_type_before_hello_or_a_broken_known_type_closes() {
+        bad_connection_is_closed_alone(raw_frame(br#"{"type":"future"}"#)).await;
+        let mut b = frame(&hello("chromium"));
+        b.extend(raw_frame(br#"{"type":"focus","profile":"W"}"#));
+        bad_connection_is_closed_alone(b).await;
+    }
+
+    #[tokio::test]
+    async fn a_flooding_peer_does_not_starve_another_connection() {
+        let rt = tempfile::tempdir().unwrap();
+        let l = IpcListener::bind(rt.path()).unwrap();
+        let mut inc = l.incoming();
+        let mut flood = connect(rt.path()).await;
+        let mut bytes = frame(&hello("flooder"));
+        for i in 0..5000 {
+            bytes.extend(frame(&blur("F", i)));
+        }
+        let writer = tokio::spawn(async move {
+            let _ = flood.write_all(&bytes).await;
+            flood
+        });
+        let mut good = connect(rt.path()).await;
+        good.write_all(&frame(&hello("good"))).await.unwrap();
+        good.write_all(&frame(&blur("G", 1))).await.unwrap();
+        let mut seen = 0;
+        loop {
+            let m = next(&mut inc).await;
+            seen += 1;
+            if m.host.browser == "good" {
+                break;
+            }
+        }
+        assert!(
+            seen < 3000,
+            "good message arrived only after {seen} flood messages"
+        );
+        writer.abort();
+    }
+
+    #[test]
+    fn two_instances_racing_for_a_stale_socket_yield_exactly_one_winner() {
+        for _ in 0..20 {
+            let rt = tempfile::tempdir().unwrap();
+            let dir = rt.path().join("worklens");
+            std::fs::create_dir(&dir).unwrap();
+            drop(std::os::unix::net::UnixListener::bind(socket_path(rt.path())).unwrap());
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let handles: Vec<_> = (0..2)
+                .map(|_| {
+                    let (b, p) = (barrier.clone(), rt.path().to_path_buf());
+                    std::thread::spawn(move || {
+                        let runtime = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .unwrap();
+                        let guard = runtime.enter();
+                        b.wait();
+                        let r = IpcListener::bind(&p);
+                        drop(guard);
+                        (runtime, r)
+                    })
+                })
+                .collect();
+            let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+            let winners = results.iter().filter(|(_, r)| r.is_ok()).count();
+            assert_eq!(
+                winners,
+                1,
+                "{:?}",
+                results
+                    .iter()
+                    .map(|(_, r)| r.as_ref().err())
+                    .collect::<Vec<_>>()
+            );
+            for (_, r) in &results {
+                if let Err(e) = r {
+                    assert!(matches!(e, IpcError::AlreadyRunning), "{e:?}");
+                }
+            }
+            assert!(std::os::unix::net::UnixStream::connect(socket_path(rt.path())).is_ok());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn on_linux_ours_is_the_owner_of_proc_self() {
+        let rt = tempfile::tempdir().unwrap();
+        let uid = std::fs::metadata("/proc/self").unwrap().uid();
+        assert_eq!(our_uid(rt.path()).unwrap(), uid);
     }
 }
