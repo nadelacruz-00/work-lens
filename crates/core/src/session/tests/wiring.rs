@@ -1,1 +1,440 @@
+//! Every input through the gate into the log, the policy and the frame
+//! store (gate.rs "Driving the gate" and the Task 6 obligations).
+
 use super::*;
+use crate::capture::frames::FrameNotice;
+use crate::events::OWN_APP_ID;
+
+/// Recording, with the browser helper connected.
+async fn recording() -> Harness {
+    let h = harness();
+    h.session.start().await.unwrap();
+    h.session.set_helper_connected(true).await.unwrap();
+    h
+}
+
+/// A firefox focus at T0 resolved to Allow by a Work focus event at
+/// T0 + 150 ms that arrives at T0 + 200 ms. Returns the shell row id.
+async fn allowed_firefox(h: &Harness) -> i64 {
+    h.focus(firefox("Docs", 2, T0)).await;
+    h.advance(200).await;
+    let out = h
+        .session
+        .on_browser(browser_ev(BrowserKind::Focus, "Docs", T0 + 150))
+        .await
+        .unwrap();
+    assert!(
+        matches!(out, Some(BrowserOutcome::Stored { for_gate: true, .. })),
+        "{out:?}"
+    );
+    run_ready().await;
+    let shell = h.shell_rows().await;
+    let row = shell.last().expect("the allowed row");
+    assert_eq!(row.app_id.as_deref(), Some("firefox"));
+    assert!(!row.hidden);
+    row.id
+}
+
+fn row(rows: &[Row], id: i64) -> Row {
+    rows.iter().find(|r| r.id == id).cloned().unwrap()
+}
+
+#[tokio::test]
+async fn an_allowed_focus_writes_its_row_and_captures_after_the_settle() {
+    let h = recording().await;
+    h.focus(win("code", "main.rs", 1, T0)).await;
+    let rows = h.shell_rows().await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        (rows[0].app_id.as_deref(), rows[0].title.as_deref()),
+        (Some("code"), Some("main.rs"))
+    );
+    h.advance(1_499).await;
+    assert_eq!(h.capturer.calls(), 0);
+    h.advance(1).await;
+    assert_eq!(h.capturer.calls(), 1, "settle capture at 1.5 s");
+    assert_eq!(
+        h.i64(&format!(
+            "SELECT count(*) FROM frames WHERE event_id = {} AND state = 'captured'",
+            rows[0].id
+        ))
+        .await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn classless_and_own_windows_are_denied_by_the_gate_and_never_captured() {
+    let h = recording().await;
+    // A focused window without a class: EventLog alone would store it as
+    // a visible "unknown" row; the gate denies it.
+    h.focus(ShellFocus {
+        wm_class: None,
+        title: Some("Bank statement".into()),
+        window_id: Some(9),
+        hidden: false,
+        hidden_reason: None,
+        ts_ms: T0,
+    })
+    .await;
+    h.advance(5 * SEC).await;
+    h.focus(win(OWN_APP_ID, "WorkLens", 10, h.now())).await;
+    h.advance(5 * SEC).await;
+    let rows = h.shell_rows().await;
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows.iter()
+            .all(|r| r.hidden && r.title.is_none() && r.app_id.is_none())
+    );
+    assert_eq!(rows[0].hidden_reason.as_deref(), Some("no_work_signal"));
+    assert_eq!(rows[1].hidden_reason.as_deref(), Some("self"));
+    assert_eq!(h.capturer.calls(), 0, "never captured");
+    h.assert_privacy().await;
+}
+
+#[tokio::test]
+async fn a_waiting_browser_focus_writes_nothing_and_is_denied_at_until_ms() {
+    let h = recording().await;
+    h.focus(win("code", "main.rs", 1, T0)).await;
+    h.advance(SEC).await;
+    assert_eq!(h.timer.armed(), 1, "code's settle timer");
+
+    h.focus(firefox("Bank", 2, T0 + SEC)).await;
+    let rows = h.shell_rows().await;
+    assert_eq!(rows.len(), 1, "Wait writes nothing yet");
+    assert_eq!(rows[0].ended_at, None, "the previous row stays open");
+    assert_eq!(
+        h.timer.armed(),
+        1,
+        "the previous event's settle timer stopped; only the wait timer is armed"
+    );
+
+    h.advance(499).await;
+    assert_eq!(h.shell_rows().await.len(), 1);
+    h.advance(1).await;
+    let rows = h.shell_rows().await;
+    assert_eq!(rows.len(), 2, "decided again at until_ms");
+    assert_eq!(rows[0].ended_at, Some(T0 + SEC));
+    assert_eq!(
+        (
+            rows[1].started_at,
+            rows[1].hidden,
+            rows[1].hidden_reason.as_deref()
+        ),
+        (T0 + SEC, true, Some("no_work_signal")),
+        "the row keeps the focus timestamp"
+    );
+    h.advance(2 * MIN).await;
+    assert_eq!(h.capturer.calls(), 0);
+    h.assert_privacy().await;
+}
+
+#[tokio::test]
+async fn a_browser_event_resolves_the_wait_and_the_row_keeps_the_focus_ts() {
+    let h = recording().await;
+    let id = allowed_firefox(&h).await;
+    let rows = h.rows().await;
+    let shell = row(&rows, id);
+    assert_eq!(shell.started_at, T0, "dated at the focus, not the event");
+    assert_eq!(shell.title.as_deref(), Some("Docs — Mozilla Firefox"));
+    assert_eq!(
+        rows.iter().filter(|r| r.source == "browser").count(),
+        1,
+        "the browser event is stored"
+    );
+    assert_eq!(
+        h.timer.armed(),
+        1,
+        "the wait timer is gone; the settle is armed"
+    );
+    h.advance(1_500).await;
+    assert_eq!(h.capturer.calls(), 1);
+}
+
+#[tokio::test]
+async fn a_blur_before_the_first_capture_hides_the_row_and_cancels_the_settle() {
+    let h = recording().await;
+    let id = allowed_firefox(&h).await;
+    h.advance(500).await;
+    h.session
+        .on_browser(browser_ev(BrowserKind::Blur, "", h.now()))
+        .await
+        .unwrap();
+    run_ready().await;
+    let shell = row(&h.rows().await, id);
+    assert!(shell.hidden);
+    assert_eq!(shell.hidden_reason.as_deref(), Some("no_work_signal"));
+    assert_eq!((shell.title, shell.app_id), (None, None));
+    h.advance(5 * SEC).await;
+    assert_eq!(h.capturer.calls(), 0, "the settle capture was cancelled");
+    h.assert_privacy().await;
+}
+
+#[tokio::test]
+async fn a_blur_after_the_first_capture_stops_periodic_capture() {
+    let h = recording().await;
+    let id = allowed_firefox(&h).await;
+    h.advance(1_500).await;
+    assert_eq!(h.capturer.calls(), 1);
+    h.session
+        .on_browser(browser_ev(BrowserKind::Blur, "", h.now()))
+        .await
+        .unwrap();
+    h.advance(3 * MIN).await;
+    assert_eq!(h.capturer.calls(), 1, "no periodic capture after the blur");
+    assert!(!row(&h.rows().await, id).hidden, "a captured row stays");
+}
+
+#[tokio::test]
+async fn a_revoked_earlier_row_is_hidden() {
+    let h = recording().await;
+    let docs = allowed_firefox(&h).await;
+    h.advance(300).await;
+    // Focus moves on before the firefox window was captured ...
+    h.focus(win("code", "main.rs", 1, h.now())).await;
+    h.advance(100).await;
+    // ... and the allowing profile's blur shows the event was not its own.
+    h.session
+        .on_browser(browser_ev(BrowserKind::Blur, "", h.now()))
+        .await
+        .unwrap();
+    run_ready().await;
+    let rows = h.rows().await;
+    let revoked = row(&rows, docs);
+    assert!(revoked.hidden && revoked.title.is_none());
+    assert_eq!(revoked.hidden_reason.as_deref(), Some("no_work_signal"));
+    let code = rows.iter().find(|r| r.app_id.as_deref() == Some("code"));
+    assert!(code.is_some_and(|r| !r.hidden), "the current row is kept");
+    h.advance(1_500).await;
+    assert_eq!(h.capturer.calls(), 1, "code is still captured");
+    h.assert_privacy().await;
+}
+
+#[tokio::test]
+async fn a_helper_disconnect_hides_an_uncaptured_allow_as_helper_offline() {
+    let h = recording().await;
+    let id = allowed_firefox(&h).await;
+    h.session.set_helper_connected(false).await.unwrap();
+    run_ready().await;
+    let shell = row(&h.rows().await, id);
+    assert!(shell.hidden && shell.title.is_none());
+    assert_eq!(shell.hidden_reason.as_deref(), Some("helper_offline"));
+    h.advance(5 * SEC).await;
+    assert_eq!(h.capturer.calls(), 0);
+
+    // With no helper a browser window is denied at once (no wait).
+    h.focus(firefox("Mail", 3, h.now())).await;
+    let last = h.shell_rows().await.pop().unwrap();
+    assert_eq!(last.hidden_reason.as_deref(), Some("helper_offline"));
+    h.assert_privacy().await;
+}
+
+#[tokio::test]
+async fn no_focus_closes_the_open_row_without_capture() {
+    let h = recording().await;
+    h.focus(win("code", "main.rs", 1, T0)).await;
+    h.advance(500).await;
+    h.focus(no_focus(T0 + 500)).await;
+    let rows = h.shell_rows().await;
+    assert_eq!(rows.len(), 1, "nothing opened");
+    assert_eq!(rows[0].ended_at, Some(T0 + 500));
+    h.advance(5 * SEC).await;
+    assert_eq!(h.capturer.calls(), 0);
+}
+
+#[tokio::test]
+async fn inputs_while_not_recording_are_not_written_and_the_last_focus_is_replayed() {
+    let h = harness();
+    h.focus(win("code", "main.rs", 1, T0)).await;
+    assert!(
+        h.session
+            .on_browser(browser_ev(BrowserKind::Focus, "Docs", T0))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let unpaired = BrowserEvent {
+        token_ok: false,
+        ..browser_ev(BrowserKind::Focus, "Docs", T0)
+    };
+    assert_eq!(
+        h.session.on_browser(unpaired).await.unwrap(),
+        Some(BrowserOutcome::PairingRequest {
+            profile: "Work".into()
+        }),
+        "a pairing request is reported even while idle"
+    );
+    assert!(h.rows().await.is_empty());
+
+    h.advance(MIN).await;
+    h.session.start().await.unwrap();
+    let rows = h.shell_rows().await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        (rows[0].app_id.as_deref(), rows[0].started_at),
+        (Some("code"), T0 + MIN),
+        "replayed at the start instant"
+    );
+    h.advance(1_500).await;
+    assert_eq!(h.capturer.calls(), 1);
+
+    h.session.pause(None).await.unwrap();
+    let paused_at = h.now();
+    h.focus(win("term", "bash", 3, h.now())).await;
+    h.advance(MIN).await;
+    assert_eq!(h.capturer.calls(), 1, "nothing captured while paused");
+    let rows = h.shell_rows().await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].ended_at, Some(paused_at));
+
+    h.session.resume().await.unwrap();
+    let rows = h.shell_rows().await;
+    assert_eq!(
+        (rows[1].app_id.as_deref(), rows[1].started_at),
+        (Some("term"), h.now())
+    );
+}
+
+#[tokio::test]
+async fn a_lock_closes_the_row_stops_capture_and_ignores_focus_until_unlocked() {
+    let h = recording().await;
+    h.focus(win("code", "main.rs", 1, T0)).await;
+    h.session
+        .on_session_signal(SessionSignal::Locked, T0 + 500)
+        .await
+        .unwrap();
+    h.advance(5 * SEC).await;
+    assert_eq!(h.capturer.calls(), 0, "the settle capture was cancelled");
+    h.focus(win("term", "bash", 3, h.now())).await;
+    let shell = h.shell_rows().await;
+    assert_eq!(shell[0].ended_at, Some(T0 + 500));
+    assert!(
+        shell.iter().all(|r| r.app_id.as_deref() != Some("term")),
+        "no work row inside the gap"
+    );
+    h.session
+        .on_session_signal(SessionSignal::Unlocked, h.now())
+        .await
+        .unwrap();
+    h.focus(win("term", "bash", 3, h.now())).await;
+    h.advance(1_500).await;
+    assert_eq!(h.capturer.calls(), 1);
+}
+
+fn capture_notices(notices: &[FrameNotice]) -> usize {
+    notices
+        .iter()
+        .filter(|n| {
+            matches!(
+                n,
+                FrameNotice::Capture {
+                    error: CaptureError::Capture(_),
+                    ..
+                }
+            )
+        })
+        .count()
+}
+
+#[tokio::test]
+async fn capturer_failures_reach_the_user_once_per_failure_streak() {
+    let h = recording().await;
+    h.capturer.fail.store(true, Ordering::SeqCst);
+    h.focus(win("code", "main.rs", 1, T0)).await;
+    h.advance(1_500).await;
+    h.advance(MIN).await;
+    h.advance(MIN).await;
+    assert_eq!(h.capturer.calls(), 3);
+    assert_eq!(capture_notices(&h.session.take_notices().await), 1);
+
+    h.capturer.fail.store(false, Ordering::SeqCst);
+    h.advance(MIN).await; // a kept frame ends the streak
+    h.capturer.fail.store(true, Ordering::SeqCst);
+    h.advance(MIN).await;
+    h.advance(MIN).await;
+    assert_eq!(h.capturer.calls(), 6);
+    assert_eq!(
+        capture_notices(&h.session.take_notices().await),
+        1,
+        "a new streak raises one new notice"
+    );
+}
+
+#[tokio::test]
+async fn hiding_an_app_hides_its_rows_discards_its_frames_and_hides_later_focus() {
+    let h = recording().await;
+    h.focus(win("code", "secret.rs", 1, T0)).await;
+    h.advance(1_500).await;
+    assert_eq!(h.capturer.calls(), 1);
+    h.focus(win("term", "bash", 3, h.now())).await;
+
+    assert_eq!(h.session.hide_app("code").await.unwrap(), 1);
+    let rows = h.shell_rows().await;
+    assert!(rows[0].hidden && rows[0].title.is_none() && rows[0].app_id.is_none());
+    assert_eq!(rows[0].hidden_reason.as_deref(), Some("hidden_app"));
+    assert!(!rows[1].hidden, "other apps are untouched");
+    assert_eq!(
+        h.text(&format!(
+            "SELECT state FROM frames WHERE event_id = {}",
+            rows[0].id
+        ))
+        .await
+        .as_deref(),
+        Some("purged"),
+        "its frame never reaches the LLM"
+    );
+
+    h.focus(win("code", "secret.rs", 1, h.now())).await;
+    h.advance(5 * SEC).await;
+    let last = h.shell_rows().await.pop().unwrap();
+    assert_eq!(last.hidden_reason.as_deref(), Some("hidden_app"));
+    assert_eq!(h.capturer.calls(), 1, "a hidden app is never captured");
+    h.assert_privacy().await;
+}
+
+#[tokio::test]
+async fn hiding_the_focused_app_drops_a_capture_already_in_flight() {
+    let h = recording().await;
+    let hold = Arc::new(Semaphore::new(0));
+    *h.capturer.hold.lock().unwrap() = Some(hold.clone());
+    h.focus(win("code", "secret.rs", 1, T0)).await;
+    h.advance(1_500).await;
+    assert_eq!(h.capturer.calls(), 1, "the capture is running, unlocked");
+
+    h.session.hide_app("code").await.unwrap();
+    hold.add_permits(1);
+    run_ready().await;
+    assert_eq!(
+        h.i64("SELECT count(*) FROM frames").await,
+        0,
+        "the frame finished after the hide is dropped"
+    );
+    h.assert_privacy().await;
+}
+
+#[tokio::test]
+async fn the_frame_key_is_fetched_before_the_session_lock() {
+    let h = harness();
+    let hold = Arc::new(Semaphore::new(0));
+    *h.keys.hold.lock().unwrap() = Some(hold.clone());
+    let session = h.session.clone();
+    let start = tokio::spawn(async move { session.start().await });
+    run_ready().await;
+    assert_eq!(h.keys.calls.load(Ordering::SeqCst), 1);
+    // The keystore is still answering, yet the session is not locked (a
+    // lock held across the key would make this time out).
+    let status = tokio::time::timeout(std::time::Duration::from_millis(50), h.session.status())
+        .await
+        .expect("the session lock is free while the key is fetched");
+    assert_eq!(status.phase, Phase::Idle);
+    h.focus(win("code", "main.rs", 1, T0)).await;
+
+    hold.add_permits(1);
+    start.await.unwrap().unwrap();
+    assert_eq!(h.phase().await, Phase::Recording);
+    assert_eq!(
+        h.shell_rows().await.len(),
+        1,
+        "the focus seen meanwhile is replayed"
+    );
+}

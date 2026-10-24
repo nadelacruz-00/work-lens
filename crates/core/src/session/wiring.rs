@@ -7,10 +7,10 @@ use crate::capture::CaptureError;
 use crate::capture::policy::{Frame, FrameSink};
 use crate::events::browser::{BrowserEvent, BrowserOutcome};
 use crate::events::gate::GateDecision;
-use crate::events::{FocusOutcome, SessionOutcome, SessionSignal, ShellFocus};
+use crate::events::{FocusOutcome, HiddenReason, SessionOutcome, SessionSignal, ShellFocus};
 use crate::time::Millis;
 
-use super::{AwayReason, Phase, SessionError, SessionState, Shared, Storage};
+use super::{AwayReason, Pending, Phase, SessionError, SessionState, Shared, Storage};
 
 impl SessionState {
     /// A shell focus: remembered always, routed only while recording.
@@ -19,6 +19,7 @@ impl SessionState {
         shared: &Shared,
         focus: ShellFocus,
     ) -> Result<(), SessionError> {
+        let focus = self.mark_hidden_app(focus);
         self.last_focus = Some(focus.clone());
         if self.phase != Phase::Recording {
             return Ok(());
@@ -35,9 +36,110 @@ impl SessionState {
     ) -> Result<(), SessionError> {
         self.cancel_pending();
         let decision = self.gate.decide(&focus, self.helper_connected);
+        self.hide_revoked()?;
         match decision {
-            GateDecision::Wait { .. } => Ok(()),
+            GateDecision::Wait { until_ms } => {
+                // Nothing is written yet; the previous event's capture stops
+                // now (its row stays open until this focus is decided).
+                self.policy.on_gate_change(decision);
+                self.current_row = None;
+                self.arm_wait(shared, focus, until_ms);
+                Ok(())
+            }
             _ => self.write_focus(shared, &focus, decision),
+        }
+    }
+
+    /// Step 4: one timer per pending focus, at `until_ms`.
+    fn arm_wait(&mut self, shared: &Shared, focus: ShellFocus, until_ms: Millis) {
+        let token = self.new_token();
+        let delay = u64::try_from(until_ms.saturating_sub(self.now())).unwrap_or(0);
+        let timer = self.spawn_timer(shared, delay, "gate wait", move |st, shared| {
+            st.on_wait_elapsed(shared, token)
+        });
+        self.pending = Some(Pending {
+            focus,
+            token,
+            timer,
+        });
+    }
+
+    /// The wait timer `token` fired: decide again (never Wait at or after
+    /// `until_ms`) and act on the answer.
+    fn on_wait_elapsed(&mut self, shared: &Shared, token: u64) -> Result<(), SessionError> {
+        if self.pending.as_ref().map(|p| p.token) != Some(token) {
+            return Ok(());
+        }
+        let Some(pending) = self.pending.take() else {
+            return Ok(());
+        };
+        self.decide_and_write(shared, pending.focus)
+    }
+
+    /// Step 6: hide every earlier row the gate revoked.
+    fn hide_revoked(&mut self) -> Result<(), SessionError> {
+        for r in self.gate.take_revoked() {
+            self.hide_rows(&[r.event_id], r.reason)?;
+        }
+        Ok(())
+    }
+
+    /// Hides rows after the fact: capture of each stops first (an in-flight
+    /// tick then drops its frame), then the row loses title, URL and app,
+    /// then its frames are discarded (R20) so none reaches the LLM.
+    fn hide_rows(&mut self, ids: &[i64], reason: HiddenReason) -> Result<usize, SessionError> {
+        let mut hidden = 0;
+        for &id in ids {
+            self.policy.on_event_closed(id);
+            if self.log.hide_shell_row(&self.storage.store, id, reason)? {
+                hidden += 1;
+            }
+        }
+        self.storage
+            .frames
+            .discard_event_frames(&self.storage.store, ids)?;
+        Ok(hidden)
+    }
+
+    /// A changed decision for the current focus (browser event, helper
+    /// disconnect), acted on as in step 1 (gate.rs steps 3 and 5).
+    fn apply_gate_change(
+        &mut self,
+        shared: &Shared,
+        decision: GateDecision,
+    ) -> Result<(), SessionError> {
+        if let Some(pending) = self.pending.take() {
+            // A pending wait resolved (Allow) or denied (helper offline):
+            // write its row now, dated at the focus.
+            if let Some(timer) = pending.timer {
+                timer.abort();
+            }
+            return self.write_focus(shared, &pending.focus, decision);
+        }
+        // A revoked Allow cancels the settle; `Allow { periodic_allowed:
+        // false }` is re-checked by the next periodic tick.
+        self.policy.on_gate_change(decision);
+        if let (GateDecision::Deny { reason }, Some(row)) = (decision, self.current_row) {
+            self.hide_rows(&[row], reason)?;
+        }
+        Ok(())
+    }
+
+    /// A focus of an app hidden after the fact is hidden itself.
+    fn mark_hidden_app(&self, focus: ShellFocus) -> ShellFocus {
+        let hidden = focus
+            .wm_class
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|c| self.hidden_apps.contains(c));
+        if hidden && !focus.hidden {
+            ShellFocus {
+                hidden: true,
+                hidden_reason: Some(HiddenReason::HiddenApp),
+                ..focus
+            }
+        } else {
+            focus
         }
     }
 
@@ -83,8 +185,20 @@ impl SessionState {
         shared: &Shared,
         event: &BrowserEvent,
     ) -> Result<Option<BrowserOutcome>, SessionError> {
-        let _ = (shared, event);
-        Ok(None)
+        // Only an unpaired profile's pairing request is reported (nothing is
+        // stored for it) while not recording.
+        if self.phase != Phase::Recording && event.token_ok {
+            return Ok(None);
+        }
+        let outcome = self.log.on_browser(&self.storage.store, event)?;
+        if outcome.for_gate() {
+            let change = self.gate.on_browser_event(event);
+            self.hide_revoked()?;
+            if let Some(decision) = change {
+                self.apply_gate_change(shared, decision)?;
+            }
+        }
+        Ok(Some(outcome))
     }
 
     /// Lock, idle and sleep (and their ends) while recording or paused: the
@@ -132,28 +246,88 @@ impl SessionState {
         shared: &Shared,
         connected: bool,
     ) -> Result<(), SessionError> {
-        let _ = (shared, connected);
+        let was = std::mem::replace(&mut self.helper_connected, connected);
+        if was && !connected {
+            tracing::info!("browser helper disconnected");
+            if let Some(decision) = self.gate.on_helper_disconnected() {
+                self.apply_gate_change(shared, decision)?;
+            }
+        }
         Ok(())
     }
 
+    /// R20: hides `app_id`'s rows of the current (or last) recording, open
+    /// or closed, discards their frames and hides its later focuses. A
+    /// pending focus of the app is routed again, now hidden.
     pub(super) fn hide_app(
         &mut self,
         shared: &Shared,
         app_id: &str,
     ) -> Result<usize, SessionError> {
-        let _ = (shared, app_id);
-        Ok(0)
+        let app_id = app_id.trim();
+        if app_id.is_empty() {
+            return Ok(0);
+        }
+        self.hidden_apps.insert(app_id.to_owned());
+        let since: Option<Millis> = match self.session_id {
+            Some(id) => Some(self.storage.store.conn().query_row(
+                "SELECT started_at FROM sessions WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )?),
+            None => None,
+        };
+        let ids: Vec<i64> = match since {
+            Some(since) => self
+                .storage
+                .store
+                .conn()
+                .prepare(
+                    "SELECT id FROM events
+                     WHERE source = 'shell' AND afk = 0 AND hidden = 0 AND app_id = ?1
+                       AND (ended_at IS NULL OR started_at >= ?2)
+                     ORDER BY id",
+                )?
+                .query_map(rusqlite::params![app_id, since], |r| r.get(0))?
+                .collect::<Result<_, _>>()?,
+            None => Vec::new(),
+        };
+        let hidden = self.hide_rows(&ids, HiddenReason::HiddenApp)?;
+        let pending_is_app = self
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.focus.wm_class.as_deref().map(str::trim) == Some(app_id));
+        if pending_is_app && let Some(pending) = self.pending.take() {
+            if let Some(timer) = pending.timer {
+                timer.abort();
+            }
+            let focus = self.mark_hidden_app(pending.focus);
+            self.decide_and_write(shared, focus)?;
+        }
+        tracing::info!(rows = hidden, "app hidden after the fact");
+        Ok(hidden)
     }
 }
 
 impl FrameSink for Storage {
     fn accept(&mut self, frame: Frame) {
+        // A kept frame ends a capturer failure streak.
+        self.capture_failing = false;
         if let Err(e) = self.frames.accept(&self.store, frame) {
             tracing::error!(error = %e, "frame not stored");
         }
     }
 
+    /// One notice per capturer failure streak: the policy reports every
+    /// failed tick, the user sees the first.
     fn capture_error(&mut self, event_id: i64, error: &CaptureError) {
+        if matches!(error, CaptureError::Capture(_)) {
+            if self.capture_failing {
+                tracing::debug!(event_id, "capture still failing; notice not repeated");
+                return;
+            }
+            self.capture_failing = true;
+        }
         self.frames.capture_error(event_id, error);
     }
 }
