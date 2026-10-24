@@ -41,7 +41,7 @@
 
 use std::fmt;
 
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
 use crate::events::browser::{BrowserEvent, BrowserKind, clean_url};
@@ -53,6 +53,8 @@ use crate::time::Millis;
 
 /// Profile names (from the extension or a rename) are cut to this many bytes.
 pub const MAX_PROFILE_NAME_BYTES: usize = 256;
+/// The stored browser name is cut to this many bytes.
+pub const MAX_BROWSER_BYTES: usize = 64;
 /// Hex characters in a pairing token (32 bytes).
 pub const TOKEN_HEX_LEN: usize = 64;
 
@@ -117,6 +119,10 @@ pub enum PairingError {
     InvalidToken,
     #[error("browser profile name is empty")]
     EmptyName,
+    /// The profile's browser is unknown or not supported, so it could never
+    /// authorise a window: it cannot be approved.
+    #[error("this profile's browser is not supported; it cannot be approved")]
+    UnsupportedBrowser,
     #[error(transparent)]
     Store(#[from] StoreError),
 }
@@ -161,8 +167,20 @@ fn profile_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BrowserProfile> {
     })
 }
 
+fn row_by_hash(store: &Store, hash: &str) -> Result<Option<BrowserProfile>, PairingError> {
+    Ok(store
+        .conn()
+        .query_row(
+            &format!("SELECT {PROFILE_COLUMNS} FROM browser_profiles WHERE token_sha256 = ?1"),
+            params![hash],
+            profile_row,
+        )
+        .optional()?)
+}
+
 /// The token's row, inserting it as pending (bound to `browser`, named
-/// `profile_name`) when unknown. A known token's row is never changed here.
+/// `profile_name`) when unknown. A known token's row is never changed here,
+/// and its message's name is not checked (only an insert needs one).
 fn observe_row(
     store: &Store,
     browser: &str,
@@ -170,23 +188,23 @@ fn observe_row(
     token: &PairingToken,
     at: Millis,
 ) -> Result<BrowserProfile, PairingError> {
-    let name = clean_name(profile_name)?;
     let hash = token.sha256_hex();
-    let inserted = store.conn().execute(
+    if let Some(row) = row_by_hash(store, &hash)? {
+        return Ok(row);
+    }
+    let name = clean_name(profile_name)?;
+    let browser = truncate_utf8(browser.trim(), MAX_BROWSER_BYTES).trim_end();
+    store.conn().execute(
         "INSERT INTO browser_profiles (browser, name, token_sha256, first_seen)
          VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT (token_sha256) DO NOTHING",
-        params![browser.trim(), name, hash, at],
+        params![browser, name, hash, at],
     )?;
-    let row = store.conn().query_row(
-        &format!("SELECT {PROFILE_COLUMNS} FROM browser_profiles WHERE token_sha256 = ?1"),
-        params![hash],
-        profile_row,
-    )?;
-    if inserted > 0 {
-        // Never the token or the name: the id and browser are enough.
-        tracing::info!(profile_id = row.id, browser = %row.browser, "browser profile asks to pair");
-    }
+    let row = row_by_hash(store, &hash)?.ok_or(PairingError::Store(StoreError::Corrupt(
+        "browser profile row vanished after insert".into(),
+    )))?;
+    // Never the token or the name: the id and browser are enough.
+    tracing::info!(profile_id = row.id, browser = %row.browser, "browser profile asks to pair");
     Ok(row)
 }
 
@@ -203,9 +221,31 @@ pub fn observe(
     Ok(observe_row(store, browser, profile_name, token, at)?.status)
 }
 
+/// One allow-list row by id.
+pub fn profile(store: &Store, id: i64) -> Result<Option<BrowserProfile>, PairingError> {
+    Ok(store
+        .conn()
+        .query_row(
+            &format!("SELECT {PROFILE_COLUMNS} FROM browser_profiles WHERE id = ?1"),
+            params![id],
+            profile_row,
+        )
+        .optional()?)
+}
+
 /// Approve a pending or ignored profile. False when unknown, already
-/// approved or revoked.
+/// approved or revoked; [`PairingError::UnsupportedBrowser`] when its bound
+/// browser is empty or has no family (it could never authorise a window).
 pub fn approve(store: &Store, id: i64, at: Millis) -> Result<bool, PairingError> {
+    let Some(row) = profile(store, id)? else {
+        return Ok(false);
+    };
+    if !matches!(row.status, TokenStatus::Pending | TokenStatus::Ignored) {
+        return Ok(false);
+    }
+    if browser_family(&row.browser).is_none() {
+        return Err(PairingError::UnsupportedBrowser);
+    }
     let n = store.conn().execute(
         "UPDATE browser_profiles SET approved_at = ?2, ignored_at = NULL
          WHERE id = ?1 AND approved_at IS NULL AND revoked_at IS NULL",
@@ -258,6 +298,14 @@ pub fn pending(store: &Store) -> Result<Vec<BrowserProfile>, PairingError> {
     list(
         store,
         "approved_at IS NULL AND ignored_at IS NULL AND revoked_at IS NULL",
+    )
+}
+
+/// Ignored requests, oldest first (the Privacy view can approve them).
+pub fn ignored(store: &Store) -> Result<Vec<BrowserProfile>, PairingError> {
+    list(
+        store,
+        "ignored_at IS NOT NULL AND approved_at IS NULL AND revoked_at IS NULL",
     )
 }
 
@@ -641,17 +689,71 @@ mod tests {
     }
 
     #[test]
-    fn a_profile_first_seen_from_an_unknown_browser_never_authorises() {
+    fn a_profile_of_an_unknown_or_unmapped_browser_cannot_be_approved() {
         let (store, _) = setup();
-        let m = msg(None, TOKEN, BrowserKind::Focus, NOW);
-        admit(&store, &m, NOW).unwrap();
-        let p = only_pending(&store);
-        assert_eq!(p.browser, "");
-        approve(&store, p.id, NOW).unwrap();
-        let (status, ev) = admit(&store, &focus(TOKEN, NOW), NOW).unwrap();
-        assert_eq!((status, ev.browser), (TokenStatus::Approved, None));
-        // Unknown again is no match either.
+        for (browser, raw) in [(None, TOKEN), (Some("thorium-browser"), OTHER)] {
+            let m = msg(browser, raw, BrowserKind::Focus, NOW);
+            admit(&store, &m, NOW).unwrap();
+            let p = pending(&store)
+                .unwrap()
+                .into_iter()
+                .find(|p| p.browser == browser.unwrap_or_default())
+                .unwrap();
+            assert!(
+                matches!(
+                    approve(&store, p.id, NOW),
+                    Err(PairingError::UnsupportedBrowser)
+                ),
+                "{browser:?}"
+            );
+            let (status, ev) = admit(&store, &m, NOW).unwrap();
+            assert_eq!((status, ev.token_ok), (TokenStatus::Pending, false));
+        }
+        assert_eq!(pending(&store).unwrap().len(), 2, "still asking");
+    }
+
+    #[test]
+    fn a_known_token_is_admitted_whatever_name_it_sends() {
+        let (store, _) = setup();
+        observe(&store, "chromium", "Work", &token(TOKEN), NOW).unwrap();
+        approve(&store, only_pending(&store).id, NOW).unwrap();
+        let mut m = focus(TOKEN, NOW);
+        m.profile = "   ".into();
         let (status, ev) = admit(&store, &m, NOW).unwrap();
-        assert_eq!((status, ev.browser), (TokenStatus::Approved, None));
+        assert_eq!(
+            (status, ev.profile.as_str()),
+            (TokenStatus::Approved, "Work")
+        );
+        assert_eq!(
+            observe(&store, "chromium", "", &token(TOKEN), NOW).unwrap(),
+            TokenStatus::Approved
+        );
+    }
+
+    #[test]
+    fn ignored_requests_are_listed_and_can_still_be_approved() {
+        let (store, _) = setup();
+        observe(&store, "chromium", "Work", &token(TOKEN), NOW).unwrap();
+        let id = only_pending(&store).id;
+        ignore(&store, id, NOW + 1).unwrap();
+        let listed = ignored(&store).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!((listed[0].id, listed[0].status), (id, TokenStatus::Ignored));
+        assert!(approve(&store, id, NOW + 2).unwrap());
+        assert!(ignored(&store).unwrap().is_empty());
+        assert_eq!(approved(&store).unwrap()[0].id, id);
+    }
+
+    #[test]
+    fn the_stored_browser_is_cut_to_64_bytes_on_a_char_boundary() {
+        let (store, _) = setup();
+        // 63 ASCII bytes then a 2-byte char straddling the limit.
+        let long = format!("{}\u{e9}tail", "b".repeat(63));
+        observe(&store, &long, "Work", &token(TOKEN), NOW).unwrap();
+        let p = only_pending(&store);
+        assert_eq!(p.browser, "b".repeat(63));
+        let exact = "c".repeat(64);
+        observe(&store, &format!("{exact}d"), "Work", &token(OTHER), NOW).unwrap();
+        assert!(pending(&store).unwrap().iter().any(|p| p.browser == exact));
     }
 }

@@ -654,6 +654,12 @@ impl Session {
         Ok(pairing::pending(&st.storage.store)?)
     }
 
+    /// Ignored requests, oldest first (approve one to un-ignore it).
+    pub async fn ignored_profiles(&self) -> Result<Vec<BrowserProfile>, SessionError> {
+        let st = self.shared.lock().await;
+        Ok(pairing::ignored(&st.storage.store)?)
+    }
+
     /// Approved profiles, oldest first.
     pub async fn approved_profiles(&self) -> Result<Vec<BrowserProfile>, SessionError> {
         let st = self.shared.lock().await;

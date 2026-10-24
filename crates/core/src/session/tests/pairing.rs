@@ -151,6 +151,8 @@ async fn revoked_and_ignored_profiles_are_dropped() {
     let other = h.session.pending_profiles().await.unwrap()[0].id;
     assert!(h.session.ignore_profile(other).await.unwrap());
     assert!(h.session.pending_profiles().await.unwrap().is_empty());
+    let ignored = h.session.ignored_profiles().await.unwrap();
+    assert_eq!(ignored.iter().map(|p| p.id).collect::<Vec<_>>(), [other]);
 
     h.session.start().await.unwrap();
     h.session.set_helper_connected(true).await.unwrap();
