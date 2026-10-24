@@ -210,7 +210,7 @@ fn events_buffered_before_the_probe_are_replayed_not_measured() {
         let line = rx
             .recv_timeout(Duration::from_secs(10))
             .expect("the probe never saw the host connect");
-        if line.contains("host connected") {
+        if line.starts_with("worklens: host connected:") {
             break line;
         }
     };
