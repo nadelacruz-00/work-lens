@@ -249,7 +249,9 @@ impl SessionState {
         let was = std::mem::replace(&mut self.helper_connected, connected);
         if was && !connected {
             tracing::info!("browser helper disconnected");
-            if let Some(decision) = self.gate.on_helper_disconnected() {
+            let change = self.gate.on_helper_disconnected();
+            self.hide_revoked()?;
+            if let Some(decision) = change {
                 self.apply_gate_change(shared, decision)?;
             }
         }

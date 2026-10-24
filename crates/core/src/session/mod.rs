@@ -44,6 +44,24 @@
 //! with [`FrameStore::await_in_flight`] (which locks for itself) and runs
 //! pass 2 without the lock. Timers (capture, batch window, gate wait, timed
 //! pause) are tasks that hold a `Weak` to the state and lock it only to act.
+//!
+//! # Stop & Summarize
+//!
+//! Under the lock: phase `summarizing`; the open shell row is closed through
+//! the gate (NoFocus) and every other open row (browser rows, an AFK gap)
+//! at the Stop instant, since pass 2 counts open rows as zero; the open
+//! batch is sent and spilled batches are retried once. The retry runs
+//! *before* the queue closes: a closed `FrameStore` sends nothing, so
+//! "retry spills" (spec 344-345) can only mean sending them alongside the
+//! last batch. Then, without the lock, `await_in_flight` closes the queue
+//! and waits for all of them (60 s ceiling), and pass 2 runs on the day
+//! (ruling R8). See `stop` for the outcomes.
+//!
+//! # Launch recovery
+//!
+//! [`Session::open`] (app launch) reports frames lost from memory and
+//! closes rows a crash left open at the last known activity; see
+//! [`LaunchRecovery`] and the `recovery` module for the attribution rule.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
