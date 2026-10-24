@@ -1712,6 +1712,11 @@ mod tests {
             ("firefox", "chromium", "Gmail - Chromium"),
             ("zen", "google-chrome", "Gmail - Google Chrome"),
             ("librewolf", "brave-browser", "Gmail - Brave"),
+            // Every Firefox-based browser is its own family (ruling S9).
+            ("zen", "firefox", "Gmail — Mozilla Firefox"),
+            ("firefox", "app.zen_browser.zen", "Gmail — Zen Browser"),
+            ("librewolf", "firefox", "Gmail — Mozilla Firefox"),
+            ("firefox", "librewolf", "Gmail — LibreWolf"),
             // Each Chromium-based browser is its own family.
             ("chrome", "chromium", "Gmail - Chromium"),
             ("brave", "google-chrome", "Gmail - Google Chrome"),
@@ -1735,8 +1740,7 @@ mod tests {
             ("firefox", "firefox", "Gmail — Mozilla Firefox"),
             ("firefox", "org.mozilla.firefox", "Gmail — Mozilla Firefox"),
             ("zen", "app.zen_browser.zen", "Gmail — Zen Browser"),
-            // Firefox forks share the Firefox family (ruling S2).
-            ("zen", "firefox", "Gmail — Mozilla Firefox"),
+            ("librewolf", "librewolf", "Gmail — LibreWolf"),
             ("chromium", "org.chromium.Chromium", "Gmail - Chromium"),
             ("chrome", "google-chrome", "Gmail - Google Chrome"),
             ("brave", "brave-browser", "Gmail - Brave"),
@@ -1765,6 +1769,26 @@ mod tests {
             h.browser(from(browser, focus_ev(WORK, "Gmail", T0 + 80)), T0 + 80);
             assert_eq!(h.expire(), NO_WORK, "{browser:?}");
             assert_eq!(h.allows(WORK_WIN), 0, "{browser:?}");
+            h.assert_privacy();
+        }
+    }
+
+    #[test]
+    fn a_pwa_window_is_never_authorised_even_by_a_matching_event() {
+        for (browser, class) in [
+            ("chrome", "chrome-mjoklplbddabcmpepnokjaffbmgbkkgg-Default"),
+            ("brave", "brave-mjoklplbddabcmpepnokjaffbmgbkkgg-Default"),
+            ("chromium", "crx_mjoklplbddabcmpepnokjaffbmgbkkgg"),
+            ("firefox", "FFPWA-01HZX8Q4W8K6M2N3P4R5S6T7V8"),
+        ] {
+            let mut h = H::new();
+            h.shell(win(class, "Gmail", WORK_WIN, T0));
+            h.browser(
+                from(Some(browser), focus_ev(WORK, "Gmail", T0 + 80)),
+                T0 + 80,
+            );
+            assert_eq!(h.expire(), NO_WORK, "{class}");
+            assert_eq!(h.allows(WORK_WIN), 0, "{class}");
             h.assert_privacy();
         }
     }

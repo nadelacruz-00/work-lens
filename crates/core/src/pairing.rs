@@ -630,8 +630,10 @@ mod tests {
         };
         // Same family: the browser it paired from.
         assert_eq!(browser_of(Some("zen")).as_deref(), Some("zen"));
-        assert_eq!(browser_of(Some("firefox")).as_deref(), Some("zen"));
-        // Another family or unknown: the event cannot authorise any window.
+        assert_eq!(browser_of(Some("zen-bin")).as_deref(), Some("zen"));
+        // Another family (another Firefox-based browser too, S9) or
+        // unknown: the event cannot authorise any window.
+        assert_eq!(browser_of(Some("firefox")), None);
         assert_eq!(browser_of(Some("chromium")), None);
         assert_eq!(browser_of(Some("thorium-browser")), None);
         assert_eq!(browser_of(None), None);
