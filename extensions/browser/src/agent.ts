@@ -40,6 +40,18 @@ export const MAX_TITLE_BYTES: number = protocolFile.maxTitleBytes;
 export const MIN_BACKOFF_MS = 1_000;
 export const MAX_BACKOFF_MS = 30_000;
 
+/** What the extension posts (core::browser_protocol::BrowserMessage). */
+export type ExtensionMessage =
+  | { type: "hello"; profile: string | null; token: string | null; extVersion: string }
+  | { type: "focus"; profile: string; token: string; url: string | null; title: string | null; ts: number }
+  | { type: "blur"; profile: string; token: string; ts: number };
+
+/**
+ * What the host sends (core::browser_protocol::HostReply). Unknown types
+ * are ignored, so a newer host can add more.
+ */
+export type HostMessage = { type: "hello"; hostVersion: string; protocol: number } | { type: "resync" };
+
 export interface Logger {
   warn(...args: unknown[]): void;
 }
@@ -101,7 +113,7 @@ export function createAgent(api: ExtensionApi, opts: AgentOptions = {}): Agent {
     return settings;
   }
 
-  function message(s: Settings & { token: string }, state: State): Record<string, unknown> {
+  function message(s: Settings & { token: string }, state: State): ExtensionMessage {
     const id = { profile: s.profile, token: s.token };
     return state.type === "focus"
       ? { type: "focus", ...id, url: state.url, title: state.title, ts: state.ts }
@@ -143,12 +155,13 @@ export function createAgent(api: ExtensionApi, opts: AgentOptions = {}): Agent {
       log.warn("worklens: native host disconnected:", reason);
       scheduleReconnect();
     });
-    post(p, {
+    const hello: ExtensionMessage = {
       type: "hello",
       profile: settings.profile,
       token: settings.token,
       extVersion: api.runtime.getManifest().version,
-    });
+    };
+    post(p, hello);
   }
 
   /** Forgets `p` (if it is the open port) and retries later. */
@@ -198,7 +211,7 @@ export function createAgent(api: ExtensionApi, opts: AgentOptions = {}): Agent {
 
   function onHostMessage(p: Port, msg: unknown): void {
     if (port !== p || typeof msg !== "object" || msg === null) return;
-    const type = (msg as { type?: unknown }).type;
+    const type = (msg as { type?: unknown }).type as HostMessage["type"] | undefined;
     if (type === "resync") {
       // Dated when it arrives, like any event.
       const ts = now();
