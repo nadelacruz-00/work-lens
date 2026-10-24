@@ -7,7 +7,7 @@ use rusqlite::{Connection, OpenFlags};
 use rusqlite_migration::{M, Migrations};
 
 /// Latest schema version this build understands.
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 const BUSY_TIMEOUT_MS: u64 = 5000;
 
@@ -47,6 +47,7 @@ pub(crate) fn migrations_vec() -> Vec<M<'static>> {
     vec![
         M::up(include_str!("../migrations/0001_init.sql")),
         M::up(include_str!("../migrations/0002_afk_reason.sql")),
+        M::up(include_str!("../migrations/0003_browser_profiles.sql")),
     ]
 }
 
@@ -162,7 +163,7 @@ mod tests {
     use rusqlite_migration::M;
     use std::path::{Path, PathBuf};
 
-    const TABLES: [&str; 10] = [
+    const TABLES: [&str; 11] = [
         "sessions",
         "projects",
         "events",
@@ -173,6 +174,7 @@ mod tests {
         "eod_drafts",
         "llm_calls",
         "settings",
+        "browser_profiles",
     ];
 
     fn version(conn: &Connection) -> i64 {
@@ -205,14 +207,14 @@ mod tests {
 
     #[test]
     fn schema_version_matches_migration_list() {
-        assert_eq!(SCHEMA_VERSION, 2);
+        assert_eq!(SCHEMA_VERSION, 3);
         assert_eq!(migrations_vec().len() as i64, SCHEMA_VERSION);
     }
 
     #[test]
     fn fresh_in_memory_migrates() {
         let store = Store::open_in_memory().unwrap();
-        assert_eq!(version(store.conn()), 2);
+        assert_eq!(version(store.conn()), 3);
         assert_all_tables(store.conn());
         let fk: i64 = store
             .conn()
@@ -226,7 +228,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = db_path(&dir);
         let store = Store::open(&path).unwrap();
-        assert_eq!(version(store.conn()), 2);
+        assert_eq!(version(store.conn()), 3);
         assert_all_tables(store.conn());
         assert!(!bak(&path, 0).exists());
     }
@@ -263,13 +265,13 @@ mod tests {
         }
         let before = std::fs::read(&path).unwrap();
         let store = Store::open(&path).unwrap();
-        assert_eq!(version(store.conn()), 2);
+        assert_eq!(version(store.conn()), 3);
         assert_all_tables(store.conn());
         assert_eq!(std::fs::read(bak(&path, 0)).unwrap(), before);
     }
 
     #[test]
-    fn v1_database_upgrades_to_v2_keeping_rows_and_gaining_afk_reason() {
+    fn v1_database_upgrades_keeping_rows_and_gaining_afk_reason() {
         let dir = tempfile::tempdir().unwrap();
         let path = db_path(&dir);
         {
@@ -285,7 +287,7 @@ mod tests {
             assert_eq!(version(&c), 1);
         }
         let store = Store::open(&path).unwrap();
-        assert_eq!(version(store.conn()), 2);
+        assert_eq!(version(store.conn()), 3);
         assert!(bak(&path, 1).exists());
         let reason: Option<String> = store
             .conn()
@@ -303,6 +305,64 @@ mod tests {
                 .conn()
                 .execute("UPDATE events SET afk_reason = 'sleep'", [])
                 .is_ok()
+        );
+    }
+
+    #[test]
+    fn v2_database_upgrades_to_v3_with_a_backup_and_gains_browser_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_path(&dir);
+        {
+            let mut c = Connection::open(&path).unwrap();
+            Migrations::new(migrations_vec()[..2].to_vec())
+                .to_latest(&mut c)
+                .unwrap();
+            c.execute(
+                "INSERT INTO events (source, started_at, afk, afk_reason) VALUES ('shell', 5, 1, 'idle')",
+                [],
+            )
+            .unwrap();
+            assert_eq!(version(&c), 2);
+        }
+        let before = std::fs::read(&path).unwrap();
+        let store = Store::open(&path).unwrap();
+        assert_eq!(version(store.conn()), 3);
+        assert_eq!(std::fs::read(bak(&path, 2)).unwrap(), before);
+        let reason: Option<String> = store
+            .conn()
+            .query_row("SELECT afk_reason FROM events", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(reason.as_deref(), Some("idle"), "rows are kept");
+        let mut stmt = store
+            .conn()
+            .prepare("SELECT name, type, \"notnull\", pk FROM pragma_table_info('browser_profiles') ORDER BY cid")
+            .unwrap();
+        let cols: Vec<(String, String, i64, i64)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let want: Vec<(String, String, i64, i64)> = [
+            ("id", "INTEGER", 0, 1),
+            ("browser", "TEXT", 1, 0),
+            ("name", "TEXT", 1, 0),
+            ("token_sha256", "TEXT", 1, 0),
+            ("first_seen", "INTEGER", 1, 0),
+            ("approved_at", "INTEGER", 0, 0),
+            ("ignored_at", "INTEGER", 0, 0),
+            ("revoked_at", "INTEGER", 0, 0),
+        ]
+        .into_iter()
+        .map(|(n, t, nn, pk)| (n.to_owned(), t.to_owned(), nn, pk))
+        .collect();
+        assert_eq!(cols, want);
+        let hash = "a".repeat(64);
+        let insert = "INSERT INTO browser_profiles (browser, name, token_sha256, first_seen)
+                      VALUES ('chromium', 'Work', ?1, 1)";
+        store.conn().execute(insert, [&hash]).unwrap();
+        assert!(
+            store.conn().execute(insert, [&hash]).is_err(),
+            "token_sha256 is unique"
         );
     }
 
@@ -335,12 +395,12 @@ mod tests {
             err,
             StoreError::SchemaTooNew {
                 found: 99,
-                supported: 2
+                supported: 3
             }
         ));
         assert_eq!(
             err.to_string(),
-            "database schema 99 is newer than this WorkLens (2); update WorkLens or restore a worklens.db.bak-* backup"
+            "database schema 99 is newer than this WorkLens (3); update WorkLens or restore a worklens.db.bak-* backup"
         );
         assert_eq!(std::fs::read(&path).unwrap(), before);
         assert!(!bak(&path, 99).exists());
@@ -355,15 +415,15 @@ mod tests {
         list.push(M::up("CREATE TABLE ok_first (x); THIS IS NOT SQL;"));
         let err = Store::open_with(&path, list).err().unwrap();
         assert!(matches!(err, StoreError::Migration(_)), "{err:?}");
-        let backup = bak(&path, 2);
+        let backup = bak(&path, 3);
         assert!(backup.exists());
         assert_eq!(
             std::fs::read(&path).unwrap(),
             std::fs::read(&backup).unwrap()
         );
-        // restored file is a valid v2 database again, and a stale WAL is gone
+        // restored file is a valid v3 database again, and a stale WAL is gone
         let store = Store::open(&path).unwrap();
-        assert_eq!(version(store.conn()), 2);
+        assert_eq!(version(store.conn()), 3);
     }
 
     #[test]
