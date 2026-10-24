@@ -194,6 +194,7 @@ fn win(class: &str, title: &str, id: u64, ts: Millis) -> ShellFocus {
 fn browser_ev(kind: BrowserKind, ts: Millis) -> BrowserEvent {
     BrowserEvent {
         profile: "Work".into(),
+        browser: Some("firefox".into()),
         token_ok: true,
         kind,
         url: None,

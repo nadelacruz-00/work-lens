@@ -303,6 +303,7 @@ fn no_focus(ts: Millis) -> ShellFocus {
 fn browser_ev(kind: BrowserKind, title: &str, ts: Millis) -> BrowserEvent {
     BrowserEvent {
         profile: "Work".into(),
+        browser: Some("firefox".into()),
         token_ok: true,
         kind,
         url: Some("https://example.test/doc?secret=1".into()),

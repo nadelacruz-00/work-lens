@@ -5,7 +5,19 @@
 //! allows it only when an approved work profile's **focus** event with
 //! `ts ≥ shell.ts − SKEW_MS` and a matching sanitised title arrives no later
 //! than `shell.ts + WAIT_MS`. Older events are never consulted, so a personal
-//! window cannot ride an earlier work event. Non-browser windows are allowed
+//! window cannot ride an earlier work event.
+//!
+//! A profile is bound to its browser family (S5 ruling S2): an event
+//! authorises only a window whose app id is of the same
+//! [`BrowserFamily`](crate::rules::browser_title::BrowserFamily) as the
+//! event's `browser`; an event with no or an unmapped browser, or a window of
+//! an unmapped browser, never matches. A profile is identified by its browser
+//! and name, so same-named profiles of two browsers do not mask or revoke each
+//! other. Titles are compared with
+//! [`tab_title_matches`](crate::rules::browser_title::tab_title_matches),
+//! which accepts Firefox's one extra profile segment (ruling S3).
+//!
+//! Non-browser windows are allowed
 //! unless hidden; hidden, classless and WorkLens's own windows are always
 //! denied, and no browser event can change the decision for a non-browser
 //! window (spec T2).
@@ -62,7 +74,7 @@ use std::sync::Arc;
 
 use super::browser::{BrowserEvent, BrowserKind};
 use super::{HiddenReason, MAX_TITLE_BYTES, OWN_APP_ID, ShellFocus};
-use crate::rules::browser_title::{is_browser, sanitize_title_pattern};
+use crate::rules::browser_title::{BrowserFamily, browser_family, is_browser, tab_title_matches};
 use crate::time::{Clock, Millis};
 
 /// Clock-skew allowance: an event may be this much older than the focus.
@@ -78,6 +90,27 @@ pub const REVOKE_SPAN_MS: Millis = 1_500;
 const MATCH_CHARS: usize = MAX_TITLE_BYTES;
 /// Bound on the in-memory buffer of recent browser events.
 const MAX_RECENT: usize = 1024;
+
+/// An extension profile as the gate tells them apart: the browser it
+/// reported (trimmed, lower-case; `None` when unknown) and its name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProfileKey {
+    browser: Option<String>,
+    name: String,
+}
+
+impl ProfileKey {
+    fn of(ev: &BrowserEvent) -> Self {
+        Self {
+            browser: ev
+                .browser
+                .as_deref()
+                .map(|b| b.trim().to_ascii_lowercase())
+                .filter(|b| !b.is_empty()),
+            name: ev.profile.trim().to_owned(),
+        }
+    }
+}
 
 /// A shell row the session must hide with `EventLog::hide_shell_row`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,7 +170,7 @@ enum State {
     Allowed {
         /// Profile and timestamp of the focus event that allowed a browser
         /// window; `None` for windows that needed no event.
-        by: Option<(String, Millis)>,
+        by: Option<(ProfileKey, Millis)>,
         periodic: bool,
         /// The caller reported a capture for this focus ([`Gate::on_capture`]).
         captured: bool,
@@ -172,14 +205,16 @@ struct Current {
 /// is revoked if the allowing profile's blur turns up inside its blur window.
 struct Previous {
     row_id: i64,
-    profile: String,
+    profile: ProfileKey,
     since: Millis,
     focus_ts: Millis,
 }
 
 /// A fresh, approved browser event as the gate remembers it.
 struct Recent {
-    profile: String,
+    profile: ProfileKey,
+    /// Family of the event's browser; `None` never authorises.
+    family: Option<BrowserFamily>,
     kind: BrowserKind,
     title: Option<String>,
     ts_ms: Millis,
@@ -318,14 +353,13 @@ impl Gate {
     }
 
     /// The approved profile whose latest event inside the window is a focus
-    /// with a title matching the focused browser window.
-    fn find_match(&self, shell: &ShellFocus, until_ms: Millis) -> Option<(String, Millis)> {
+    /// from the window's browser family with a title matching the focused
+    /// browser window.
+    fn find_match(&self, shell: &ShellFocus, until_ms: Millis) -> Option<(ProfileKey, Millis)> {
         let app = shell.wm_class.as_deref().unwrap_or_default().trim();
-        let want =
-            sanitize_title_pattern(app, shell.title.as_deref().unwrap_or_default(), MATCH_CHARS);
-        if want.is_empty() {
-            return None;
-        }
+        let window_title = shell.title.as_deref().unwrap_or_default();
+        // A window of an unmapped browser cannot be authorised (ruling S2).
+        let family = browser_family(app)?;
         let from = shell.ts_ms.saturating_sub(SKEW_MS);
         let mut latest: Vec<&Recent> = Vec::new();
         for r in self
@@ -341,13 +375,16 @@ impl Gate {
         }
         latest
             .into_iter()
-            .filter(|r| r.kind == BrowserKind::Focus)
+            .filter(|r| r.kind == BrowserKind::Focus && r.family == Some(family))
             .filter(|r| {
                 // The extension's tab title is compared as-is (trimmed and cut
                 // like the shell side, with no suffix stripping).
-                let got =
-                    sanitize_title_pattern("", r.title.as_deref().unwrap_or_default(), MATCH_CHARS);
-                !got.is_empty() && got == want
+                tab_title_matches(
+                    app,
+                    window_title,
+                    r.title.as_deref().unwrap_or_default(),
+                    MATCH_CHARS,
+                )
             })
             .max_by_key(|r| (r.ts_ms, r.seq))
             .map(|r| (r.profile.clone(), r.ts_ms))
@@ -367,13 +404,14 @@ impl Gate {
     ///   false }`.
     pub fn on_browser_event(&mut self, ev: &BrowserEvent) -> Option<GateDecision> {
         let now = self.clock.now_ms();
-        let profile = ev.profile.trim();
-        if !ev.token_ok || profile.is_empty() || ev.is_stale(now) || ev.is_future(now) {
+        let profile = ProfileKey::of(ev);
+        if !ev.token_ok || profile.name.is_empty() || ev.is_stale(now) || ev.is_future(now) {
             return None;
         }
         self.seq += 1;
         self.recent.push_back(Recent {
-            profile: profile.to_owned(),
+            profile: profile.clone(),
+            family: ev.browser.as_deref().and_then(browser_family),
             kind: ev.kind,
             title: ev.title.clone(),
             ts_ms: ev.ts_ms,
@@ -726,6 +764,7 @@ mod tests {
     fn focus_ev(profile: &str, title: &str, ts: Millis) -> BrowserEvent {
         BrowserEvent {
             profile: profile.into(),
+            browser: Some("firefox".into()),
             token_ok: true,
             kind: BrowserKind::Focus,
             url: Some("https://example.test/x?secret=1".into()),
@@ -737,6 +776,7 @@ mod tests {
     fn blur_ev(profile: &str, ts: Millis) -> BrowserEvent {
         BrowserEvent {
             profile: profile.into(),
+            browser: Some("firefox".into()),
             token_ok: true,
             kind: BrowserKind::Blur,
             url: None,
@@ -1090,7 +1130,8 @@ mod tests {
         ] {
             let mut h = H::new();
             h.shell(win(class, title, WORK_WIN, T0));
-            h.browser(focus_ev(WORK, "Gmail", T0 + 80), T0 + 80);
+            // From the window's own browser (ruling S2).
+            h.browser(from(Some(class), focus_ev(WORK, "Gmail", T0 + 80)), T0 + 80);
             assert_eq!(h.allows(WORK_WIN), 1, "{class}");
             h.assert_privacy();
         }
@@ -1645,6 +1686,171 @@ mod tests {
             "tor-browser",
             "org.torproject.torbrowser-launcher",
         ]);
+    }
+
+    // ---- S5 ruling S2: a profile authorises only its own browser family ----
+
+    fn from(browser: Option<&str>, ev: BrowserEvent) -> BrowserEvent {
+        BrowserEvent {
+            browser: browser.map(Into::into),
+            ..ev
+        }
+    }
+
+    const NO_WORK: GateDecision = GateDecision::Deny {
+        reason: HiddenReason::NoWorkSignal,
+    };
+
+    #[test]
+    fn an_event_never_authorises_a_window_of_another_browser_family() {
+        // (event browser, window class, window title), same tab title.
+        for (browser, class, title) in [
+            ("chromium", "firefox", "Gmail — Mozilla Firefox"),
+            (
+                "google-chrome",
+                "org.mozilla.firefox",
+                "Gmail — Mozilla Firefox",
+            ),
+            ("brave", "app.zen_browser.zen", "Gmail — Zen Browser"),
+            ("firefox", "chromium", "Gmail - Chromium"),
+            ("zen", "google-chrome", "Gmail - Google Chrome"),
+            ("librewolf", "brave-browser", "Gmail - Brave"),
+            // Each Chromium-based browser is its own family.
+            ("chrome", "chromium", "Gmail - Chromium"),
+            ("brave", "google-chrome", "Gmail - Google Chrome"),
+            ("chromium", "brave-browser", "Gmail - Brave"),
+        ] {
+            let mut h = H::new();
+            h.shell(win(class, title, PERSONAL_WIN, T0));
+            h.browser(
+                from(Some(browser), focus_ev(WORK, "Gmail", T0 + 80)),
+                T0 + 80,
+            );
+            assert_eq!(h.expire(), NO_WORK, "{browser} event, {class} window");
+            assert_eq!(h.allows(PERSONAL_WIN), 0, "{browser} event, {class} window");
+            h.assert_privacy();
+        }
+    }
+
+    #[test]
+    fn an_event_authorises_a_window_of_its_own_browser_family() {
+        for (browser, class, title) in [
+            ("firefox", "firefox", "Gmail — Mozilla Firefox"),
+            ("firefox", "org.mozilla.firefox", "Gmail — Mozilla Firefox"),
+            ("zen", "app.zen_browser.zen", "Gmail — Zen Browser"),
+            // Firefox forks share the Firefox family (ruling S2).
+            ("zen", "firefox", "Gmail — Mozilla Firefox"),
+            ("chromium", "org.chromium.Chromium", "Gmail - Chromium"),
+            ("chrome", "google-chrome", "Gmail - Google Chrome"),
+            ("brave", "brave-browser", "Gmail - Brave"),
+        ] {
+            let mut h = H::new();
+            h.shell(win(class, title, WORK_WIN, T0));
+            h.browser(
+                from(Some(browser), focus_ev(WORK, "Gmail", T0 + 80)),
+                T0 + 80,
+            );
+            assert_eq!(h.allows(WORK_WIN), 1, "{browser} event, {class} window");
+        }
+    }
+
+    #[test]
+    fn an_event_from_an_unknown_browser_never_authorises() {
+        for browser in [
+            None,
+            Some(""),
+            Some("thorium-browser"),
+            Some("epiphany"),
+            Some("chrome-firefox"),
+        ] {
+            let mut h = H::new();
+            h.shell(firefox("Gmail", WORK_WIN, T0));
+            h.browser(from(browser, focus_ev(WORK, "Gmail", T0 + 80)), T0 + 80);
+            assert_eq!(h.expire(), NO_WORK, "{browser:?}");
+            assert_eq!(h.allows(WORK_WIN), 0, "{browser:?}");
+            h.assert_privacy();
+        }
+    }
+
+    #[test]
+    fn a_window_of_an_unmapped_browser_is_never_authorised() {
+        let mut h = H::new();
+        h.shell(win("thorium-browser", "Gmail - Thorium", WORK_WIN, T0));
+        h.browser(
+            from(Some("thorium-browser"), focus_ev(WORK, "Gmail", T0 + 80)),
+            T0 + 80,
+        );
+        assert_eq!(h.expire(), NO_WORK);
+    }
+
+    #[test]
+    fn same_named_profiles_in_two_browsers_are_different_profiles() {
+        // The user left Chrome ("Work") for Firefox ("Work"): Chrome's blur
+        // is not the Firefox profile's latest word.
+        let mut h = H::new();
+        h.browser(focus_ev(WORK, "Docs", T0 - 50), T0 - 50);
+        h.browser(from(Some("google-chrome"), blur_ev(WORK, T0 - 10)), T0 - 10);
+        h.shell(firefox("Docs", WORK_WIN, T0));
+        assert_eq!(h.allows(WORK_WIN), 1, "{:?}", h.decisions);
+
+        // Nor does Chrome's blur revoke an uncaptured Firefox allow.
+        let mut h = H::new();
+        h.shell(firefox("Docs", WORK_WIN, T0));
+        h.browser(focus_ev(WORK, "Docs", T0 + 80), T0 + 80);
+        assert_eq!(
+            h.browser(
+                from(Some("google-chrome"), blur_ev(WORK, T0 + 200)),
+                T0 + 200
+            ),
+            None
+        );
+        assert!(h.settle(), "{:?}", h.decisions);
+        assert_eq!(h.captures(WORK_WIN), 1);
+        // The Firefox profile's own blur still stops periodic capture.
+        assert_eq!(
+            h.browser(blur_ev(WORK, T0 + 1_600), T0 + 1_600),
+            Some(GateDecision::Allow {
+                periodic_allowed: false
+            })
+        );
+    }
+
+    // ---- S5 ruling S3: Firefox's profile segment in the window title ----
+
+    #[test]
+    fn a_firefox_window_showing_its_profile_name_is_allowed_by_its_tab_event() {
+        let mut h = H::new();
+        h.shell(win(
+            "firefox",
+            "Gmail — Work — Mozilla Firefox",
+            WORK_WIN,
+            T0,
+        ));
+        h.browser(focus_ev(WORK, "Gmail", T0 + 80), T0 + 80);
+        assert_eq!(h.allows(WORK_WIN), 1, "{:?}", h.decisions);
+        // The same title needs an event of the same family.
+        let mut h = H::new();
+        h.shell(win(
+            "firefox",
+            "Gmail — Work — Mozilla Firefox",
+            WORK_WIN,
+            T0,
+        ));
+        h.browser(
+            from(Some("chromium"), focus_ev(WORK, "Gmail", T0 + 80)),
+            T0 + 80,
+        );
+        assert_eq!(h.expire(), NO_WORK);
+        // Two extra segments are not a profile name.
+        let mut h = H::new();
+        h.shell(win(
+            "firefox",
+            "Gmail — A — B — Mozilla Firefox",
+            WORK_WIN,
+            T0,
+        ));
+        h.browser(focus_ev(WORK, "Gmail", T0 + 80), T0 + 80);
+        assert_eq!(h.expire(), NO_WORK);
     }
 
     #[test]

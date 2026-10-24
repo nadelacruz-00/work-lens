@@ -34,6 +34,12 @@ pub enum BrowserKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrowserEvent {
     pub profile: String,
+    /// The browser the profile is bound to (ruling S2): the host's
+    /// `hostHello.browser`, checked by `pairing` against the browser the
+    /// profile first paired from. The gate lets the event authorise only a
+    /// window of the same [`BrowserFamily`](crate::rules::browser_title::BrowserFamily);
+    /// `None` (unknown or mismatched browser) authorises nothing.
+    pub browser: Option<String>,
     /// The caller checked the event's token against the approved allow-list.
     pub token_ok: bool,
     pub kind: BrowserKind,
@@ -241,6 +247,7 @@ mod tests {
     fn ev(profile: &str, kind: BrowserKind, title: &str, url: &str, ts: Millis) -> BrowserEvent {
         BrowserEvent {
             profile: profile.into(),
+            browser: Some("firefox".into()),
             token_ok: true,
             kind,
             url: Some(url.into()),
@@ -256,6 +263,7 @@ mod tests {
     fn blur(profile: &str, ts: Millis) -> BrowserEvent {
         BrowserEvent {
             profile: profile.into(),
+            browser: Some("firefox".into()),
             token_ok: true,
             kind: BrowserKind::Blur,
             url: None,
