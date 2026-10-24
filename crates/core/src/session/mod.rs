@@ -676,6 +676,9 @@ impl Session {
 
     /// Approve a profile asking to pair: its later events are stored and
     /// count as work for the gate. False when unknown, approved or revoked.
+    /// `PairingError::UnsupportedBrowser` or `PairingError::DuplicateName`
+    /// (another approved profile of that browser has the name: show "Rename
+    /// one of the profiles in its WorkLens extension options first").
     pub async fn approve_profile(&self, id: i64) -> Result<bool, SessionError> {
         let st = self.shared.lock().await;
         Ok(pairing::approve(&st.storage.store, id, st.now())?)
@@ -731,7 +734,16 @@ impl Session {
         st.route_signal(&self.shared, signal, ts_ms)
     }
 
-    /// Whether any browser native host is connected on the IPC socket.
+    /// Whether any browser native host is connected on the IPC socket. S6
+    /// drives it from the listener's connection events: true while at least
+    /// one connection that said `hostHello` is live (`IpcEvent::Connected`
+    /// adds one, `IpcEvent::Disconnected` removes one). When it turns true
+    /// while recording, a browser window denied as `helper_offline` is
+    /// checked again, dated now; the connecting host makes the extension
+    /// re-report its current tab (resync), so S6 calls nothing extra. On
+    /// Start and Resume (the focus is replayed, dated now) S6 calls
+    /// `IpcListener::request_resync()` so already connected hosts re-report
+    /// within the gate's wait.
     pub async fn set_helper_connected(&self, connected: bool) -> Result<(), SessionError> {
         let mut st = self.shared.lock().await;
         st.set_helper_connected(&self.shared, connected)

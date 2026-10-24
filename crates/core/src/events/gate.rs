@@ -57,6 +57,9 @@
 //!    [`Gate::on_helper_disconnected`] and act on a returned change as above
 //!    (a Deny before the first capture means: hide the written row), then
 //!    drain [`Gate::take_revoked`] (earlier uncaptured event-allowed rows).
+//!    When a host connects again while the focus is denied as
+//!    `helper_offline`, the session ends that focus and replays it dated now
+//!    (as on Resume), so the host's resync answer can allow it.
 //! 6. **Task 6 obligation, earlier rows:** after writing a focus's shell row,
 //!    call [`Gate::on_row_written`] with its id. After every
 //!    [`Gate::on_browser_event`], drain [`Gate::take_revoked`] and call

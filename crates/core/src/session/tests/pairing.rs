@@ -277,3 +277,90 @@ async fn revoking_or_renaming_ends_the_open_row_and_forgets_buffered_events() {
         h.assert_privacy().await;
     }
 }
+
+/// I2: after Start a work tab that already has the focus gets no work signal
+/// from the extension's earlier event (the replayed shell focus is dated at
+/// Start). S6 calls `IpcListener::request_resync()` right after
+/// `Session::start`/`resume`: the extension re-reports its current tab,
+/// freshly dated, within the gate's wait, and that answer allows the window.
+#[tokio::test]
+async fn after_start_a_focused_work_tab_needs_the_resync_answer() {
+    for resync in [false, true] {
+        let h = harness();
+        paired(&h, "firefox", TOKEN).await;
+        h.session.set_helper_connected(true).await.unwrap();
+        // Reading the doc before pressing Start: the extension reported it then.
+        h.focus(firefox("Docs", 2, h.now())).await;
+        h.session
+            .on_extension(ext("firefox", TOKEN, BrowserKind::Focus, h.now()))
+            .await
+            .unwrap();
+        h.advance(10_000).await;
+        h.session.start().await.unwrap();
+        h.advance(150).await;
+        if resync {
+            // The resync answer: the same tab, dated now.
+            let out = h
+                .session
+                .on_extension(ext("firefox", TOKEN, BrowserKind::Focus, h.now()))
+                .await
+                .unwrap();
+            assert!(
+                matches!(out, Some(BrowserOutcome::Stored { for_gate: true, .. })),
+                "{out:?}"
+            );
+        }
+        h.advance(2_000).await;
+        let shell = h.shell_rows().await;
+        let row = shell.last().expect("the replayed firefox row");
+        let want = if resync {
+            (false, None)
+        } else {
+            (true, Some("no_work_signal"))
+        };
+        assert_eq!(
+            (row.hidden, row.hidden_reason.as_deref()),
+            want,
+            "resync={resync}"
+        );
+        assert_eq!(h.capturer.calls() > 0, resync, "resync={resync}");
+        h.assert_privacy().await;
+    }
+}
+
+/// I2, app restart: recording while no host is connected denies the focused
+/// browser window as `helper_offline`. When a host connects
+/// (`set_helper_connected(true)`, from the listener's `Connected`) the focus
+/// is checked again, dated now, and the host's own resync (sent on every
+/// connect) brings the fresh answer: S6 calls nothing extra.
+#[tokio::test]
+async fn a_host_connecting_rechecks_a_window_denied_as_helper_offline() {
+    let h = harness();
+    paired(&h, "firefox", TOKEN).await;
+    h.session.start().await.unwrap();
+    h.focus(firefox("Docs", 2, h.now())).await;
+    h.advance(1_000).await;
+    let shell = h.shell_rows().await;
+    assert_eq!(
+        shell.last().map(|r| r.hidden_reason.as_deref()),
+        Some(Some("helper_offline"))
+    );
+    h.advance(3_000).await;
+    h.session.set_helper_connected(true).await.unwrap();
+    h.advance(40).await;
+    h.session
+        .on_extension(ext("firefox", TOKEN, BrowserKind::Focus, h.now()))
+        .await
+        .unwrap();
+    h.advance(2_000).await;
+    let shell = h.shell_rows().await;
+    let row = shell.last().unwrap();
+    assert_eq!((row.hidden, row.hidden_reason.as_deref()), (false, None));
+    assert!(h.capturer.calls() >= 1);
+    // A second connect while one is live changes nothing.
+    let rows = h.shell_rows().await.len();
+    h.session.set_helper_connected(true).await.unwrap();
+    h.advance(2_000).await;
+    assert_eq!(h.shell_rows().await.len(), rows);
+    h.assert_privacy().await;
+}

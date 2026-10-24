@@ -277,6 +277,21 @@ impl SessionState {
         connected: bool,
     ) -> Result<(), SessionError> {
         let was = std::mem::replace(&mut self.helper_connected, connected);
+        // A browser window denied only because no host was connected is
+        // checked again, dated now: the host that just connected sends the
+        // extension a resync, whose fresh answer arrives within the wait.
+        if !was
+            && connected
+            && self.phase == Phase::Recording
+            && self.gate.current()
+                == Some(GateDecision::Deny {
+                    reason: HiddenReason::HelperOffline,
+                })
+        {
+            tracing::info!("browser helper connected: checking the focused browser window again");
+            self.end_focus(shared)?;
+            self.replay_focus(shared)?;
+        }
         if was && !connected {
             tracing::info!("browser helper disconnected");
             let change = self.gate.on_helper_disconnected();
