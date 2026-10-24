@@ -93,7 +93,7 @@ const BROWSER_SUFFIXES: &[&str] = &[
 /// trimmed) is or may be a browser. Fails closed: besides the explicit list,
 /// an id with a browser token ([`BROWSER_TOKENS`]), a token longer than
 /// `browser` that ends in it (except `NOT_BROWSER_TOKENS`) and a PWA window
-/// (`crx_*`, `chrome-*-Default`, `brave-*-Default`, `FFPWA-*`) count, so an
+/// (`crx_*`, `chrome-<id>-<profile>`, `chromium-…`, `brave-…`, `FFPWA-*`) count, so an
 /// unrecognised browser goes through the browser gate instead of being
 /// captured unchecked.
 pub fn is_browser(app: &str) -> bool {
@@ -181,13 +181,23 @@ impl BrowserFamily {
     }
 }
 
-/// A PWA window id (`crx_*`, `chrome-*-Default`, `brave-*-Default`,
-/// `FFPWA-*`), lower-case.
+/// A PWA window id, lower-case: `crx_*`, `FFPWA-*`, or `chrome-`,
+/// `chromium-` or `brave-` followed by a 32-letter app id (`a`-`p`) and
+/// optionally `-<profile>` (`-Default`, `-Profile_1`, ...).
 fn is_pwa(lower: &str) -> bool {
-    lower.starts_with("crx_")
-        || lower.starts_with("ffpwa-")
-        || ((lower.starts_with("chrome-") || lower.starts_with("brave-"))
-            && lower.ends_with("-default"))
+    if lower.starts_with("crx_") || lower.starts_with("ffpwa-") {
+        return true;
+    }
+    let Some(rest) = ["chrome-", "chromium-", "brave-"]
+        .iter()
+        .find_map(|p| lower.strip_prefix(p))
+    else {
+        return false;
+    };
+    let (id, suffix) = rest.split_at(rest.len().min(32));
+    id.len() == 32
+        && id.bytes().all(|b| (b'a'..=b'p').contains(&b))
+        && (suffix.is_empty() || suffix.starts_with('-'))
 }
 
 /// The family of a browser id: a window app id, or the browser name the
@@ -511,6 +521,12 @@ mod tests {
             "crx_mjoklplbddabcmpepnokjaffbmgbkkgg",
             "chrome-mjoklplbddabcmpepnokjaffbmgbkkgg-Default",
             "brave-mjoklplbddabcmpepnokjaffbmgbkkgg-Default",
+            // PWAs of non-default Chromium-family profiles.
+            "chrome-mjoklplbddabcmpepnokjaffbmgbkkgg-Profile_1",
+            "brave-mjoklplbddabcmpepnokjaffbmgbkkgg-Profile_2",
+            "chromium-mjoklplbddabcmpepnokjaffbmgbkkgg-Default",
+            "chromium-mjoklplbddabcmpepnokjaffbmgbkkgg-Profile_1",
+            "chrome-mjoklplbddabcmpepnokjaffbmgbkkgg",
             "FFPWA-01HZX8Q4W8K6M2N3P4R5S6T7V8",
         ] {
             assert!(is_browser(id), "{id}");
@@ -641,6 +657,12 @@ mod tests {
             "crx_mjoklplbddabcmpepnokjaffbmgbkkgg",
             "chrome-mjoklplbddabcmpepnokjaffbmgbkkgg-Default",
             "brave-mjoklplbddabcmpepnokjaffbmgbkkgg-Default",
+            // PWAs of non-default Chromium-family profiles.
+            "chrome-mjoklplbddabcmpepnokjaffbmgbkkgg-Profile_1",
+            "brave-mjoklplbddabcmpepnokjaffbmgbkkgg-Profile_2",
+            "chromium-mjoklplbddabcmpepnokjaffbmgbkkgg-Default",
+            "chromium-mjoklplbddabcmpepnokjaffbmgbkkgg-Profile_1",
+            "chrome-mjoklplbddabcmpepnokjaffbmgbkkgg",
             "FFPWA-01HZX8Q4W8K6M2N3P4R5S6T7V8",
             // Two Firefox-based browsers in one id.
             "zen-firefox",
