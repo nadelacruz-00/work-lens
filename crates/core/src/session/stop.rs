@@ -257,7 +257,11 @@ impl SessionState {
         self.end_focus(shared)?;
         self.log.close_open(&self.storage.store, now)?;
         self.away = None;
-        self.storage.frames.set_frame_key(key);
+        // A key fetched now encrypts Stop's spills; a None (keystore
+        // locked for a moment) keeps the key held since start.
+        if key.is_some() {
+            self.storage.frames.set_frame_key(key);
+        }
         // The open batch is sent now; the spills are retried after the
         // in-flight wait (see `summarize`).
         self.storage.frames.flush(&self.storage.store)?;

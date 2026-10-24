@@ -454,7 +454,9 @@ impl Session {
 
     /// idle → recording: opens a `sessions` row and a fresh gate and capture
     /// policy, hands the recording to the frame store, replays the last
-    /// focus and retries the spills of failed batches.
+    /// focus and retries the spills of failed batches. Without a frame key
+    /// capture is paused as [`PauseReason::KeystoreLocked`] (spec S1-2)
+    /// until [`Self::resume_capture`] finds one.
     pub async fn start(&self) -> Result<(), SessionError> {
         // Rejected before the keystore is ever asked; checked again under
         // the lock that applies it.
@@ -503,8 +505,9 @@ impl Session {
     }
 
     /// Clears `reason` only. Clearing `keystore_locked` fetches the frame
-    /// key again (outside the lock), hands it to the frame store and, with
-    /// a key, retries the spills of failed batches.
+    /// key again (outside the lock) and, when the keystore has one, hands it
+    /// to the frame store and retries the spills of failed batches (a
+    /// `None` keeps the key already held).
     pub async fn resume_capture(&self, reason: PauseReason) {
         // The keystore is awaited before the lock is taken.
         let key = match reason {
@@ -516,15 +519,16 @@ impl Session {
         st.policy.resume(reason);
         if let Some(key) = key {
             tracing::info!(available = key.is_some(), "frame key refreshed");
-            let available = key.is_some();
-            st.storage.frames.set_frame_key(key);
-            // The key is back: spills waiting for it can go (not during
-            // Stop, which retries them itself).
-            if available
-                && st.phase != Phase::Summarizing
-                && let Err(e) = st.retry_spills(RetryScope::Failed)
-            {
-                tracing::error!(error = %e, "spilled batches not retried after unlock");
+            // A None never drops a key already held (it still encrypts).
+            if key.is_some() {
+                st.storage.frames.set_frame_key(key);
+                // The key is back: spills waiting for it can go (not during
+                // Stop, which retries them itself).
+                if st.phase != Phase::Summarizing
+                    && let Err(e) = st.retry_spills(RetryScope::Failed)
+                {
+                    tracing::error!(error = %e, "spilled batches not retried after unlock");
+                }
             }
         }
     }
@@ -758,7 +762,17 @@ impl SessionState {
             self.storage.frames.begin_session(store, id)?;
             tx.commit()?;
         }
-        self.storage.frames.set_frame_key(key);
+        // Without a frame key nothing captured could be spilled safely:
+        // capture pauses ("Keystore locked; capture paused", spec S1-2)
+        // until resume_capture(KeystoreLocked) finds the key. A key held
+        // from earlier is never dropped for a momentary None.
+        match key {
+            Some(key) => self.storage.frames.set_frame_key(Some(key)),
+            None => {
+                tracing::info!("no frame key at start: capture paused (keystore locked)");
+                self.capture_paused.insert(PauseReason::KeystoreLocked);
+            }
+        }
         // The previous recording's policy and gate are dropped here (their
         // timers abort); the frame store carries over (uploads and retries
         // in flight finish into it).

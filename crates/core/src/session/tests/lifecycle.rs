@@ -166,3 +166,76 @@ async fn events_written_during_a_session_carry_its_id() {
         2
     );
 }
+
+// ---- M2: a locked keystore pauses capture and never drops a held key ----
+
+/// `(state, envelope?)` of the only frame row.
+async fn only_frame(h: &Harness) -> (String, bool) {
+    h.session
+        .with_store(|s| {
+            s.conn()
+                .query_row("SELECT state, bytes_encrypted FROM frames", [], |r| {
+                    let bytes: Option<Vec<u8>> = r.get(1)?;
+                    Ok((r.get(0)?, bytes.is_some_and(|b| b.starts_with(MAGIC))))
+                })
+                .unwrap()
+        })
+        .await
+}
+
+#[tokio::test]
+async fn start_without_a_frame_key_pauses_capture_until_the_keystore_unlocks() {
+    let h = harness();
+    h.keys.available.store(false, Ordering::SeqCst);
+    h.session.start().await.unwrap();
+    assert_eq!(
+        h.session.status().await.capture_paused,
+        vec![PauseReason::KeystoreLocked]
+    );
+    assert_eq!(h.phase().await, Phase::Recording, "the phase is unchanged");
+    h.focus(win("code", "main.rs", 1, T0)).await;
+    h.advance(1_500).await;
+    assert_eq!(h.capturer.calls(), 0, "no capture without a frame key");
+
+    h.keys.available.store(true, Ordering::SeqCst);
+    h.session.resume_capture(PauseReason::KeystoreLocked).await;
+    assert!(h.session.status().await.capture_paused.is_empty());
+    h.advance(MIN).await;
+    assert_eq!(h.capturer.calls(), 1, "capture resumes at the next tick");
+}
+
+#[tokio::test]
+async fn a_keystore_locked_at_stop_keeps_the_key_held_since_start() {
+    let h = harness_with(Store::open_in_memory().unwrap(), |d| {
+        d.frames.batch_frames = 2;
+    });
+    h.session.start().await.unwrap();
+    h.focus(win("code", "main.rs", 1, T0)).await;
+    h.advance(1_500).await; // one frame in the open batch
+    h.keys.available.store(false, Ordering::SeqCst);
+    // Stop sends the batch; it fails, and so does Stop's retry.
+    h.sender.failures.lock().unwrap().extend([true, true]);
+    let client = Arc::new(FakeLlmClient::new());
+    client.push_complete(Ok(completion(DRAFT_JSON)));
+    h.session.stop_and_summarize(pass2(client)).await.unwrap();
+    assert_eq!(
+        only_frame(&h).await,
+        ("spilled".into(), true),
+        "spilled encrypted with the key held since start, not dropped"
+    );
+}
+
+#[tokio::test]
+async fn resuming_keystore_locked_keeps_the_key_when_the_keystore_answers_none() {
+    let h = harness_with(Store::open_in_memory().unwrap(), |d| {
+        d.frames.batch_frames = 1;
+    });
+    h.session.start().await.unwrap();
+    h.session.pause_capture(PauseReason::KeystoreLocked).await;
+    h.keys.available.store(false, Ordering::SeqCst);
+    h.session.resume_capture(PauseReason::KeystoreLocked).await;
+    h.sender.failures.lock().unwrap().push_back(true);
+    h.focus(win("code", "main.rs", 1, T0)).await;
+    h.advance(1_500).await;
+    assert_eq!(only_frame(&h).await, ("spilled".into(), true));
+}
