@@ -280,6 +280,8 @@ impl SessionState {
     fn end_stop(&mut self) {
         self.stopping = None;
         self.phase = Phase::Idle;
+        // Spills stay retryable while idle (`Session::retry_spilled`).
+        self.storage.frames.reopen_queue();
         self.log.set_session(None);
         if let Err(e) = self.write_phase(Phase::Idle, None) {
             tracing::error!(error = %e, "sessions row not marked idle");

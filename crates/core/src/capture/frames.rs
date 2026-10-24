@@ -357,6 +357,24 @@ impl FrameStore {
         }
     }
 
+    /// The store takes the frames of recording `session_id` from now on and
+    /// its queue is open again (after a Stop closed it). The store itself
+    /// outlives recordings: uploads and retries already in flight, notices
+    /// and the discarded events carry over. An open batch (none after Stop
+    /// or exit) is sent or spilled first, under its own recording.
+    pub fn begin_session(&mut self, store: &Store, session_id: i64) -> Result<(), StoreError> {
+        self.flush(store)?;
+        self.session_id = session_id;
+        self.closed = false;
+        Ok(())
+    }
+
+    /// Opens the queue again once Stop has drained it, so spills can be
+    /// retried while idle. Nothing else is sent while idle (no capture).
+    pub fn reopen_queue(&mut self) {
+        self.closed = false;
+    }
+
     /// Hands in the session mutex this store lives behind.
     pub fn attach<H: FrameHost>(&mut self, shared: &Arc<Mutex<H>>) {
         let erased: Arc<Mutex<dyn FrameHost>> = shared.clone();
@@ -366,6 +384,11 @@ impl FrameStore {
     /// Sets (or clears) the frame key.
     pub fn set_frame_key(&mut self, key: Option<FrameKey>) {
         self.key = key;
+    }
+
+    /// Whether a frame key is held.
+    pub fn has_frame_key(&self) -> bool {
+        self.key.is_some()
     }
 
     /// A kept frame from the capture policy: written as a `captured` row

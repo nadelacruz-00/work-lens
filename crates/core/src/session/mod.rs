@@ -64,6 +64,18 @@
 //! failed and spilled and the session is idle again. [`Session::shutdown`]
 //! (exit only) cancels a running Stop and waits for it.
 //!
+//! # Spilled frames
+//!
+//! The session keeps one frame store for the app's life, attached to its
+//! mutex from [`Session::open`], so spilled batches can be retried, counted
+//! and discarded in any phase but `summarizing`, idle included
+//! ([`Session::retry_spilled`], [`Session::spilled_count`],
+//! [`Session::discard_spilled`]). Core retries the `failed` ones at
+//! [`Session::start`] and when the keystore unlocks; S6 calls
+//! `retry_spilled(RetryScope::Failed)` once after launch and on network
+//! return (its trigger), and offers the user's Retry
+//! (`FailedAndPermanent`) and Discard.
+//!
 //! # Launch recovery
 //!
 //! [`Session::open`] (app launch) reports frames lost from memory and
@@ -79,7 +91,8 @@ use tokio::task::JoinHandle;
 use crate::BoxFuture;
 use crate::capture::envelope::FrameKey;
 use crate::capture::frames::{
-    BatchSender, FrameConfig, FrameHost, FrameNotice, FrameParts, FrameStore,
+    BatchSender, FrameConfig, FrameHost, FrameNotice, FrameParts, FrameStore, RetryScope,
+    spilled_count,
 };
 use crate::capture::policy::{
     BlockingExecutor, CaptureConfig, CaptureHost, CaptureParts, CapturePolicy, Capturer,
@@ -134,6 +147,10 @@ pub enum Command {
     Pause,
     Resume,
     StopAndSummarize,
+    /// [`Session::retry_spilled`].
+    RetrySpilled,
+    /// [`Session::discard_spilled`].
+    DiscardSpilled,
 }
 
 impl Command {
@@ -143,6 +160,8 @@ impl Command {
             Self::Pause => "pause",
             Self::Resume => "resume",
             Self::StopAndSummarize => "stop_and_summarize",
+            Self::RetrySpilled => "retry_spilled",
+            Self::DiscardSpilled => "discard_spilled",
         }
     }
 }
@@ -394,8 +413,9 @@ impl Session {
             policy: new_policy(&deps),
             storage: Storage {
                 store,
-                // Placeholder until the first start: never attached, never
-                // fed (nothing is routed while idle).
+                // One frame store for the app's life, attached below so that
+                // spills can be retried before the first start (no frame is
+                // fed while idle; `start` hands it each recording's id).
                 frames: new_frames(0, &deps),
                 capture_failing: false,
                 store_failing: false,
@@ -411,8 +431,14 @@ impl Session {
             next_token: 0,
             deps: deps.clone(),
         };
+        let shared = Arc::new(Mutex::new(state));
+        match shared.try_lock() {
+            Ok(mut st) => st.storage.frames.attach(&shared),
+            // Unreachable: nothing else holds the new mutex yet.
+            Err(_) => tracing::error!("frame store not attached: spills cannot be retried"),
+        }
         Ok(Self {
-            shared: Arc::new(Mutex::new(state)),
+            shared,
             deps,
             recovery,
         })
@@ -423,8 +449,9 @@ impl Session {
         &self.recovery
     }
 
-    /// idle → recording: opens a `sessions` row and a fresh gate, capture
-    /// policy and frame store, then replays the last focus.
+    /// idle → recording: opens a `sessions` row and a fresh gate and capture
+    /// policy, hands the recording to the frame store, replays the last
+    /// focus and retries the spills of failed batches.
     pub async fn start(&self) -> Result<(), SessionError> {
         // Rejected before the keystore is ever asked; checked again under
         // the lock that applies it.
@@ -473,7 +500,8 @@ impl Session {
     }
 
     /// Clears `reason` only. Clearing `keystore_locked` fetches the frame
-    /// key again (outside the lock) and hands it to the frame store.
+    /// key again (outside the lock), hands it to the frame store and, with
+    /// a key, retries the spills of failed batches.
     pub async fn resume_capture(&self, reason: PauseReason) {
         // The keystore is awaited before the lock is taken.
         let key = match reason {
@@ -485,7 +513,16 @@ impl Session {
         st.policy.resume(reason);
         if let Some(key) = key {
             tracing::info!(available = key.is_some(), "frame key refreshed");
+            let available = key.is_some();
             st.storage.frames.set_frame_key(key);
+            // The key is back: spills waiting for it can go (not during
+            // Stop, which retries them itself).
+            if available
+                && st.phase != Phase::Summarizing
+                && let Err(e) = st.retry_spills(RetryScope::Failed)
+            {
+                tracing::error!(error = %e, "spilled batches not retried after unlock");
+            }
         }
     }
 
@@ -576,6 +613,51 @@ impl Session {
         notices
     }
 
+    /// Sends the spilled frames of failed batches again (`scope`:
+    /// [`RetryScope::Failed`] for automatic retries,
+    /// [`RetryScope::FailedAndPermanent`] for the user's Retry), in any
+    /// phase but `summarizing` (Stop retries them itself), idle included.
+    /// The frame key is fetched first (outside the lock) when none is held;
+    /// without one nothing is sent. Returns the batches sent; their results
+    /// arrive as usual (tasks, notices).
+    ///
+    /// Core calls it at [`Self::start`] and when the keystore unlocks
+    /// ([`Self::resume_capture`]). S6 calls it once after [`Self::open`]
+    /// (launch) and on network return, its trigger.
+    pub async fn retry_spilled(&self, scope: RetryScope) -> Result<usize, SessionError> {
+        let needs_key = {
+            let st = self.shared.lock().await;
+            st.check(Command::RetrySpilled)?;
+            !st.storage.frames.has_frame_key()
+        };
+        let key = match needs_key {
+            true => self.deps.keys.frame_key().await,
+            false => None,
+        };
+        let mut st = self.shared.lock().await;
+        st.check(Command::RetrySpilled)?;
+        if key.is_some() {
+            st.storage.frames.set_frame_key(key);
+        }
+        st.retry_spills(scope)
+    }
+
+    /// Purges every spilled frame now (the user's Discard), in any phase but
+    /// `summarizing`. Returns the frames purged.
+    pub async fn discard_spilled(&self) -> Result<usize, SessionError> {
+        let mut st = self.shared.lock().await;
+        st.check(Command::DiscardSpilled)?;
+        let st = &mut *st;
+        Ok(st.storage.frames.discard_spilled(&st.storage.store)?)
+    }
+
+    /// Frames waiting encrypted (the header's "N frames waiting
+    /// encrypted").
+    pub async fn spilled_count(&self) -> Result<usize, SessionError> {
+        let st = self.shared.lock().await;
+        Ok(spilled_count(&st.storage.store)?)
+    }
+
     /// Runs `f` on the store under the session lock.
     pub async fn with_store<R>(&self, f: impl FnOnce(&Store) -> R) -> R {
         f(&self.shared.lock().await.storage.store)
@@ -626,6 +708,8 @@ impl SessionState {
             Command::Pause => self.phase == Phase::Recording,
             Command::Resume => self.phase == Phase::Paused,
             Command::StopAndSummarize => matches!(self.phase, Phase::Recording | Phase::Paused),
+            // Stop owns the spills while it drains (it retries them itself).
+            Command::RetrySpilled | Command::DiscardSpilled => self.phase != Phase::Summarizing,
         };
         if allowed {
             return Ok(());
@@ -659,7 +743,6 @@ impl SessionState {
     fn start(&mut self, shared: &Shared, key: Option<FrameKey>) -> Result<(), SessionError> {
         let now = self.now();
         let store = &self.storage.store;
-        let mut frames;
         let id;
         {
             let tx = store.conn().unchecked_transaction()?;
@@ -668,15 +751,14 @@ impl SessionState {
                 [now],
             )?;
             id = tx.last_insert_rowid();
-            frames = new_frames(id, &self.deps);
-            frames.purge_expired(store)?;
+            self.storage.frames.purge_expired(store)?;
+            self.storage.frames.begin_session(store, id)?;
             tx.commit()?;
         }
-        frames.attach(shared);
-        frames.set_frame_key(key);
-        // The previous recording's components are dropped here (their
-        // timers abort); Stop already drained its uploads.
-        self.storage.frames = frames;
+        self.storage.frames.set_frame_key(key);
+        // The previous recording's policy and gate are dropped here (their
+        // timers abort); the frame store carries over (uploads and retries
+        // in flight finish into it).
         self.storage.capture_failing = false;
         self.storage.store_failing = false;
         self.policy = new_policy(&self.deps);
@@ -692,7 +774,22 @@ impl SessionState {
         self.phase = Phase::Recording;
         tracing::info!(session_id = id, "recording started");
         self.replay_after_transition(shared);
+        if let Err(e) = self.retry_spills(RetryScope::Failed) {
+            tracing::error!(error = %e, "spilled batches not retried at start");
+        }
         Ok(())
+    }
+
+    /// Retries the spills of `scope` under the lock; logged when any is sent.
+    fn retry_spills(&mut self, scope: RetryScope) -> Result<usize, SessionError> {
+        let sent = self
+            .storage
+            .frames
+            .retry_spilled(&self.storage.store, scope)?;
+        if sent > 0 {
+            tracing::info!(batches = sent, "spilled batches retried");
+        }
+        Ok(sent)
     }
 
     /// Replays the last focus once a transition has committed; an error is

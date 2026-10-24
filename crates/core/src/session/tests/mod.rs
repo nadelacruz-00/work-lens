@@ -25,6 +25,7 @@ use crate::time::{FakeClock, FakeTimer};
 mod e2e;
 mod lifecycle;
 mod recovery;
+mod spills;
 mod state_machine;
 mod stop;
 mod wiring;
