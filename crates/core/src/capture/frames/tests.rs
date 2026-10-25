@@ -1787,3 +1787,74 @@ async fn a_sink_failure_and_a_batch_spill_failure_share_one_disk_full() {
         assert_eq!(Harness::disk_fulls(&frames.take_notices()), 1);
     }
 }
+
+async fn drain_disk_fulls(h: &Harness) -> usize {
+    let notices = h.lock().await.frames.take_notices();
+    Harness::disk_fulls(&notices)
+}
+
+async fn retry_failed(h: &Harness) {
+    {
+        let mut guard = h.lock().await;
+        let State { store, frames } = &mut *guard;
+        frames.retry_spilled(store, RetryScope::Failed).unwrap();
+    }
+    run_ready().await;
+}
+
+#[tokio::test]
+async fn a_full_disk_found_while_sealing_stays_noted_after_the_row_insert() {
+    let h = harness(FakeSender::new()).await;
+    h.fill_disk("UPDATE ON batches", "NEW.state = 'sending'")
+        .await;
+    h.lock()
+        .await
+        .store
+        .conn()
+        .execute_batch(
+            "CREATE TRIGGER full_spill BEFORE UPDATE ON frames WHEN NEW.state = 'spilled'
+             BEGIN INSERT INTO filler VALUES (zeroblob(1000000)); END;",
+        )
+        .unwrap();
+    h.accept(6).await; // the sixth row seals the batch; send and spill fail
+    assert_eq!(drain_disk_fulls(&h).await, 1);
+    // The streak is still open: the same full disk is not announced again.
+    h.lock().await.frames.note_disk_full(&full());
+    assert_eq!(drain_disk_fulls(&h).await, 0);
+}
+
+#[tokio::test]
+async fn only_a_write_that_grows_storage_ends_the_disk_full_streak() {
+    let sender = FakeSender::new();
+    for _ in 0..5 {
+        sender.push(ok("Write code"));
+    }
+    let h = harness(sender).await;
+    // The send succeeds but its result cannot be stored: disk full. The
+    // frames spill (a write that grows storage), which ends that streak.
+    h.fill_disk("INSERT ON tasks", "1").await;
+    h.accept(6).await;
+    run_ready().await;
+    assert_eq!(drain_disk_fulls(&h).await, 1);
+    retry_failed(&h).await; // `sending` is set, the result fails again
+    assert_eq!(
+        drain_disk_fulls(&h).await,
+        1,
+        "a new streak after the spill"
+    );
+    retry_failed(&h).await;
+    assert_eq!(
+        drain_disk_fulls(&h).await,
+        0,
+        "the in-place `sending` update did not end the streak"
+    );
+
+    // Space returns and a result is stored: a growing write ends it.
+    h.heal_disk().await;
+    retry_failed(&h).await;
+    assert_eq!(h.batches().await, vec!["done"]);
+    h.fill_disk("INSERT ON tasks", "1").await;
+    h.accept(6).await;
+    run_ready().await;
+    assert_eq!(drain_disk_fulls(&h).await, 1);
+}

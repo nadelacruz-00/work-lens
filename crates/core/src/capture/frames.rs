@@ -473,6 +473,9 @@ impl FrameStore {
             ],
         )?;
         let id = store.conn().last_insert_rowid();
+        // The row grew the store: a full-disk streak is over (a failure
+        // found below, while sealing, raises a fresh notice).
+        self.disk_full_noted = false;
         let full = self.open.as_mut().is_some_and(|open| {
             open.frames.push(MemFrame {
                 id,
@@ -487,9 +490,7 @@ impl FrameStore {
             self.seal_open(store)?;
         }
         self.enforce_memory_cap(store)?;
-        self.sync_pending_since(store)?;
-        self.disk_full_noted = false;
-        Ok(())
+        self.sync_pending_since(store)
     }
 
     /// A capture failure or cap, forwarded as a notice.
@@ -853,10 +854,7 @@ impl FrameStore {
             Ok(outgoing)
         });
         match prepared {
-            Ok(outgoing) => {
-                self.disk_full_noted = false;
-                self.dispatch(store, open.id, open.frames, outgoing);
-            }
+            Ok(outgoing) => self.dispatch(store, open.id, open.frames, outgoing),
             Err(e) => {
                 tracing::error!(batch_id = open.id, error = %e, "batch not sent; spilling");
                 self.note_disk_full(&e);
@@ -1023,8 +1021,8 @@ impl FrameStore {
     /// Raises [`FrameNotice::DiskFull`] for a full-disk `e`, once per streak.
     /// The streak is shared by the session's sink and every path of this
     /// store, independent of any other failure streak, and ends at the next
-    /// successful store write (an accepted frame, a stored result, a batch
-    /// marked `sending`, a spill).
+    /// write that grows storage (a frame row, a stored result, a spill). An
+    /// in-place state update (`sending`) does not end it.
     pub fn note_disk_full(&mut self, e: &StoreError) {
         if e.is_disk_full() && !self.disk_full_noted {
             self.disk_full_noted = true;

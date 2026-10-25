@@ -143,7 +143,6 @@ impl FrameStore {
                     });
             match prepared {
                 Ok(outgoing) => {
-                    self.disk_full_noted = false;
                     self.dispatch(store, batch_id, Vec::new(), outgoing);
                     sent += 1;
                 }
