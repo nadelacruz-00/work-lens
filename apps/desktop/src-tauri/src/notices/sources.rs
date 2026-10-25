@@ -12,7 +12,7 @@ use crate::core::AppCore;
 use crate::error::session_error_code;
 use crate::llm::client_from_keystore;
 use crate::notices::disk::PROBE_INTERVAL;
-use crate::notices::map::sync_frames_waiting;
+use crate::notices::map::{clear_key_conditions, sync_frames_waiting};
 use crate::notices::{Condition, NoticePayload};
 
 /// How often failed spills are sent again while frames wait (the "network
@@ -39,17 +39,18 @@ pub async fn launch_checks(core: &AppCore, recovery: &LaunchRecovery) {
     if probe_keystore_now(core).await {
         check_api_key(core).await;
     }
-    let view = core.refresh_status().await;
-    sync_status_notices(core, &view);
+    core.refresh_status().await;
+    sync_status_notices(core).await;
     sync_frames_waiting(core).await;
 }
 
 /// Conditions the session's own pauses imply.
-pub fn sync_status_notices(core: &AppCore, view: &crate::ui::SessionView) {
-    if view
-        .capture_paused
-        .contains(&PauseReason::KeystoreLocked.as_str())
-    {
+///
+/// Reads the live status, not a view someone read earlier: a poll that
+/// raced a probe must not set `KeystoreLocked` again after it cleared.
+pub async fn sync_status_notices(core: &AppCore) {
+    let paused = core.session.status().await.capture_paused;
+    if paused.contains(&PauseReason::KeystoreLocked) {
         core.notices
             .set(Condition::KeystoreLocked, NoticePayload::None);
     }
@@ -72,16 +73,17 @@ pub async fn probe_keystore_now(core: &AppCore) -> bool {
             }
             true
         }
-        Err(KeystoreError::Unavailable(_)) => {
+        // A keyring that errors is as good as locked: shown, and probed
+        // again every 30 s instead of being forgotten.
+        Err(e) => {
+            if matches!(e, KeystoreError::Backend(_)) {
+                tracing::warn!("keystore backend error; treated as unavailable");
+            }
             core.session
                 .pause_capture(PauseReason::KeystoreLocked)
                 .await;
             core.notices
                 .set(Condition::KeystoreLocked, NoticePayload::None);
-            false
-        }
-        Err(KeystoreError::Backend(_)) => {
-            tracing::warn!("keystore backend error; state unchanged");
             false
         }
     }
@@ -111,6 +113,17 @@ async fn check_api_key(core: &AppCore) {
         }
         Err(e) => tracing::warn!(error = %e, "API key not read"),
     }
+}
+
+/// The user saved a key: it reaches the LLM handle, what the missing,
+/// rejected or credits conditions paused resumes and they clear.
+pub async fn key_saved(core: &AppCore) {
+    match client_from_keystore(core.platform.keystore()).await {
+        Ok(Some(client)) => core.llm.set(Some(client)),
+        Ok(None) => tracing::warn!("key saved but the keystore has none"),
+        Err(e) => tracing::warn!(error = %e, "saved key not read"),
+    }
+    clear_key_conditions(core).await;
 }
 
 /// Every 30 s while `KeystoreLocked` is active: [`probe_keystore_now`].
@@ -145,6 +158,7 @@ pub async fn run_spill_retry(core: Arc<AppCore>) {
 #[cfg(test)]
 mod tests {
     use worklens_core::capture::frames::LostFrames;
+    use worklens_core::capture::policy::PauseReason;
     use worklens_core::llm::error::LlmError;
     use worklens_core::store::Store;
     use worklens_platform::{Keystore, SecretItem};
@@ -267,8 +281,21 @@ mod tests {
                 cause: "crash"
             })
         );
+        // The bar's copy, rendered from copy.ts with the payload's range.
         let copy = include_str!("../../../src/copy.ts");
-        assert!(copy.contains("\\u2013"), "the range joins with an en dash");
+        let template = copy
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("framesLost: \""))
+            .and_then(|l| l.strip_suffix("\","))
+            .expect("copy.ts has notices.framesLost");
+        let rendered = template
+            .replace("\\u2013", "\u{2013}")
+            .replace("{from}", "10:12")
+            .replace("{to}", "10:40");
+        assert_eq!(
+            rendered,
+            "Frames from 10:12\u{2013}10:40 were lost; your events were kept"
+        );
     }
 
     #[tokio::test]
@@ -317,5 +344,171 @@ mod tests {
         settle().await;
         assert_eq!(t.llm.requests().len(), 2, "failed_permanent is not retried");
         assert!(t.core.notices.is_active(Condition::FramesWaiting));
+    }
+
+    #[tokio::test]
+    async fn a_key_present_after_unlock_installs_the_client_and_stays_resumed() {
+        let fake = Arc::new(FakePlatform::new());
+        fake.counting_keystore().set_locked(true);
+        fake.counting_keystore()
+            .inner()
+            .set(SecretItem::OpenRouterApiKey, b"sk-test-key")
+            .await
+            .expect("stored");
+        let rig = Rig::with_platform(fake.clone());
+        rig.parts.llm.set(None);
+        let t = rig.launch().await;
+        assert!(!t.core.llm.has_key(), "a locked keyring gave no key");
+        tokio::spawn(run_keystore_probe(t.core.clone()));
+        settle().await;
+        fake.counting_keystore().set_locked(false);
+        t.timer.advance_ms(30_000);
+        assert!(eventually(|| !t.core.notices.is_active(Condition::KeystoreLocked)).await);
+        assert!(
+            eventually(|| t.core.llm.has_key()).await,
+            "the key reached the handle"
+        );
+        assert!(!t.core.notices.is_active(Condition::ApiKey));
+        assert!(paused(&t).await.is_empty(), "nothing left paused");
+    }
+
+    #[tokio::test]
+    async fn a_backend_error_keeps_probing_every_thirty_seconds() {
+        let fake = Arc::new(FakePlatform::new());
+        fake.counting_keystore().set_broken(true);
+        let t = Rig::with_platform(fake.clone()).launch().await;
+        assert!(
+            t.core.notices.is_active(Condition::KeystoreLocked),
+            "an unreadable keyring is shown, not hidden"
+        );
+        assert_eq!(paused(&t).await, vec!["keystore_locked"]);
+        tokio::spawn(run_keystore_probe(t.core.clone()));
+        settle().await;
+        let before = fake.counting_keystore().gets();
+        t.timer.advance_ms(30_000);
+        assert!(eventually(|| fake.counting_keystore().gets() > before).await);
+        settle().await;
+        assert!(t.core.notices.is_active(Condition::KeystoreLocked));
+        fake.counting_keystore().set_broken(false);
+        t.timer.advance_ms(30_000);
+        assert!(eventually(|| !t.core.notices.is_active(Condition::KeystoreLocked)).await);
+    }
+
+    #[tokio::test]
+    async fn the_keystore_probe_runs_only_while_locked_is_active() {
+        let fake = Arc::new(FakePlatform::new());
+        let t = Rig::with_platform(fake.clone()).launch().await;
+        assert!(!t.core.notices.is_active(Condition::KeystoreLocked));
+        tokio::spawn(run_keystore_probe(t.core.clone()));
+        settle().await;
+        let before = fake.counting_keystore().gets();
+        for _ in 0..2 {
+            t.timer.advance_ms(30_000);
+            settle().await;
+        }
+        assert_eq!(fake.counting_keystore().gets(), before, "no probe");
+        // Control: the same timer probes once the notice is on.
+        t.core
+            .notices
+            .set(Condition::KeystoreLocked, NoticePayload::None);
+        t.timer.advance_ms(30_000);
+        assert!(eventually(|| fake.counting_keystore().gets() > before).await);
+    }
+
+    #[tokio::test]
+    async fn the_spill_retry_waits_for_frames_waiting() {
+        let (t, _dir) = spilled_launch([bad_json(), bad_json()]).await;
+        for _ in 0..2 {
+            t.llm.push_complete(Err(bad_json()));
+        }
+        t.core.notices.clear(Condition::FramesWaiting);
+        tokio::spawn(run_spill_retry(t.core.clone()));
+        settle().await;
+        t.timer.advance_ms(600_000);
+        settle().await;
+        assert_eq!(t.llm.requests().len(), 2, "no notice, no retry");
+        t.core.notices.set(
+            Condition::FramesWaiting,
+            NoticePayload::FramesWaiting { count: 1 },
+        );
+        t.timer.advance_ms(600_000);
+        assert!(eventually(|| t.llm.requests().len() == 4).await, "control");
+    }
+
+    #[tokio::test]
+    async fn the_spill_retry_leaves_the_spills_to_a_running_stop() {
+        let (t, _dir) = spilled_launch([bad_json(), bad_json()]).await;
+        for _ in 0..2 {
+            t.llm.push_complete(Err(bad_json()));
+        }
+        let (id, _cancel) = t.core.begin_stop().expect("slot");
+        t.core.refresh_status().await;
+        assert_eq!(
+            t.core.cached_phase(),
+            worklens_core::session::Phase::Summarizing
+        );
+        tokio::spawn(run_spill_retry(t.core.clone()));
+        settle().await;
+        t.timer.advance_ms(600_000);
+        settle().await;
+        assert_eq!(t.llm.requests().len(), 2, "Stop owns the spills");
+        t.core.end_stop(id);
+        t.core.refresh_status().await;
+        t.timer.advance_ms(600_000);
+        assert!(eventually(|| t.llm.requests().len() == 4).await, "control");
+    }
+
+    #[tokio::test]
+    async fn key_saved_installs_the_client_resumes_and_clears() {
+        let fake = Arc::new(FakePlatform::new());
+        let rig = Rig::with_platform(fake.clone());
+        rig.parts.llm.set(None);
+        let t = rig.launch().await;
+        assert_eq!(paused(&t).await, vec!["key_missing"]);
+        // A rejected key and no credits on top of the missing key.
+        t.core.session.pause_capture(PauseReason::KeyRejected).await;
+        t.core
+            .notices
+            .set(Condition::CreditsExhausted, NoticePayload::None);
+        assert!(!t.core.llm.has_key());
+        fake.counting_keystore()
+            .inner()
+            .set(SecretItem::OpenRouterApiKey, b"sk-test-key")
+            .await
+            .expect("stored");
+        key_saved(&t.core).await;
+        assert!(t.core.llm.has_key());
+        assert!(paused(&t).await.is_empty(), "missing and rejected resumed");
+        assert!(!t.core.notices.is_active(Condition::ApiKey));
+        assert!(!t.core.notices.is_active(Condition::CreditsExhausted));
+    }
+
+    #[tokio::test]
+    async fn a_stale_status_cannot_set_locked_again_after_the_probe_cleared_it() {
+        let fake = Arc::new(FakePlatform::new());
+        fake.counting_keystore().set_locked(true);
+        let t = Rig::with_platform(fake.clone()).launch().await;
+        // The cache still shows the pause (a poll read it just before).
+        assert!(
+            t.core
+                .cached_status()
+                .capture_paused
+                .contains(&"keystore_locked")
+        );
+        fake.counting_keystore().set_locked(false);
+        assert!(probe_keystore_now(&t.core).await);
+        assert!(!t.core.notices.is_active(Condition::KeystoreLocked));
+        assert!(
+            t.core
+                .cached_status()
+                .capture_paused
+                .contains(&"keystore_locked"),
+            "the cache is stale"
+        );
+        sync_status_notices(&t.core).await;
+        assert!(
+            !t.core.notices.is_active(Condition::KeystoreLocked),
+            "the live status decides"
+        );
     }
 }

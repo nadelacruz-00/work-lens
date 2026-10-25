@@ -282,4 +282,25 @@ mod tests {
             assert!(serde_json::from_str::<LinkId>(bad).is_err(), "{bad}");
         }
     }
+
+    #[tokio::test]
+    async fn launch_installs_the_disk_watch_so_an_early_action_rechecks() {
+        let disk = FakeDisk::with_free(crate::notices::disk::DISK_CLEAR_BYTES);
+        let t = Rig::new()
+            .launch_with_disk(Some(DiskWatch {
+                probe: disk.clone(),
+                dir: "/fake".into(),
+            }))
+            .await;
+        crate::notices::map::map_frame_notice(
+            &t.core,
+            &worklens_core::capture::frames::FrameNotice::DiskFull,
+        )
+        .await;
+        notice_action(&t.core, Condition::DiskFull)
+            .await
+            .expect("recheck");
+        assert_eq!(disk.probes(), 1);
+        assert!(!t.core.notices.is_active(Condition::DiskFull));
+    }
 }

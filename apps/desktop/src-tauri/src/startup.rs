@@ -176,6 +176,7 @@ pub fn open_storage(
 /// is one (a missing or locked key leaves it as it is: Task 5's notices).
 pub async fn launch_core(
     mut parts: CoreParts,
+    disk: Option<crate::notices::disk::DiskWatch>,
 ) -> Result<(Arc<AppCore>, LaunchRecovery), StartupFailure> {
     parts.settings = settings::load(&parts.store).unwrap_or_else(|e| {
         tracing::warn!(error = %e, "settings unreadable; using the defaults");
@@ -187,6 +188,9 @@ pub async fn launch_core(
         Err(e) => tracing::warn!(error = %e, "API key not read"),
     }
     let (core, recovery) = AppCore::new(parts)?;
+    if let Some(watch) = disk {
+        core.install_disk_watch(watch);
+    }
     match core.session.retry_spilled(RetryScope::Failed).await {
         Ok(n) if n > 0 => tracing::info!(batches = n, "spilled batches retried at launch"),
         Ok(_) => {}
@@ -242,6 +246,9 @@ async fn launch(app: tauri::AppHandle) -> Result<Arc<AppCore>, StartupFailure> {
         std::env::var_os("HOME").as_deref(),
     );
     let storage = open_storage(runtime_dir.as_deref(), data_dir.as_deref())?;
+    let db_dir = data_dir.ok_or_else(|| {
+        StartupFailure::Other("no data directory (set HOME or XDG_DATA_HOME)".into())
+    })?;
     let platform = connect_platform().await;
     #[cfg(unix)]
     let listener = storage.listener.map(Arc::new);
@@ -262,9 +269,11 @@ async fn launch(app: tauri::AppHandle) -> Result<Arc<AppCore>, StartupFailure> {
         zone: crate::zone::Zone::Local,
         host_link,
     };
-    let (core, _recovery) = launch_core(parts).await?;
-    // `open_storage` succeeded, so there is a data directory.
-    let db_dir = data_dir.unwrap_or_default();
+    let disk = crate::notices::disk::DiskWatch {
+        probe: Arc::new(crate::notices::disk::StatvfsProbe),
+        dir: db_dir.clone(),
+    };
+    let (core, _recovery) = launch_core(parts, Some(disk)).await?;
     #[cfg(unix)]
     if let Some(listener) = listener {
         tauri::async_runtime::spawn(crate::pumps::run_ipc(core.clone(), listener.incoming()));

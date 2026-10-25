@@ -100,19 +100,18 @@ pub async fn on_stop_outcome(core: &AppCore, outcome: &Result<SummaryOutcome, Se
     }
 }
 
-/// Clears "key rejected" and "out of credits" and resumes what they paused
-/// (S6b's Test key calls this too).
+/// Clears the key and credits conditions, whatever their payload, and
+/// resumes every key-related pause the session still holds (rejected and
+/// missing; the keystore, disk and spending pauses stay). S6b's Test key
+/// and `sources::key_saved` call this too.
 pub async fn clear_key_conditions(core: &AppCore) {
-    let rejected = core.notices.payload(Condition::ApiKey)
-        == Some(NoticePayload::ApiKey { state: "rejected" });
-    let credits = core.notices.is_active(Condition::CreditsExhausted);
-    if !rejected && !credits {
-        return;
+    let held = core.session.status().await.capture_paused;
+    for reason in [PauseReason::KeyRejected, PauseReason::KeyMissing] {
+        if held.contains(&reason) {
+            core.session.resume_capture(reason).await;
+        }
     }
-    core.session.resume_capture(PauseReason::KeyRejected).await;
-    if rejected {
-        core.notices.clear(Condition::ApiKey);
-    }
+    core.notices.clear(Condition::ApiKey);
     core.notices.clear(Condition::CreditsExhausted);
 }
 
@@ -270,6 +269,35 @@ mod tests {
         assert_eq!(
             seqs,
             vec![(1, Condition::DiskFull), (2, Condition::CreditsExhausted)]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_draft_resumes_every_held_key_pause_whatever_the_payload() {
+        let t = TestCore::build();
+        // Rejected, then overwritten by "missing": both pauses are held.
+        t.core.session.pause_capture(PauseReason::KeyRejected).await;
+        t.core.session.pause_capture(PauseReason::KeyMissing).await;
+        t.core.session.pause_capture(PauseReason::DiskFull).await;
+        t.core.notices.set(
+            Condition::ApiKey,
+            NoticePayload::ApiKey { state: "missing" },
+        );
+        let draft = StoredDraft {
+            id: 7,
+            day: t.core.zone.today(T0).day,
+            created_at_ms: T0,
+            draft: EodDraft::default(),
+            model: None,
+            finalized_at_ms: None,
+            yesterday_ref: None,
+        };
+        on_stop_outcome(&t.core, &Ok(SummaryOutcome::Drafted(draft))).await;
+        assert!(!t.core.notices.is_active(Condition::ApiKey));
+        assert_eq!(
+            paused(&t).await,
+            vec!["disk_full"],
+            "only the key pauses end"
         );
     }
 }

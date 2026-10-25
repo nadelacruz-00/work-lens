@@ -215,8 +215,8 @@ pub async fn poll_once(core: &AppCore) {
         map_frame_notice(core, &n).await;
     }
     sync_frames_waiting(core).await;
-    let view = core.refresh_status().await;
-    sync_status_notices(core, &view);
+    core.refresh_status().await;
+    sync_status_notices(core).await;
 }
 
 /// Every 2 s: [`poll_once`], until the app quits.

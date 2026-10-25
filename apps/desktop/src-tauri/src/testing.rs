@@ -42,9 +42,19 @@ pub struct CountingKeystore {
     inner: MemoryKeystore,
     sets: AtomicUsize,
     locked: AtomicBool,
+    broken: AtomicBool,
+    gets: AtomicUsize,
 }
 
 impl CountingKeystore {
+    /// `get` calls so far (every answer counts, failed ones too).
+    pub fn gets(&self) -> usize {
+        self.gets.load(Ordering::SeqCst)
+    }
+    /// Every call answers a backend error (not `Unavailable`) until cleared.
+    pub fn set_broken(&self, broken: bool) {
+        self.broken.store(broken, Ordering::SeqCst);
+    }
     pub fn sets(&self) -> usize {
         self.sets.load(Ordering::SeqCst)
     }
@@ -55,6 +65,9 @@ impl CountingKeystore {
         self.locked.store(locked, Ordering::SeqCst);
     }
     fn check(&self) -> Result<(), KeystoreError> {
+        if self.broken.load(Ordering::SeqCst) {
+            return Err(KeystoreError::Backend("fake: broken".into()));
+        }
         if self.locked.load(Ordering::SeqCst) {
             Err(KeystoreError::Unavailable("fake: locked".into()))
         } else {
@@ -69,6 +82,7 @@ impl Keystore for CountingKeystore {
         item: SecretItem,
     ) -> BoxFuture<'_, Result<Option<Secret<Vec<u8>>>, KeystoreError>> {
         Box::pin(async move {
+            self.gets.fetch_add(1, Ordering::SeqCst);
             self.check()?;
             let found = self.inner.get(item).await;
             tokio::task::yield_now().await;
@@ -436,8 +450,13 @@ impl Rig {
 
     /// The launch path (`startup::launch_core`).
     pub async fn launch(self) -> TestCore {
+        self.launch_with_disk(None).await
+    }
+
+    /// [`Self::launch`] with the disk watch `launch_core` installs.
+    pub async fn launch_with_disk(self, disk: Option<crate::notices::disk::DiskWatch>) -> TestCore {
         let (parts, finish) = self.split();
-        match crate::startup::launch_core(parts).await {
+        match crate::startup::launch_core(parts, disk).await {
             Ok(built) => finish(built),
             Err(e) => panic!("launch: {e:?}"),
         }
