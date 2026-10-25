@@ -13,5 +13,7 @@ export default defineConfig({
     environment: "jsdom",
     setupFiles: ["./src/test-setup.ts"],
     include: ["src/**/*.test.{ts,tsx}"],
+    // Tests read theme.css as text (?raw); vitest would otherwise stub CSS to "".
+    css: { include: [/theme\.css/] },
   },
 });

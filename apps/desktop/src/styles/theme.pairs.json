@@ -1,0 +1,23 @@
+[
+  { "fg": "text", "bg": "canvas", "role": "text" },
+  { "fg": "text", "bg": "surface", "role": "text" },
+  { "fg": "muted", "bg": "canvas", "role": "text" },
+  { "fg": "muted", "bg": "surface", "role": "text" },
+  { "fg": "accent-ink", "bg": "canvas", "role": "text" },
+  { "fg": "accent-ink", "bg": "surface", "role": "text" },
+  { "fg": "sage-ink", "bg": "canvas", "role": "text" },
+  { "fg": "sage-ink", "bg": "surface", "role": "text" },
+  { "fg": "coral-ink", "bg": "canvas", "role": "text" },
+  { "fg": "coral-ink", "bg": "surface", "role": "text" },
+  { "fg": "text", "bg": "accent", "role": "text" },
+  { "fg": "text", "bg": "marigold-surface", "role": "text" },
+  { "fg": "text", "bg": "coral-surface", "role": "text" },
+  { "fg": "coral-ink", "bg": "coral-surface", "role": "text" },
+  { "fg": "accent", "bg": "canvas", "role": "non-text" },
+  { "fg": "accent", "bg": "surface", "role": "non-text" },
+  { "fg": "sage", "bg": "canvas", "role": "non-text" },
+  { "fg": "coral", "bg": "canvas", "role": "non-text" },
+  { "fg": "placeholder", "bg": "canvas", "role": "exempt", "reason": "Placeholder hint inside an input that always has a visible label; 2.64:1 is below 3:1, never used for readable text." },
+  { "fg": "hairline", "bg": "canvas", "role": "exempt", "reason": "Decorative divider and card edge; conveys no information the layout does not already carry." },
+  { "fg": "marigold", "bg": "canvas", "role": "exempt", "reason": "Paused dot and chip fill only; the state is always also named in text, and marigold is never used as text." }
+]
