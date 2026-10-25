@@ -251,7 +251,7 @@ impl SessionState {
                 rusqlite::params![id, now],
             )?;
         }
-        self.phase = Phase::Summarizing;
+        self.set_phase(Phase::Summarizing);
         self.set_pause_timer(None);
         self.paused_until = None;
         self.end_focus(shared)?;
@@ -283,7 +283,7 @@ impl SessionState {
     /// summarizing → idle, whatever happened.
     fn end_stop(&mut self) {
         self.stopping = None;
-        self.phase = Phase::Idle;
+        self.set_phase(Phase::Idle);
         // Spills stay retryable while idle (`Session::retry_spilled`).
         self.storage.frames.reopen_queue();
         self.log.set_session(None);

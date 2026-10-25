@@ -121,6 +121,9 @@
 //!   and [`Session::rename_profile`]. Rename drops the token (S12): the copy
 //!   should say to rename the profile in the extension, after which it asks
 //!   to pair again. See `crate::pairing`.
+//! * **Phase watch:** [`Session::watch_phase`] sends every phase change,
+//!   a timed pause's own end included; S6 resyncs the browser hosts on
+//!   each Paused → Recording (hand-off item 3) from it.
 //! * **Hide Windows:** [`Session::hide_app`] (with the local day) and
 //!   [`Session::unhide_app`]. Hiding is forward-only for what is already
 //!   summarised (pass-1 tasks are not rewritten): the picker copy says so.
@@ -443,6 +446,8 @@ pub struct SessionState {
     stopping: Option<stop::Stopping>,
     next_token: u64,
     deps: SessionDeps,
+    /// Every phase change is sent here ([`Session::watch_phase`]).
+    phase_tx: Arc<tokio::sync::watch::Sender<Phase>>,
 }
 
 type Shared = Arc<Mutex<SessionState>>;
@@ -452,6 +457,7 @@ pub struct Session {
     shared: Shared,
     deps: SessionDeps,
     recovery: LaunchRecovery,
+    phase_tx: Arc<tokio::sync::watch::Sender<Phase>>,
 }
 
 impl Session {
@@ -460,6 +466,7 @@ impl Session {
     pub fn open(store: Store, deps: SessionDeps) -> Result<Self, SessionError> {
         let mut log = EventLog::new(deps.clock.clone());
         let recovery = recovery::on_launch(&store, &mut log, deps.clock.as_ref())?;
+        let phase_tx = Arc::new(tokio::sync::watch::Sender::new(Phase::Idle));
         let state = SessionState {
             phase: Phase::Idle,
             session_id: None,
@@ -488,6 +495,7 @@ impl Session {
             stopping: None,
             next_token: 0,
             deps: deps.clone(),
+            phase_tx: phase_tx.clone(),
         };
         let shared = Arc::new(Mutex::new(state));
         match shared.try_lock() {
@@ -499,7 +507,16 @@ impl Session {
             shared,
             deps,
             recovery,
+            phase_tx,
         })
+    }
+
+    /// The phase as it changes: every transition is sent, the timed pause's
+    /// own resume (its timer, or `status`/wake/unlock finding it due)
+    /// included. A watch keeps only the latest value, so a receiver that
+    /// falls behind sees the newest phase with `changed()` set.
+    pub fn watch_phase(&self) -> tokio::sync::watch::Receiver<Phase> {
+        self.phase_tx.subscribe()
     }
 
     /// What launch recovery found.
@@ -835,6 +852,12 @@ impl Session {
         Ok(st.storage.frames.discard_spilled(&st.storage.store)?)
     }
 
+    /// Frames held in memory: kept in the open batch or in an upload in
+    /// flight (not yet stored as a result or spilled).
+    pub async fn memory_frames(&self) -> usize {
+        self.shared.lock().await.storage.frames.memory_frames()
+    }
+
     /// Frames waiting encrypted (the header's "N frames waiting
     /// encrypted").
     pub async fn spilled_count(&self) -> Result<usize, SessionError> {
@@ -878,6 +901,14 @@ fn new_frames(session_id: i64, deps: &SessionDeps) -> FrameStore {
 impl SessionState {
     fn now(&self) -> Millis {
         self.deps.clock.now_ms()
+    }
+
+    /// Moves to `phase` and sends it to the phase watchers.
+    fn set_phase(&mut self, phase: Phase) {
+        if self.phase != phase {
+            self.phase = phase;
+            self.phase_tx.send_replace(phase);
+        }
     }
 
     /// Revoke or rename profile `id` with `change`; when it changed, end the
@@ -985,7 +1016,7 @@ impl SessionState {
         self.current_row = None;
         self.away = None;
         self.session_id = Some(id);
-        self.phase = Phase::Recording;
+        self.set_phase(Phase::Recording);
         tracing::info!(session_id = id, "recording started");
         self.replay_after_transition(shared);
         if let Err(e) = self.retry_spills(RetryScope::Failed) {
@@ -1031,7 +1062,7 @@ impl SessionState {
                 rusqlite::params![id, now],
             )?;
         }
-        self.phase = Phase::Idle;
+        self.set_phase(Phase::Idle);
         self.away = None;
         self.log.set_session(None);
         tracing::info!(
@@ -1062,7 +1093,7 @@ impl SessionState {
             self.replay_after_transition(shared);
             return Err(e);
         }
-        self.phase = Phase::Paused;
+        self.set_phase(Phase::Paused);
         self.paused_until = until_ms;
         if let Some(until) = until_ms {
             let delay = u64::try_from(until.saturating_sub(self.now())).unwrap_or(0);
@@ -1080,7 +1111,7 @@ impl SessionState {
         self.write_phase(Phase::Recording, None)?;
         self.set_pause_timer(None);
         self.paused_until = None;
-        self.phase = Phase::Recording;
+        self.set_phase(Phase::Recording);
         tracing::info!("recording resumed");
         self.replay_after_transition(shared);
         Ok(())

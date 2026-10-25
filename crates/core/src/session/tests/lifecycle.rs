@@ -334,3 +334,17 @@ async fn disk_full_pause_reason_round_trips() {
     );
     assert_eq!(h.keys.calls.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test]
+async fn memory_frames_counts_the_frames_held_until_they_spill() {
+    let h = harness_with(Store::open_in_memory().unwrap(), |d| {
+        d.frames.batch_frames = 2;
+    });
+    assert_eq!(h.session.memory_frames().await, 0);
+    h.session.start().await.unwrap();
+    h.focus(win("code", "main.rs", 1, T0)).await;
+    h.advance(1_500).await; // one frame in the open batch
+    assert_eq!(h.session.memory_frames().await, 1);
+    assert_eq!(h.session.shutdown().await.unwrap(), 1);
+    assert_eq!(h.session.memory_frames().await, 0, "spilled at exit");
+}

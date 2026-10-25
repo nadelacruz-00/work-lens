@@ -457,3 +457,46 @@ async fn wake_before_the_pause_ends_keeps_it() {
     assert_eq!(h.phase().await, Phase::Paused);
     assert_eq!(h.session.status().await.phase, Phase::Paused);
 }
+
+// ---- the phase watch (S6 resyncs browser hosts on Paused → Recording) ----
+
+#[tokio::test]
+async fn the_phase_watch_sees_a_timed_pause_end_by_its_timer() {
+    let h = harness();
+    let mut rx = h.session.watch_phase();
+    assert_eq!(*rx.borrow_and_update(), Phase::Idle);
+    h.session.start().await.unwrap();
+    assert_eq!(rx.has_changed().ok(), Some(true), "start is sent");
+    assert_eq!(*rx.borrow_and_update(), Phase::Recording);
+    h.session.pause(Some(T0 + 10 * MIN)).await.unwrap();
+    assert_eq!(*rx.borrow_and_update(), Phase::Paused);
+    h.advance(10 * MIN - 1).await;
+    assert_eq!(rx.has_changed().ok(), Some(false), "not yet");
+    h.advance(1).await;
+    assert_eq!(
+        rx.has_changed().ok(),
+        Some(true),
+        "the timer's resume is sent"
+    );
+    assert_eq!(*rx.borrow_and_update(), Phase::Recording);
+}
+
+#[tokio::test]
+async fn the_phase_watch_sees_a_late_timed_pause_end_found_by_status() {
+    let h = harness();
+    let mut rx = h.session.watch_phase();
+    h.session.start().await.unwrap();
+    h.session.pause(Some(T0 + 10 * MIN)).await.unwrap();
+    assert_eq!(*rx.borrow_and_update(), Phase::Paused);
+    // Past the end without the timer firing (as across a suspend).
+    h.timer.clock().set_ms(T0 + 30 * MIN);
+    assert_eq!(h.session.status().await.phase, Phase::Recording);
+    assert_eq!(rx.has_changed().ok(), Some(true));
+    assert_eq!(*rx.borrow_and_update(), Phase::Recording);
+    // Stop & Summarize: summarizing, then idle.
+    h.session
+        .stop_and_summarize(pass2(Arc::new(FakeLlmClient::new())))
+        .await
+        .unwrap();
+    assert_eq!(*rx.borrow_and_update(), Phase::Idle);
+}
