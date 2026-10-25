@@ -60,4 +60,10 @@ pub trait Platform: Send + Sync {
     /// Single consumer: the first call returns the stream; every later call
     /// returns a stream that ends immediately.
     fn tray_actions(&self) -> BoxStream<'static, TrayAction>;
+    /// Runs the helper pairing sequence now, bypassing any on-demand rate
+    /// limit; the link it settles on arrives as [`PlatformEvent::Link`]. A
+    /// backend without a helper does nothing.
+    fn relink(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
 }

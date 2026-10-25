@@ -517,6 +517,43 @@ impl FakeIface {
     async fn menu_action(emitter: &SignalEmitter<'_>, action: &str) -> zbus::Result<()>;
 }
 
+/// The logind object path and names the fake serves.
+const LOGIN1_PATH: &str = "/org/freedesktop/login1";
+const LOGIN1_NAME: &str = "org.freedesktop.login1";
+
+struct FakeManager;
+
+#[zbus::interface(name = "org.freedesktop.login1.Manager")]
+impl FakeManager {
+    #[zbus(signal)]
+    async fn prepare_for_sleep(emitter: &SignalEmitter<'_>, start: bool) -> zbus::Result<()>;
+}
+
+/// A fake logind (`org.freedesktop.login1`) on its own connection: only the
+/// `PrepareForSleep` signal, broadcast. Pass the bus address as
+/// `GnomeConfig::system_bus` so the client never reaches the real system bus.
+pub struct FakeLogin1 {
+    conn: Connection,
+}
+
+impl FakeLogin1 {
+    /// Exports the manager object and owns the logind name on `address`.
+    pub async fn start(address: &str) -> zbus::Result<Self> {
+        let conn = zbus::connection::Builder::address(address)?
+            .serve_at(LOGIN1_PATH, FakeManager)?
+            .name(LOGIN1_NAME)?
+            .build()
+            .await?;
+        Ok(Self { conn })
+    }
+
+    /// Broadcasts `PrepareForSleep(sleeping)`.
+    pub async fn emit_prepare_for_sleep(&self, sleeping: bool) -> zbus::Result<()> {
+        let emitter = SignalEmitter::new(&self.conn, LOGIN1_PATH)?;
+        FakeManager::prepare_for_sleep(&emitter, sleeping).await
+    }
+}
+
 /// A fake WorkLens extension on its own connection.
 pub struct FakeExtension {
     conn: Connection,

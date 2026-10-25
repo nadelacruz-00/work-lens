@@ -236,6 +236,8 @@ fn event_line(event: &PlatformEvent) -> String {
                 SessionSignal::Unlocked => "Unlocked",
                 SessionSignal::Idle => "Idle",
                 SessionSignal::Active => "Active",
+                SessionSignal::Sleep => "Sleep",
+                SessionSignal::Wake => "Wake",
             }
         ),
         PlatformEvent::ExtensionGone => "event ExtensionGone".to_owned(),

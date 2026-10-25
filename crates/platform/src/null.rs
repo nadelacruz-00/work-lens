@@ -121,6 +121,14 @@ mod tests {
         assert!(matches!(err, KeystoreError::Unavailable(_)));
     }
 
+    #[tokio::test]
+    async fn null_platform_relink_is_a_noop() {
+        let p = NullPlatform;
+        p.relink().await;
+        let mut ev = p.events();
+        assert!(next(&mut ev).await.is_none());
+    }
+
     #[test]
     fn null_platform_reports_no_capabilities() {
         let caps = NullPlatform.capabilities();

@@ -15,7 +15,9 @@ use worklens_platform_linux_gnome::introspect::interface_members;
 use worklens_platform_linux_gnome::protocol::{
     BUS_NAME, ERROR_PREFIX, INTERFACE, OBJECT_PATH, SHELL_NAME, signal,
 };
-use worklens_platform_linux_gnome::testing::{FakeExtension, FakeFailure, FakeOptions, PrivateBus};
+use worklens_platform_linux_gnome::testing::{
+    FakeExtension, FakeFailure, FakeLogin1, FakeOptions, PrivateBus,
+};
 use worklens_platform_linux_gnome::{BusTarget, GnomeConfig, GnomePlatform, LinkStatus};
 
 const DBUS_XML: &str = include_str!("../../../extensions/gnome-shell/dbus.xml");
@@ -1036,4 +1038,175 @@ async fn a_failed_re_pair_after_access_denied_reports_not_paired() {
         PlatformEvent::Link(Link::NotPaired)
     );
     assert_quiet(&mut events).await;
+}
+
+/// A `FocusChanged` payload whose title carries `n`, so a test can tell
+/// which emitted event it received.
+fn numbered_focus(n: usize) -> String {
+    format!(
+        r#"{{"wmClass":"org.example.Editor","title":"w{n}","pid":4242,"windowId":17,"hidden":false,"ts":{}}}"#,
+        1_761_200_000_000_i64 + n as i64
+    )
+}
+
+fn focus_titles(events: &[PlatformEvent]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            PlatformEvent::Focus(f) => f.title.clone(),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn liveness_events_survive_a_full_focus_queue() {
+    let env = env_or_skip!();
+    let fake = env.fake().await;
+    // Connected, but nobody consumes events yet.
+    let p = env.connect().await;
+    assert_eq!(p.status(), LinkStatus::Paired);
+    for n in 0..300 {
+        fake.emit(signal::FOCUS_CHANGED, Some(&numbered_focus(n)))
+            .await
+            .unwrap();
+    }
+    fake.emit(signal::LOCKED, None).await.unwrap();
+    // Let the client read everything before the owner goes away.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    fake.release_name().await.unwrap();
+    wait_until("client noticed the extension left", || {
+        p.status() == LinkStatus::ExtensionGone
+    })
+    .await;
+
+    let mut events = p.events();
+    let got = drain(&mut events).await;
+    assert!(
+        got.contains(&PlatformEvent::Session(SessionSignal::Locked)),
+        "Locked was dropped: {} events",
+        got.len()
+    );
+    assert!(
+        got.contains(&PlatformEvent::ExtensionGone),
+        "ExtensionGone was dropped: {} events",
+        got.len()
+    );
+    assert!(focus_titles(&got).len() <= 256);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relink_buffer_is_bounded() {
+    let env = env_or_skip!();
+    let fake = env.fake().await;
+    let (p, mut events) = env.connect_paired().await;
+
+    // A relink holds the signals back until its Pair reply arrives; the
+    // fake stays bound to us, so it keeps emitting meanwhile.
+    fake.set_pair_delay(Some(Duration::from_secs(4)));
+    let relinking = {
+        let shared = &p;
+        async move {
+            shared.relink().await;
+        }
+    };
+    let emitting = async {
+        wait_until("Pair in flight", || fake.count("Pair") == 2).await;
+        for n in 0..600 {
+            fake.emit(signal::FOCUS_CHANGED, Some(&numbered_focus(n)))
+                .await
+                .unwrap();
+        }
+    };
+    tokio::join!(relinking, emitting);
+
+    let got = drain(&mut events).await;
+    let titles = focus_titles(&got);
+    assert!(titles.len() <= 512, "{} focus events", titles.len());
+    assert_eq!(titles.last().map(String::as_str), Some("w599"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signals_held_from_a_stale_owner_are_discarded() {
+    let env = env_or_skip!();
+    let mut opts = env.opts();
+    opts.allow_replacement = true;
+    let a = FakeExtension::start(env.bus.address(), opts).await.unwrap();
+    let (p, mut events) = env.connect_paired().await;
+    assert_eq!(a.bound_sender(), p.unique_name());
+
+    // B takes the name over; its Pair is slow, so the client's relink holds
+    // signals back. A is still connected and bound to us, and keeps emitting.
+    let mut opts = env.opts();
+    opts.replace_existing = true;
+    opts.pair_delay = Some(Duration::from_secs(1));
+    let b = FakeExtension::start(env.bus.address(), opts).await.unwrap();
+    wait_until("B's Pair in flight", || b.count("Pair") == 1).await;
+    for n in 0..3 {
+        a.emit(signal::FOCUS_CHANGED, Some(&numbered_focus(n)))
+            .await
+            .unwrap();
+    }
+    wait_until("B paired", || b.bound_sender() == p.unique_name()).await;
+
+    let got = drain(&mut events).await;
+    assert!(
+        focus_titles(&got).is_empty(),
+        "stale owner's focus delivered: {got:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prepare_for_sleep_maps_to_sleep_and_wake() {
+    let env = env_or_skip!();
+    let login = FakeLogin1::start(env.bus.address()).await.unwrap();
+    let mut config = env.config();
+    config.system_bus = Some(BusTarget::Address(env.bus.address().to_owned()));
+    let p = GnomePlatform::connect(config).await.unwrap();
+    let mut events = p.events();
+    // No extension on this bus: only its absence is reported.
+    assert_eq!(drain(&mut events).await, [PlatformEvent::ExtensionGone]);
+
+    login.emit_prepare_for_sleep(true).await.unwrap();
+    assert_eq!(
+        next(&mut events).await,
+        PlatformEvent::Session(SessionSignal::Sleep)
+    );
+    login.emit_prepare_for_sleep(false).await.unwrap();
+    assert_eq!(
+        next(&mut events).await,
+        PlatformEvent::Session(SessionSignal::Wake)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relink_repairs_after_not_paired() {
+    let env = env_or_skip!();
+    // The fake compares against a file that does not hold our token yet.
+    let other = env.pair.with_file_name("other-pair");
+    let mut opts = env.opts();
+    opts.pair_file = other.clone();
+    let fake = FakeExtension::start(env.bus.address(), opts).await.unwrap();
+    let p = env.connect().await;
+    let mut events = p.events();
+    assert_eq!(
+        next(&mut events).await,
+        PlatformEvent::Link(Link::NotPaired)
+    );
+    assert_eq!(p.status(), LinkStatus::NotPaired);
+
+    // The user fixes the file (here: it now holds the client's token).
+    std::fs::copy(&env.pair, &other).unwrap();
+    p.relink().await;
+
+    assert_eq!(p.status(), LinkStatus::Paired);
+    let got = drain(&mut events).await;
+    assert!(got.contains(&PlatformEvent::Link(Link::Paired)), "{got:?}");
+    assert!(
+        !got.contains(&PlatformEvent::ExtensionGone)
+            && !got.contains(&PlatformEvent::ExtensionBack),
+        "no name change expected: {got:?}"
+    );
+    assert_eq!(fake.count("Pair"), 2);
+    assert!(p.capture_focused(CaptureRequest::default()).await.is_ok());
 }
