@@ -42,6 +42,21 @@ impl From<rusqlite::Error> for StoreError {
     }
 }
 
+impl StoreError {
+    /// The disk is full: SQLite `SQLITE_FULL`, or an I/O error for ENOSPC.
+    pub fn is_disk_full(&self) -> bool {
+        match self {
+            Self::Sqlite(rusqlite::Error::SqliteFailure(f, _)) => {
+                f.code == rusqlite::ErrorCode::DiskFull
+            }
+            Self::Io(e) => {
+                e.raw_os_error() == Some(28) || e.kind() == std::io::ErrorKind::StorageFull
+            }
+            _ => false,
+        }
+    }
+}
+
 /// The ordered migration list; later waves append numbered files.
 pub(crate) fn migrations_vec() -> Vec<M<'static>> {
     vec![
@@ -193,6 +208,53 @@ mod tests {
                 .unwrap();
             assert_eq!(n, 1, "table {t} missing");
         }
+    }
+
+    #[test]
+    fn disk_full_is_detected_from_sqlite_and_io() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&db_path(&dir)).unwrap();
+        let pages: i64 = store
+            .conn()
+            .query_row("PRAGMA page_count", [], |r| r.get(0))
+            .unwrap();
+        store
+            .conn()
+            .execute_batch("CREATE TABLE filler(b BLOB);")
+            .unwrap();
+        store
+            .conn()
+            .query_row(
+                &format!("PRAGMA max_page_count = {}", pages + 1),
+                [],
+                |_| Ok(()),
+            )
+            .unwrap();
+        let err: StoreError = store
+            .conn()
+            .execute("INSERT INTO filler VALUES (zeroblob(1000000))", [])
+            .unwrap_err()
+            .into();
+        assert!(matches!(err, StoreError::Sqlite(_)), "{err:?}");
+        assert!(err.is_disk_full(), "{err:?}");
+
+        assert!(StoreError::Io(std::io::Error::from_raw_os_error(28)).is_disk_full());
+        assert!(StoreError::Io(std::io::ErrorKind::StorageFull.into()).is_disk_full());
+        assert!(!StoreError::Io(std::io::ErrorKind::NotFound.into()).is_disk_full());
+        assert!(!StoreError::Busy.is_disk_full());
+        assert!(!StoreError::Crypto.is_disk_full());
+        assert!(!StoreError::Corrupt("full".into()).is_disk_full());
+
+        // A SessionError wraps it however it got there.
+        let full = || StoreError::Io(std::io::Error::from_raw_os_error(28));
+        use crate::events::EventError;
+        use crate::pairing::PairingError;
+        use crate::session::SessionError;
+        assert!(SessionError::Store(full()).is_disk_full());
+        assert!(SessionError::Event(EventError::Store(full())).is_disk_full());
+        assert!(SessionError::Pairing(PairingError::Store(full())).is_disk_full());
+        assert!(!SessionError::Event(EventError::Validation("x")).is_disk_full());
+        assert!(!SessionError::Store(StoreError::Busy).is_disk_full());
     }
 
     fn db_path(dir: &tempfile::TempDir) -> PathBuf {

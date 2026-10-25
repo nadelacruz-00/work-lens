@@ -247,6 +247,18 @@ pub enum SessionError {
     Pairing(#[from] PairingError),
 }
 
+impl SessionError {
+    /// The error is, or wraps, a full disk.
+    pub fn is_disk_full(&self) -> bool {
+        match self {
+            Self::Store(e)
+            | Self::Event(EventError::Store(e))
+            | Self::Pairing(PairingError::Store(e)) => e.is_disk_full(),
+            _ => false,
+        }
+    }
+}
+
 impl From<rusqlite::Error> for SessionError {
     fn from(e: rusqlite::Error) -> Self {
         Self::Store(e.into())

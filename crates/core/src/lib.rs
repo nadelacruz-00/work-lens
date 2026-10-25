@@ -14,10 +14,12 @@ pub mod import_v1;
 pub mod leak;
 pub mod llm;
 pub mod pairing;
+pub mod reports;
 pub mod rules;
 pub mod secret;
 #[cfg(feature = "tokio")]
 pub mod session;
+pub mod settings;
 pub mod store;
 pub mod tasks;
 pub mod time;

@@ -19,7 +19,7 @@
 //!   ([`DEDUP_THRESHOLD`], `!has_changed(prev, cur, 0.05)`) is dropped and
 //!   does not count towards the caps.
 //! * **Pause (D10):** [`CapturePolicy::pause`] / [`CapturePolicy::resume`]
-//!   with the four [`PauseReason`]s. Capture runs only when no reason is set;
+//!   with the five [`PauseReason`]s. Capture runs only when no reason is set;
 //!   resuming one reason never clears another. While paused no capture call
 //!   is made, and a frame whose capture overlapped any pause (even one
 //!   already resumed: a pause epoch is compared) is discarded.
@@ -137,6 +137,7 @@ pub enum PauseReason {
     SpendingCap,
     KeyMissing,
     KeyRejected,
+    DiskFull,
 }
 
 impl PauseReason {
@@ -146,6 +147,7 @@ impl PauseReason {
             Self::SpendingCap => "spending_cap",
             Self::KeyMissing => "key_missing",
             Self::KeyRejected => "key_rejected",
+            Self::DiskFull => "disk_full",
         }
     }
 }

@@ -315,3 +315,22 @@ async fn unhiding_an_app_records_and_captures_it_again() {
     assert!(!h.shell_rows().await.last().unwrap().hidden);
     h.assert_privacy().await;
 }
+
+#[tokio::test]
+async fn disk_full_pause_reason_round_trips() {
+    let h = harness();
+    assert_eq!(PauseReason::DiskFull.as_str(), "disk_full");
+    h.session.pause_capture(PauseReason::DiskFull).await;
+    h.session.pause_capture(PauseReason::SpendingCap).await;
+    assert_eq!(
+        h.session.status().await.capture_paused,
+        vec![PauseReason::SpendingCap, PauseReason::DiskFull]
+    );
+    h.session.resume_capture(PauseReason::DiskFull).await;
+    assert_eq!(
+        h.session.status().await.capture_paused,
+        vec![PauseReason::SpendingCap],
+        "only disk_full is cleared"
+    );
+    assert_eq!(h.keys.calls.load(Ordering::SeqCst), 0);
+}

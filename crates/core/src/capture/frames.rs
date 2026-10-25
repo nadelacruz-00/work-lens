@@ -266,6 +266,10 @@ pub enum FrameNotice {
     /// A kept frame could not be stored (a store error); its bytes are
     /// gone. Raised by the session's sink, once per failure streak.
     FrameNotStored { event_id: i64, reason: String },
+    /// The disk is full (a store error for which `is_disk_full` holds), in
+    /// addition to the notice for the failed operation; once per failure
+    /// streak. The shell pauses capture as `disk_full`.
+    DiskFull,
 }
 
 /// Why frames were lost.
@@ -340,6 +344,9 @@ pub struct FrameStore {
     stopped: bool,
     /// Summarising has just stopped; taken by the host once.
     stop_signal: bool,
+    /// A [`FrameNotice::DiskFull`] was raised and no spill has succeeded
+    /// since (one notice per failure streak).
+    disk_full_noted: bool,
 }
 
 impl FrameStore {
@@ -366,6 +373,7 @@ impl FrameStore {
             discarded_events: BTreeSet::new(),
             stopped: false,
             stop_signal: false,
+            disk_full_noted: false,
         }
     }
 
@@ -994,11 +1002,20 @@ impl FrameStore {
         }
         if let Err(e) = self.spill(store, batch_id, frames) {
             tracing::error!(batch_id, error = %e, "frames not spilled");
+            self.note_disk_full(&e);
         }
         self.notices.push(FrameNotice::BatchError {
             batch_id,
             reason: reason.to_string(),
         });
+    }
+
+    /// Raises [`FrameNotice::DiskFull`] for a full-disk `e`, once per streak.
+    pub(super) fn note_disk_full(&mut self, e: &StoreError) {
+        if e.is_disk_full() && !self.disk_full_noted {
+            self.disk_full_noted = true;
+            self.notices.push(FrameNotice::DiskFull);
+        }
     }
 
     /// Spills `frames` of `batch_id` encrypted (spec 4d: only rows still
@@ -1090,6 +1107,7 @@ impl FrameStore {
                 reason: LossReason::EncryptionFailed,
             });
         }
+        self.disk_full_noted = false;
         if spilled > 0 {
             self.notices.push(FrameNotice::Spilled {
                 batch_id,

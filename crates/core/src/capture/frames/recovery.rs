@@ -148,6 +148,7 @@ impl FrameStore {
                 }
                 Err(e) => {
                     tracing::error!(batch_id, error = %e, "spilled batch not retried");
+                    self.note_disk_full(&e);
                     self.notices.push(FrameNotice::BatchError {
                         batch_id,
                         reason: format!("not retried: {e}"),

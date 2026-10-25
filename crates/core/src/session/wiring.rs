@@ -430,6 +430,9 @@ impl FrameSink for Storage {
                         event_id,
                         reason: e.to_string(),
                     });
+                    if e.is_disk_full() {
+                        self.notices.push(FrameNotice::DiskFull);
+                    }
                 }
             }
         }
