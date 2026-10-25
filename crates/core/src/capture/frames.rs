@@ -487,7 +487,9 @@ impl FrameStore {
             self.seal_open(store)?;
         }
         self.enforce_memory_cap(store)?;
-        self.sync_pending_since(store)
+        self.sync_pending_since(store)?;
+        self.disk_full_noted = false;
+        Ok(())
     }
 
     /// A capture failure or cap, forwarded as a notice.
@@ -851,9 +853,13 @@ impl FrameStore {
             Ok(outgoing)
         });
         match prepared {
-            Ok(outgoing) => self.dispatch(store, open.id, open.frames, outgoing),
+            Ok(outgoing) => {
+                self.disk_full_noted = false;
+                self.dispatch(store, open.id, open.frames, outgoing);
+            }
             Err(e) => {
                 tracing::error!(batch_id = open.id, error = %e, "batch not sent; spilling");
+                self.note_disk_full(&e);
                 self.fail_and_spill(store, open.id, open.frames, &format!("not sent: {e}"));
             }
         }
@@ -907,9 +913,13 @@ impl FrameStore {
             let frames = entry.map(|e| e.frames).unwrap_or_default();
             match self.store_success(store, batch_id, attempts, outcome.entries) {
                 // The frames' bytes are dropped here.
-                Ok(()) => drop(frames),
+                Ok(()) => {
+                    self.disk_full_noted = false;
+                    drop(frames);
+                }
                 Err(e) => {
                     tracing::error!(batch_id, error = %e, "batch result not stored; spilling");
+                    self.note_disk_full(&e);
                     self.fail_and_spill(
                         store,
                         batch_id,
@@ -1011,7 +1021,11 @@ impl FrameStore {
     }
 
     /// Raises [`FrameNotice::DiskFull`] for a full-disk `e`, once per streak.
-    pub(super) fn note_disk_full(&mut self, e: &StoreError) {
+    /// The streak is shared by the session's sink and every path of this
+    /// store, independent of any other failure streak, and ends at the next
+    /// successful store write (an accepted frame, a stored result, a batch
+    /// marked `sending`, a spill).
+    pub fn note_disk_full(&mut self, e: &StoreError) {
         if e.is_disk_full() && !self.disk_full_noted {
             self.disk_full_noted = true;
             self.notices.push(FrameNotice::DiskFull);

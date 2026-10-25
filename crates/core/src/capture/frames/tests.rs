@@ -1152,6 +1152,46 @@ impl Harness {
             .unwrap();
     }
 
+    /// A real SQLITE_FULL for the next write matching `table_event`/`when`:
+    /// the page budget is the current size plus one and the trigger tries to
+    /// grow the file by a megabyte.
+    async fn fill_disk(&self, table_event: &str, when: &str) {
+        let guard = self.lock().await;
+        let conn = guard.store.conn();
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS filler(b BLOB);")
+            .unwrap();
+        let pages: i64 = conn
+            .query_row("PRAGMA page_count", [], |r| r.get(0))
+            .unwrap();
+        conn.query_row(
+            &format!("PRAGMA max_page_count = {}", pages + 1),
+            [],
+            |_| Ok(()),
+        )
+        .unwrap();
+        conn.execute_batch(&format!(
+            "CREATE TRIGGER full_disk BEFORE {table_event} WHEN {when}
+             BEGIN INSERT INTO filler VALUES (zeroblob(1000000)); END;"
+        ))
+        .unwrap();
+    }
+
+    async fn heal_disk(&self) {
+        self.lock()
+            .await
+            .store
+            .conn()
+            .execute_batch("DROP TRIGGER full_disk;")
+            .unwrap();
+    }
+
+    fn disk_fulls(notices: &[FrameNotice]) -> usize {
+        notices
+            .iter()
+            .filter(|n| matches!(n, FrameNotice::DiskFull))
+            .count()
+    }
+
     fn batch_errors(notices: &[FrameNotice]) -> Vec<i64> {
         notices
             .iter()
@@ -1658,4 +1698,92 @@ async fn after_summarising_stopped_uploads_and_retries_pause_until_resumed() {
     }
     run_ready().await;
     assert_eq!(sender.received().len(), 3);
+}
+
+// ---- disk full: one notice per streak, shared with the session's sink ----
+
+fn full() -> StoreError {
+    StoreError::Io(std::io::Error::from_raw_os_error(28))
+}
+
+#[tokio::test]
+async fn a_full_disk_while_sending_raises_one_disk_full_with_the_batch_error() {
+    let h = harness(FakeSender::new()).await;
+    h.fill_disk("UPDATE ON batches", "NEW.state = 'sending'")
+        .await;
+    h.accept(6).await;
+    let notices = h.lock().await.frames.take_notices();
+    assert_eq!(Harness::batch_errors(&notices), vec![1]);
+    assert_eq!(Harness::disk_fulls(&notices), 1, "{notices:?}");
+}
+
+#[tokio::test]
+async fn a_full_disk_at_retry_raises_one_disk_full_and_a_reset_allows_the_next() {
+    let sender = FakeSender::new();
+    sender.push(Err(BatchFailure::Failed(LlmError::Timeout)));
+    sender.push(ok("Write code"));
+    let h = harness(sender.clone()).await;
+    h.accept(6).await;
+    h.fill_disk("UPDATE ON batches", "NEW.state = 'sending'")
+        .await;
+    let retry = |h: &Harness| {
+        let shared = h.shared.clone();
+        async move {
+            let mut guard = shared.lock().await;
+            let State { store, frames } = &mut *guard;
+            frames.take_notices();
+            frames.retry_spilled(store, RetryScope::Failed).unwrap();
+            frames.take_notices()
+        }
+    };
+    let notices = retry(&h).await;
+    assert_eq!(Harness::batch_errors(&notices), vec![1]);
+    assert_eq!(Harness::disk_fulls(&notices), 1, "{notices:?}");
+    let notices = retry(&h).await;
+    assert_eq!(Harness::batch_errors(&notices), vec![1], "still failing");
+    assert_eq!(
+        Harness::disk_fulls(&notices),
+        0,
+        "same streak: not repeated"
+    );
+
+    h.heal_disk().await;
+    let notices = retry(&h).await;
+    assert_eq!(Harness::batch_errors(&notices), Vec::<i64>::new());
+    run_ready().await;
+    assert_eq!(h.batches().await, vec!["done"], "a store write succeeded");
+
+    // A second full-disk event after a successful write is a new streak.
+    h.accept(6).await;
+    h.fill_disk("UPDATE ON batches", "NEW.state = 'sending'")
+        .await;
+    h.accept(6).await;
+    let notices = h.lock().await.frames.take_notices();
+    assert_eq!(Harness::disk_fulls(&notices), 1, "{notices:?}");
+}
+
+#[tokio::test]
+async fn a_sink_failure_and_a_batch_spill_failure_share_one_disk_full() {
+    let h = harness(FakeSender::new()).await;
+    h.fill_disk("INSERT ON frames", "1").await;
+    {
+        let mut guard = h.lock().await;
+        let State { store, frames } = &mut *guard;
+        let now = T0;
+        let err = frames
+            .accept(
+                store,
+                Frame {
+                    event_id: 1,
+                    jpeg: jpeg(0),
+                    captured_at_ms: now,
+                    dhash: 0,
+                },
+            )
+            .unwrap_err();
+        assert!(err.is_disk_full(), "{err:?}");
+        frames.note_disk_full(&err); // what the session's sink does
+        frames.note_disk_full(&full()); // a spill failing in the same streak
+        assert_eq!(Harness::disk_fulls(&frames.take_notices()), 1);
+    }
 }

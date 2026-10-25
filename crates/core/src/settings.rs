@@ -58,40 +58,93 @@ impl From<rusqlite::Error> for SettingsError {
     }
 }
 
+fn model_ok(m: &str) -> bool {
+    !m.is_empty() && m.len() <= 200
+}
+fn scale_ok(v: u32) -> bool {
+    (10..=100).contains(&v)
+}
+fn quality_ok(v: u32) -> bool {
+    (30..=95).contains(&v)
+}
+fn period_ok(v: u32) -> bool {
+    (30..=300).contains(&v)
+}
+/// NaN and infinity fail the range test too.
+fn cap_ok(v: f64) -> bool {
+    v > 0.0 && v <= 10_000.0
+}
+fn hours_ok(v: u32) -> bool {
+    (1..=168).contains(&v)
+}
+
 impl AppSettings {
     /// Checks every bound; the first failure's inline message is returned.
     pub fn validate(&self) -> Result<(), SettingsError> {
-        if self.model.is_empty() || self.model.len() > 200 {
+        if !model_ok(&self.model) {
             return Err(SettingsError::Invalid("Name a model"));
         }
-        if !(10..=100).contains(&self.capture_scale_percent) {
+        if !scale_ok(self.capture_scale_percent) {
             return Err(SettingsError::Invalid("10 to 100 percent"));
         }
-        if !(30..=95).contains(&self.capture_jpeg_quality) {
+        if !quality_ok(self.capture_jpeg_quality) {
             return Err(SettingsError::Invalid("30 to 95"));
         }
-        if !(30..=300).contains(&self.capture_period_s) {
+        if !period_ok(self.capture_period_s) {
             return Err(SettingsError::Invalid("30 to 300 seconds"));
         }
-        // NaN and infinity fail the range test too.
-        if !(self.spend_cap_usd > 0.0 && self.spend_cap_usd <= 10_000.0) {
+        if !cap_ok(self.spend_cap_usd) {
             return Err(SettingsError::Invalid("Enter an amount above $0"));
         }
-        if !(1..=168).contains(&self.weekly_capacity_hours) {
+        if !hours_ok(self.weekly_capacity_hours) {
             return Err(SettingsError::Invalid("1 to 168 hours"));
         }
         Ok(())
     }
+
+    /// Replaces each out-of-range field with its default; whether any was.
+    fn repair(&mut self) -> bool {
+        let d = AppSettings::default();
+        let mut changed = false;
+        let mut fix = |ok: bool, apply: &mut dyn FnMut()| {
+            if !ok {
+                apply();
+                changed = true;
+            }
+        };
+        fix(model_ok(&self.model), &mut || self.model = d.model.clone());
+        fix(scale_ok(self.capture_scale_percent), &mut || {
+            self.capture_scale_percent = d.capture_scale_percent
+        });
+        fix(quality_ok(self.capture_jpeg_quality), &mut || {
+            self.capture_jpeg_quality = d.capture_jpeg_quality
+        });
+        fix(period_ok(self.capture_period_s), &mut || {
+            self.capture_period_s = d.capture_period_s
+        });
+        fix(cap_ok(self.spend_cap_usd), &mut || {
+            self.spend_cap_usd = d.spend_cap_usd
+        });
+        fix(hours_ok(self.weekly_capacity_hours), &mut || {
+            self.weekly_capacity_hours = d.weekly_capacity_hours
+        });
+        changed
+    }
 }
 
-/// The stored settings; absent or unparsable gives the defaults. An
-/// unparsable row is logged without its content.
+/// The stored settings; absent or unparsable gives the defaults, and an
+/// out-of-range field gives that field's default. Warnings carry no values.
 pub fn load(store: &Store) -> Result<AppSettings, StoreError> {
     let Some(text) = get_text(store, APP_KEY)? else {
         return Ok(AppSettings::default());
     };
-    match serde_json::from_str(&text) {
-        Ok(s) => Ok(s),
+    match serde_json::from_str::<AppSettings>(&text) {
+        Ok(mut s) => {
+            if s.repair() {
+                tracing::warn!("stored app settings had out-of-range fields; defaults used");
+            }
+            Ok(s)
+        }
         Err(_) => {
             tracing::warn!("stored app settings are unreadable; using the defaults");
             Ok(AppSettings::default())
@@ -102,8 +155,10 @@ pub fn load(store: &Store) -> Result<AppSettings, StoreError> {
 /// Validates, then stores `s` as the one `app` row.
 pub fn save(store: &Store, s: &AppSettings) -> Result<(), SettingsError> {
     s.validate()?;
+    // Unreachable in practice: validated numbers are finite and the rest is
+    // strings, bools and lists, which always serialise.
     let json = serde_json::to_string(s)
-        .map_err(|_| SettingsError::Invalid("Settings could not be saved"))?;
+        .map_err(|_| StoreError::Corrupt("settings could not be serialised".into()))?;
     set_text(store, APP_KEY, &json)?;
     Ok(())
 }
@@ -268,6 +323,26 @@ mod tests {
         assert_eq!(load(&store).unwrap(), AppSettings::default());
         raw(&store, r#"{"captureScalePercent":"sixty"}"#);
         assert_eq!(load(&store).unwrap(), AppSettings::default());
+    }
+
+    #[test]
+    fn out_of_range_stored_fields_load_as_their_defaults() {
+        let store = Store::open_in_memory().unwrap();
+        raw(
+            &store,
+            r#"{"model":"x/y","captureScalePercent":5,"captureJpegQuality":99,
+                "capturePeriodS":1,"spendCapUsd":-3,"weeklyCapacityHours":0}"#,
+        );
+        let s = load(&store).unwrap();
+        assert_eq!(s.model, "x/y", "valid fields are kept");
+        assert_eq!(s.capture_scale_percent, 60);
+        assert_eq!(s.capture_jpeg_quality, 70);
+        assert_eq!(s.capture_period_s, 60);
+        assert_eq!(s.spend_cap_usd, 15.0);
+        assert_eq!(s.weekly_capacity_hours, 40);
+        assert!(s.validate().is_ok());
+        raw(&store, r#"{"model":""}"#);
+        assert_eq!(load(&store).unwrap().model, AppSettings::default().model);
     }
 
     #[test]
