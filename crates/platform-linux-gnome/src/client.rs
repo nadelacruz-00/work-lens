@@ -178,6 +178,8 @@ struct QueueInner {
     /// A `Focus` was dropped and the queue has not drained since.
     overflowing: bool,
     closed: bool,
+    /// The consumer's stream was dropped: nothing is queued any more.
+    detached: bool,
 }
 
 /// The event queue. Capacity [`QUEUE`], but session and liveness events
@@ -196,6 +198,7 @@ impl EventQueue {
                 items: VecDeque::new(),
                 overflowing: false,
                 closed: false,
+                detached: false,
             }),
             notify: Notify::new(),
         }
@@ -203,28 +206,22 @@ impl EventQueue {
 
     pub(crate) fn push(&self, event: PlatformEvent) {
         let mut q = lock(&self.inner);
-        if q.items.len() >= QUEUE {
-            let oldest_focus = q
+        if q.detached {
+            return;
+        }
+        if q.items.len() >= QUEUE
+            && let Some(at) = q
                 .items
                 .iter()
-                .position(|e| matches!(e, PlatformEvent::Focus(_)));
-            let incoming_focus = matches!(event, PlatformEvent::Focus(_));
-            let dropped = match oldest_focus {
-                Some(at) => {
-                    q.items.remove(at);
-                    true
-                }
-                // Nothing droppable queued: a new Focus is the one to lose.
-                None if incoming_focus => {
-                    self.note_overflow(&mut q);
-                    return;
-                }
-                None => false,
-            };
-            if dropped {
-                self.note_overflow(&mut q);
-            }
+                .position(|e| matches!(e, PlatformEvent::Focus(_)))
+        {
+            q.items.remove(at);
+            self.note_overflow(&mut q);
         }
+        // With no Focus queued the event is enqueued anyway: a liveness
+        // event is never lost, and the newest Focus is never lost either
+        // (the queue then exceeds the cap by at most that one Focus; a later
+        // Focus replaces it).
         q.items.push_back(event);
         drop(q);
         self.notify.notify_one();
@@ -253,6 +250,14 @@ impl EventQueue {
 
     fn is_closed(&self) -> bool {
         lock(&self.inner).closed
+    }
+}
+
+impl Drop for EventStream {
+    fn drop(&mut self) {
+        let mut q = lock(&self.queue.inner);
+        q.detached = true;
+        q.items.clear();
     }
 }
 
@@ -563,15 +568,20 @@ async fn pump_signals(shared: Arc<Shared>, mut stream: MessageStream) {
 }
 
 /// Holds `msg` for the end of a relink, keeping at most [`PENDING_CAP`]:
-/// on overflow the oldest `FocusChanged` goes, else the oldest message.
+/// on overflow the oldest `FocusChanged` goes, else the oldest message that
+/// is not a session signal (lock and idle state are kept), else the oldest.
 fn hold(pending: &mut VecDeque<Message>, msg: Message, warned: &mut bool) {
+    fn member_is(m: &Message, f: impl Fn(&str) -> bool) -> bool {
+        m.header().member().is_some_and(|m| f(m.as_str()))
+    }
     if pending.len() >= PENDING_CAP {
         let at = pending
             .iter()
-            .position(|m| {
-                m.header()
-                    .member()
-                    .is_some_and(|m| m.as_str() == signal::FOCUS_CHANGED)
+            .position(|m| member_is(m, |n| n == signal::FOCUS_CHANGED))
+            .or_else(|| {
+                pending
+                    .iter()
+                    .position(|m| member_is(m, |n| protocol::session_signal(n).is_none()))
             })
             .unwrap_or(0);
         pending.remove(at);
@@ -1104,6 +1114,189 @@ mod tests {
     use super::*;
     use LinkStatus::{ExtensionGone, ExtensionTooOld, NotPaired, Paired};
     use OwnerAction::{Gone, Ignore, Relink};
+
+    fn held(member: &str, n: u32) -> Message {
+        Message::signal("/x", "org.example.I", member)
+            .unwrap()
+            .build(&n)
+            .unwrap()
+    }
+
+    fn held_n(m: &Message) -> u32 {
+        m.body().deserialize::<u32>().unwrap()
+    }
+
+    fn held_member(m: &Message) -> String {
+        m.header().member().unwrap().to_string()
+    }
+
+    fn focus_ev(n: usize) -> PlatformEvent {
+        PlatformEvent::Focus(worklens_platform::FocusEvent {
+            wm_class: None,
+            title: Some(format!("w{n}")),
+            pid: None,
+            window_id: None,
+            hidden: false,
+            hidden_reason: None,
+            ts_ms: n as i64,
+        })
+    }
+
+    fn titles(q: &EventQueue) -> Vec<String> {
+        lock(&q.inner)
+            .items
+            .iter()
+            .filter_map(|e| match e {
+                PlatformEvent::Focus(f) => f.title.clone(),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn queue_len(q: &EventQueue) -> usize {
+        lock(&q.inner).items.len()
+    }
+
+    #[test]
+    fn hold_keeps_the_newest_512_focus_messages() {
+        let mut pending = VecDeque::new();
+        let mut warned = false;
+        for n in 0..600 {
+            hold(&mut pending, held(signal::FOCUS_CHANGED, n), &mut warned);
+        }
+        assert_eq!(pending.len(), 512);
+        let kept: Vec<u32> = pending.iter().map(held_n).collect();
+        assert_eq!(kept, (88..600).collect::<Vec<_>>());
+        assert!(warned);
+    }
+
+    #[test]
+    fn hold_evicts_the_oldest_focus_before_anything_else() {
+        let mut pending = VecDeque::new();
+        let mut warned = false;
+        hold(&mut pending, held(signal::LOCKED, 0), &mut warned);
+        for n in 1..512 {
+            hold(&mut pending, held(signal::FOCUS_CHANGED, n), &mut warned);
+        }
+        hold(&mut pending, held(signal::IDLE, 512), &mut warned);
+        assert_eq!(pending.len(), 512);
+        assert_eq!(held_n(&pending[0]), 0, "Locked survives");
+        assert_eq!(held_n(&pending[1]), 2, "oldest focus (1) went");
+    }
+
+    #[test]
+    fn hold_without_focus_evicts_the_oldest_non_session_message_first() {
+        let mut pending = VecDeque::new();
+        let mut warned = false;
+        hold(&mut pending, held(signal::LOCKED, 0), &mut warned);
+        hold(&mut pending, held(signal::MENU_ACTION, 1), &mut warned);
+        for n in 2..512 {
+            hold(&mut pending, held(signal::UNLOCKED, n), &mut warned);
+        }
+        hold(&mut pending, held(signal::ACTIVE, 512), &mut warned);
+        assert_eq!(pending.len(), 512);
+        assert_eq!(held_member(&pending[0]), signal::LOCKED);
+        assert!(
+            pending.iter().all(|m| held_n(m) != 1),
+            "the MenuAction was evicted, no session signal"
+        );
+    }
+
+    #[test]
+    fn hold_with_only_session_signals_evicts_the_oldest() {
+        let mut pending = VecDeque::new();
+        let mut warned = false;
+        for n in 0..512 {
+            hold(&mut pending, held(signal::IDLE, n), &mut warned);
+        }
+        hold(&mut pending, held(signal::ACTIVE, 512), &mut warned);
+        assert_eq!(pending.len(), 512);
+        assert_eq!(held_n(&pending[0]), 1);
+        assert_eq!(held_n(&pending[511]), 512);
+    }
+
+    #[test]
+    fn hold_warns_once_per_relink() {
+        let mut pending = VecDeque::new();
+        let mut warned = false;
+        for n in 0..511 {
+            hold(&mut pending, held(signal::FOCUS_CHANGED, n), &mut warned);
+        }
+        assert!(!warned);
+        hold(&mut pending, held(signal::FOCUS_CHANGED, 511), &mut warned);
+        assert!(!warned, "at the cap, nothing dropped yet");
+        hold(&mut pending, held(signal::FOCUS_CHANGED, 512), &mut warned);
+        assert!(warned);
+        // Later overflows keep the flag (the pump resets it per relink).
+        hold(&mut pending, held(signal::FOCUS_CHANGED, 513), &mut warned);
+        assert!(warned);
+    }
+
+    #[test]
+    fn a_full_queue_of_focus_drops_the_oldest_focus() {
+        let q = EventQueue::new();
+        for n in 0..300 {
+            q.push(focus_ev(n));
+        }
+        assert_eq!(queue_len(&q), 256);
+        assert_eq!(
+            titles(&q),
+            (44..300).map(|n| format!("w{n}")).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn link_events_are_never_dropped_and_keep_their_order() {
+        use worklens_platform::LinkStatus as L;
+        let q = EventQueue::new();
+        for n in 0..300 {
+            q.push(PlatformEvent::Link(L::TooOld { need: 1, found: n }));
+        }
+        assert_eq!(queue_len(&q), 300);
+        let found: Vec<u32> = lock(&q.inner)
+            .items
+            .iter()
+            .map(|e| match e {
+                PlatformEvent::Link(L::TooOld { found, .. }) => *found,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(found, (0..300).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn the_newest_focus_is_kept_even_when_only_liveness_events_fill_the_queue() {
+        let q = EventQueue::new();
+        for _ in 0..256 {
+            q.push(PlatformEvent::Session(
+                worklens_platform::SessionSignal::Idle,
+            ));
+        }
+        q.push(focus_ev(1));
+        assert_eq!(titles(&q), ["w1"]);
+        assert_eq!(queue_len(&q), 257);
+        // A later Focus replaces the excess one: at most one over the cap.
+        q.push(focus_ev(2));
+        assert_eq!(titles(&q), ["w2"]);
+        assert_eq!(queue_len(&q), 257);
+    }
+
+    #[test]
+    fn a_dropped_stream_detaches_the_queue() {
+        let q = Arc::new(EventQueue::new());
+        q.push(focus_ev(0));
+        let stream = EventStream {
+            queue: q.clone(),
+            wait: None,
+        };
+        drop(stream);
+        assert_eq!(queue_len(&q), 0);
+        for n in 0..1000 {
+            q.push(focus_ev(n));
+            q.push(PlatformEvent::ExtensionGone);
+        }
+        assert_eq!(queue_len(&q), 0, "nothing accumulates without a consumer");
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_repair_that_finds_a_new_owner_checks_its_version_before_pairing() {

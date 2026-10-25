@@ -13,7 +13,7 @@ worklens-core.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 oo7 = { version = "0.6", default-features = false, features = ["tokio", "native_crypto"] }
 zbus.workspace = true
-tokio = { workspace = true, features = ["rt", "sync"] }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
 tracing.workspace = true
 getrandom.workspace = true
 serde = { workspace = true }
