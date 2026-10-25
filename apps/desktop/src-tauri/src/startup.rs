@@ -14,9 +14,12 @@
 //!    elsewhere.
 //! 4. The stored settings and the keystore's API key.
 //! 5. `AppCore::new` (the session opens; launch recovery runs).
-//! 6. One retry of the spilled frames of failed batches.
+//! 6. One retry of the spilled frames of failed batches, then the launch
+//!    checks (`notices::sources::launch_checks`: lost frames, keystore,
+//!    API key, frames waiting).
 //! 7. The pumps (platform, IPC), the phase watcher (resync on every
-//!    Paused → Recording), the poll and the linking timeout.
+//!    Paused → Recording), the poll, the linking timeout and the notice
+//!    timers (keystore probe, disk recheck, spill retry).
 //! 8. The main window (`"create": false` in `tauri.conf.json`).
 //!
 //! Any [`StartupFailure`] shows its copy in a non-blocking dialog whose
@@ -192,11 +195,12 @@ pub async fn launch_core(
             "spilled batches not retried at launch"
         ),
     }
+    crate::notices::sources::launch_checks(&core, &recovery).await;
     Ok((core, recovery))
 }
 
 /// Launch step 7: the pumps, the poll and the linking timeout.
-fn spawn_tasks(core: &Arc<AppCore>) {
+fn spawn_tasks(core: &Arc<AppCore>, db_dir: PathBuf) {
     use tauri::async_runtime::spawn;
     spawn(crate::pumps::run_platform_events(
         core.clone(),
@@ -205,6 +209,13 @@ fn spawn_tasks(core: &Arc<AppCore>) {
     spawn(crate::pumps::watch_phase(core.clone()));
     spawn(crate::pumps::run_poll(core.clone()));
     spawn(crate::pumps::run_linking_timeout(core.clone()));
+    spawn(crate::notices::sources::run_keystore_probe(core.clone()));
+    spawn(crate::notices::disk::run_disk_recheck(
+        core.clone(),
+        Arc::new(crate::notices::disk::StatvfsProbe),
+        db_dir,
+    ));
+    spawn(crate::notices::sources::run_spill_retry(core.clone()));
 }
 
 /// Step 3: GNOME on Linux, the null platform when that fails and elsewhere.
@@ -252,11 +263,13 @@ async fn launch(app: tauri::AppHandle) -> Result<Arc<AppCore>, StartupFailure> {
         host_link,
     };
     let (core, _recovery) = launch_core(parts).await?;
+    // `open_storage` succeeded, so there is a data directory.
+    let db_dir = data_dir.unwrap_or_default();
     #[cfg(unix)]
     if let Some(listener) = listener {
         tauri::async_runtime::spawn(crate::pumps::run_ipc(core.clone(), listener.incoming()));
     }
-    spawn_tasks(&core);
+    spawn_tasks(&core, db_dir);
     Ok(core)
 }
 
@@ -299,11 +312,8 @@ fn show_failure(app: &tauri::AppHandle, failure: &StartupFailure) {
 mod tests {
     use std::io::{Read, Seek, SeekFrom, Write};
 
-    use worklens_platform::{CapturedFrame, FocusEvent, PlatformEvent};
-
     use super::*;
-    use crate::commands::session::start_session;
-    use crate::testing::{FakePlatform, Rig, T0, WHITE_JPEG, eventually, eventually_async};
+    use crate::testing::{FakePlatform, Rig, eventually};
 
     /// Rewrites the SQLite header's `user_version` (offset 60, big-endian).
     fn set_user_version(path: &Path, v: u32) {
@@ -435,48 +445,7 @@ mod tests {
         let path = dir.path().join("worklens.db");
         let fake = std::sync::Arc::new(FakePlatform::new());
         // A first run records one frame and exits with it in memory.
-        {
-            let t = Rig::over(Store::open(&path).expect("store"), fake.clone()).build();
-            start_session(&t.core).await.expect("start");
-            fake.push_capture(Ok(CapturedFrame {
-                jpeg: WHITE_JPEG.to_vec(),
-                captured_at_ms: T0 + 1_500,
-                window_id: Some(17),
-            }));
-            let focus = PlatformEvent::Focus(FocusEvent {
-                wm_class: Some("code".into()),
-                title: Some("main.rs".into()),
-                pid: None,
-                window_id: Some(17),
-                hidden: false,
-                hidden_reason: None,
-                ts_ms: T0,
-            });
-            crate::pumps::run_platform_events(
-                t.core.clone(),
-                Box::pin(futures_util::stream::iter(vec![focus])),
-            )
-            .await;
-            crate::testing::settle().await;
-            t.timer.advance_ms(1_500);
-            assert!(eventually(|| fake.capture_requests().len() == 1).await);
-            // The decode runs on the blocking pool; wait until the frame
-            // is held in the open batch.
-            let session = t.core.session.clone();
-            assert!(
-                eventually_async(|| {
-                    let session = session.clone();
-                    async move { session.memory_frames().await == 1 }
-                })
-                .await,
-                "the frame was kept"
-            );
-            assert_eq!(
-                t.core.session.shutdown().await.expect("shutdown"),
-                1,
-                "one frame spilled at exit"
-            );
-        }
+        crate::testing::record_one_frame_and_exit(&path, &fake).await;
         // The relaunch over the same database and keystore sends it again.
         let t = Rig::over(Store::open(&path).expect("store"), fake.clone())
             .launch()

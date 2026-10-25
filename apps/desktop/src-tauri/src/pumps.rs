@@ -14,6 +14,8 @@ use worklens_platform::{BoxStream, LinkStatus, PlatformEvent, SessionSignal};
 
 use crate::adapter::{nothing_focused, session_signal, shell_focus};
 use crate::core::AppCore;
+use crate::notices::map::{map_frame_notice, sync_frames_waiting};
+use crate::notices::sources::sync_status_notices;
 use crate::notices::{Condition, NoticePayload};
 
 /// How often [`run_poll`] runs.
@@ -34,7 +36,7 @@ pub async fn run_platform_events(
 
 async fn focus(core: &AppCore, f: ShellFocus) {
     if let Err(e) = core.session.on_focus(f).await {
-        core.session_error("focus", &e);
+        core.session_error("focus", &e).await;
     }
 }
 
@@ -57,7 +59,7 @@ async fn on_platform_event(core: &AppCore, event: PlatformEvent) {
         PlatformEvent::Session(s) => {
             let now = core.clock.now_ms();
             if let Err(e) = core.session.on_session_signal(session_signal(s), now).await {
-                core.session_error("session signal", &e);
+                core.session_error("session signal", &e).await;
             }
             if matches!(
                 s,
@@ -127,7 +129,7 @@ async fn on_ipc_event(core: &AppCore, event: worklens_platform::ipc::IpcEvent) {
 
     let helper_changed = |connected: bool| async move {
         if let Err(e) = core.session.set_helper_connected(connected).await {
-            core.session_error("helper connected", &e);
+            core.session_error("helper connected", &e).await;
         }
     };
     match event {
@@ -179,7 +181,7 @@ async fn on_ipc_event(core: &AppCore, event: worklens_platform::ipc::IpcEvent) {
                     }
                 }
                 Ok(_) => {}
-                Err(e) => core.session_error("browser message", &e),
+                Err(e) => core.session_error("browser message", &e).await,
             }
         }
     }
@@ -205,13 +207,16 @@ fn notice_kind(n: &FrameNotice) -> &'static str {
     }
 }
 
-/// One poll: drains the session's notices (pull-only; Task 5 maps them)
-/// and refreshes the status.
+/// One poll: drains the session's notices (pull-only) into conditions,
+/// recounts the waiting frames and refreshes the status.
 pub async fn poll_once(core: &AppCore) {
     for n in core.session.take_notices().await {
         tracing::debug!(notice = notice_kind(&n), "frame notice");
+        map_frame_notice(core, &n).await;
     }
-    core.refresh_status().await;
+    sync_frames_waiting(core).await;
+    let view = core.refresh_status().await;
+    sync_status_notices(core, &view);
 }
 
 /// Every 2 s: [`poll_once`], until the app quits.

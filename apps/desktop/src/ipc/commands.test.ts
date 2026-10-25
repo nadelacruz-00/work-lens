@@ -47,6 +47,30 @@ describe("commands", () => {
     ]);
   });
 
+  it("notice commands call their snake_case names with the Rust argument keys", async () => {
+    for (const cmd of [
+      "get_notices",
+      "dismiss_notice",
+      "notice_action",
+      "discard_spilled",
+      "open_link",
+    ]) {
+      mock.handle(cmd, () => null);
+    }
+    await commands.getNotices();
+    await commands.dismissNotice("frames_lost");
+    await commands.noticeAction("keystore_locked");
+    await commands.discardSpilled();
+    await commands.openLink("openrouter_credits");
+    expect(mock.calls).toEqual([
+      { cmd: "get_notices" },
+      { cmd: "dismiss_notice", args: { id: "frames_lost" } },
+      { cmd: "notice_action", args: { id: "keystore_locked" } },
+      { cmd: "discard_spilled" },
+      { cmd: "open_link", args: { id: "openrouter_credits" } },
+    ]);
+  });
+
   it("a rejected command surfaces the CommandError", async () => {
     mock.handle("start_session", () => {
       throw { code: "degraded", message: "Recording needs the WorkLens GNOME Shell extension." };

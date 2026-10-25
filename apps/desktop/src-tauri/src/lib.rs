@@ -19,6 +19,7 @@ pub mod zone;
 pub fn run() {
     let result = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
         .invoke_handler(commands::handler())
         .setup(startup::setup)
         .run(tauri::generate_context!());

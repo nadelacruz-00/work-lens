@@ -20,7 +20,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use worklens_core::capture::policy::CaptureConfig;
 use worklens_core::events::ShellFocus;
@@ -39,6 +39,7 @@ use worklens_platform::Platform;
 use crate::adapter::{KeystoreFrameKeys, PlatformCapturer};
 use crate::error::{CommandError, session_error_code};
 use crate::llm::{LlmHandle, SettingsSender};
+use crate::notices::disk::DiskWatch;
 use crate::notices::{Condition, NoticeCenter, NoticePayload};
 use crate::settings::SettingsHandle;
 use crate::startup::StartupFailure;
@@ -120,6 +121,7 @@ pub struct AppCore {
     /// Held across read → store → replace in `save_settings`.
     settings_gate: tokio::sync::Mutex<()>,
     quitting: AtomicBool,
+    disk_watch: OnceLock<DiskWatch>,
 }
 
 /// Degraded unless the platform reports focus and capture.
@@ -214,6 +216,7 @@ impl AppCore {
             pairing_gate: tokio::sync::Mutex::new(0),
             settings_gate: tokio::sync::Mutex::new(()),
             quitting: AtomicBool::new(false),
+            disk_watch: OnceLock::new(),
         });
         Ok((core, recovery))
     }
@@ -446,15 +449,24 @@ impl AppCore {
         }
     }
 
+    /// Where the disk recheck measures; the first install wins.
+    pub fn install_disk_watch(&self, watch: DiskWatch) {
+        let _ = self.disk_watch.set(watch);
+    }
+
+    pub fn disk_watch(&self) -> Option<&DiskWatch> {
+        self.disk_watch.get()
+    }
+
     pub fn is_quitting(&self) -> bool {
         self.quitting.load(Ordering::SeqCst)
     }
 
     /// A session error from a pump or command: a full disk raises
-    /// `DiskFull` (Task 5 adds the pause); anything else logs its code only.
-    pub(crate) fn session_error(&self, context: &'static str, e: &SessionError) {
+    /// `DiskFull` and pauses capture; anything else logs its code only.
+    pub(crate) async fn session_error(&self, context: &'static str, e: &SessionError) {
         if e.is_disk_full() {
-            self.notices.set(Condition::DiskFull, NoticePayload::None);
+            crate::notices::map::raise_disk_full(self).await;
         }
         tracing::warn!(context, code = session_error_code(e), "session error");
     }

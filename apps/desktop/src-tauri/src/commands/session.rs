@@ -9,6 +9,7 @@ use worklens_core::session::{Phase, SummaryOutcome};
 
 use crate::core::AppCore;
 use crate::error::{CommandError, llm_error_code};
+use crate::notices::Condition;
 use crate::ui::{HeaderInfo, PairingState, SessionView, SummaryEvent, UiEvent};
 
 pub async fn get_status(core: &AppCore) -> Result<SessionView, CommandError> {
@@ -22,6 +23,7 @@ pub async fn start_session(core: &AppCore) -> Result<SessionView, CommandError> 
     }
     let at = core.clock.now_ms();
     core.session.start().await?;
+    core.notices.clear(Condition::CaptureCap);
     core.note_started(at);
     core.request_resync();
     Ok(core.refresh_status().await)
@@ -88,8 +90,9 @@ pub async fn stop_and_summarize(core: &Arc<AppCore>) -> Result<SessionView, Comm
         let outcome = core.session.stop_and_summarize(deps).await;
         core.end_stop(id);
         if let Err(e) = &outcome {
-            core.session_error("stop", e);
+            core.session_error("stop", e).await;
         }
+        crate::notices::map::on_stop_outcome(&core, &outcome).await;
         let event = summary_event(&outcome);
         tracing::info!(outcome = event.outcome, error = ?event.error, "stop finished");
         core.ui.emit(UiEvent::Summary(event));

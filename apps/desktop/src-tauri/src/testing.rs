@@ -522,3 +522,84 @@ pub async fn settle() {
         tokio::task::yield_now().await;
     }
 }
+
+/// A [`DiskProbe`] that answers what it was told (`set_free` / `set_error`).
+#[derive(Default)]
+pub struct FakeDisk {
+    answer: Mutex<Option<u64>>,
+    probes: AtomicUsize,
+}
+
+impl FakeDisk {
+    pub fn with_free(bytes: u64) -> Arc<Self> {
+        let d = Arc::new(Self::default());
+        d.set_free(bytes);
+        d
+    }
+    pub fn set_free(&self, bytes: u64) {
+        *lock(&self.answer) = Some(bytes);
+    }
+    /// The next probes fail.
+    pub fn set_error(&self) {
+        *lock(&self.answer) = None;
+    }
+    pub fn probes(&self) -> usize {
+        self.probes.load(Ordering::SeqCst)
+    }
+}
+
+impl crate::notices::disk::DiskProbe for FakeDisk {
+    fn free_bytes(&self, _path: &std::path::Path) -> std::io::Result<u64> {
+        self.probes.fetch_add(1, Ordering::SeqCst);
+        (*lock(&self.answer)).ok_or_else(|| std::io::Error::other("fake: statvfs failed"))
+    }
+}
+
+/// A first run over `path` that records one frame and exits with it spilled
+/// (the spill is encrypted with `fake`'s keystore key). The relaunch is
+/// `Rig::over(Store::open(path), fake)`.
+pub async fn record_one_frame_and_exit(path: &std::path::Path, fake: &Arc<FakePlatform>) {
+    use worklens_platform::FocusEvent;
+    let t = Rig::over(
+        match Store::open(path) {
+            Ok(s) => s,
+            Err(e) => panic!("store: {e}"),
+        },
+        fake.clone(),
+    )
+    .build();
+    if let Err(e) = crate::commands::session::start_session(&t.core).await {
+        panic!("start: {e:?}");
+    }
+    fake.push_capture(Ok(CapturedFrame {
+        jpeg: WHITE_JPEG.to_vec(),
+        captured_at_ms: T0 + 1_500,
+        window_id: Some(17),
+    }));
+    let focus = PlatformEvent::Focus(FocusEvent {
+        wm_class: Some("code".into()),
+        title: Some("main.rs".into()),
+        pid: None,
+        window_id: Some(17),
+        hidden: false,
+        hidden_reason: None,
+        ts_ms: T0,
+    });
+    crate::pumps::run_platform_events(t.core.clone(), Box::pin(stream::iter(vec![focus]))).await;
+    settle().await;
+    t.timer.advance_ms(1_500);
+    assert!(eventually(|| fake.capture_requests().len() == 1).await);
+    let session = t.core.session.clone();
+    assert!(
+        eventually_async(|| {
+            let session = session.clone();
+            async move { session.memory_frames().await == 1 }
+        })
+        .await,
+        "the frame was kept"
+    );
+    match t.core.session.shutdown().await {
+        Ok(1) => {}
+        other => panic!("one frame spilled at exit, got {other:?}"),
+    }
+}

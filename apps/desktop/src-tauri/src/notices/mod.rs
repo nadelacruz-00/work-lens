@@ -1,15 +1,21 @@
 //! The notice center: which conditions are active, each change pushed to the
-//! webview with a growing `seq` (Task 5 adds the sources and commands).
+//! webview with a growing `seq`. `map` turns session notices into
+//! conditions, `sources` owns the launch checks and the timers, `disk` the
+//! free-space probe.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::ui::{UiEvent, UiSink};
 
+pub mod disk;
+pub mod map;
+pub mod sources;
+
 /// A notice condition. Declaration order is priority (R19, picking first).
-#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum Condition {
     Picking,

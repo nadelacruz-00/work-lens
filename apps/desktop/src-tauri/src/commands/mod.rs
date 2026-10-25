@@ -7,8 +7,10 @@ use tauri::State;
 
 use crate::core::AppCore;
 use crate::error::CommandError;
+use crate::notices::{Condition, NoticeSnapshot};
 use crate::ui::{HeaderInfo, PairingState, SessionView};
 
+pub mod notices;
 pub mod session;
 
 type Core<'a> = State<'a, Arc<AppCore>>;
@@ -53,6 +55,31 @@ async fn get_pairing_state(core: Core<'_>) -> Result<PairingState, CommandError>
     session::get_pairing_state(&core).await
 }
 
+#[tauri::command]
+async fn get_notices(core: Core<'_>) -> Result<NoticeSnapshot, CommandError> {
+    notices::get_notices(&core).await
+}
+
+#[tauri::command]
+async fn dismiss_notice(core: Core<'_>, id: Condition) -> Result<(), CommandError> {
+    notices::dismiss_notice(&core, id).await
+}
+
+#[tauri::command]
+async fn notice_action(core: Core<'_>, id: Condition) -> Result<(), CommandError> {
+    notices::notice_action(&core, id).await
+}
+
+#[tauri::command]
+async fn discard_spilled(core: Core<'_>) -> Result<usize, CommandError> {
+    notices::discard_spilled(&core).await
+}
+
+#[tauri::command]
+async fn open_link(app: tauri::AppHandle, id: notices::LinkId) -> Result<(), CommandError> {
+    notices::open_link(&app, id).await
+}
+
 /// Every command the webview may invoke (later tasks append).
 pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
     tauri::generate_handler![
@@ -64,5 +91,10 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         cancel_summary,
         get_header,
         get_pairing_state,
+        get_notices,
+        dismiss_notice,
+        notice_action,
+        discard_spilled,
+        open_link,
     ]
 }

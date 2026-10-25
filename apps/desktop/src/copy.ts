@@ -13,6 +13,11 @@ export const copy = {
   session: {
     linking: "Connecting extension…",
   },
+  notices: {
+    // `{from}` and `{to}` are local HH:MM; the dash is an en dash.
+    framesLost: "Frames from {from}\u2013{to} were lost; your events were kept",
+    dismiss: "Dismiss",
+  },
   // `CommandError.message` by `code` (error.rs `MESSAGES`).
   commandErrors: {
     invalid_transition: "That can't be done right now.",
