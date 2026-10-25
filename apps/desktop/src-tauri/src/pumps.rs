@@ -1,0 +1,573 @@
+//! The event pumps: platform events, browser hosts (IPC) and the 2 s poll.
+//!
+//! Each pump is the single consumer of its stream and handles one event at
+//! a time, so a change (the helper flag, a focus) is applied before the
+//! next event is read. Errors are logged by code; a full disk raises the
+//! `DiskFull` notice. Logs never carry titles, URLs or tokens.
+
+use std::sync::Arc;
+
+use futures_util::StreamExt;
+use worklens_core::capture::frames::FrameNotice;
+use worklens_core::events::ShellFocus;
+use worklens_platform::{BoxStream, LinkStatus, PlatformEvent, SessionSignal};
+
+use crate::adapter::{nothing_focused, session_signal, shell_focus};
+use crate::core::AppCore;
+use crate::notices::{Condition, NoticePayload};
+
+/// How often [`run_poll`] runs.
+pub const POLL_MS: u64 = 2_000;
+/// How long "Connecting extension…" waits for the first link.
+pub const LINKING_MS: u64 = 2_000;
+
+/// Applies platform events to the session until the stream ends.
+pub async fn run_platform_events(
+    core: Arc<AppCore>,
+    mut events: BoxStream<'static, PlatformEvent>,
+) {
+    while let Some(event) = events.next().await {
+        on_platform_event(&core, event).await;
+    }
+    tracing::info!("platform event stream ended");
+}
+
+async fn focus(core: &AppCore, f: ShellFocus) {
+    if let Err(e) = core.session.on_focus(f).await {
+        core.session_error("focus", &e);
+    }
+}
+
+/// The last focus again, dated now (after unlock, activity, wake and a
+/// re-pair: the shell does not re-announce it).
+async fn replay_last_focus(core: &AppCore) {
+    if let Some(last) = core.last_focus() {
+        let now = core.clock.now_ms();
+        focus(core, ShellFocus { ts_ms: now, ..last }).await;
+    }
+}
+
+async fn on_platform_event(core: &AppCore, event: PlatformEvent) {
+    match event {
+        PlatformEvent::Focus(f) => {
+            let f = shell_focus(&f);
+            core.remember_focus(f.clone());
+            focus(core, f).await;
+        }
+        PlatformEvent::Session(s) => {
+            let now = core.clock.now_ms();
+            if let Err(e) = core.session.on_session_signal(session_signal(s), now).await {
+                core.session_error("session signal", &e);
+            }
+            if matches!(
+                s,
+                SessionSignal::Unlocked | SessionSignal::Active | SessionSignal::Wake
+            ) {
+                replay_last_focus(core).await;
+                core.request_resync();
+            }
+        }
+        PlatformEvent::ExtensionGone => {
+            tracing::warn!("extension gone");
+            core.end_linking();
+            let now = core.clock.now_ms();
+            focus(core, nothing_focused(now)).await;
+            core.set_degraded(true);
+            core.notices
+                .set(Condition::Extension, NoticePayload::extension("gone"));
+        }
+        PlatformEvent::ExtensionBack => tracing::info!("extension back"),
+        PlatformEvent::Link(link) => {
+            tracing::info!(?link, "extension link");
+            core.end_linking();
+            core.recompute_degraded();
+            match link {
+                LinkStatus::Paired => {
+                    core.notices.clear(Condition::Extension);
+                    replay_last_focus(core).await;
+                }
+                LinkStatus::NotPaired => {
+                    core.notices
+                        .set(Condition::Extension, NoticePayload::extension("not_paired"));
+                }
+                LinkStatus::TooOld { need, found } => {
+                    core.notices.set(
+                        Condition::Extension,
+                        NoticePayload::Extension {
+                            state: "too_old",
+                            need: Some(need),
+                            found: Some(found),
+                        },
+                    );
+                }
+            }
+        }
+    }
+    core.refresh_status().await;
+}
+
+/// Applies browser-host events until the stream ends (single consumer).
+#[cfg(unix)]
+pub async fn run_ipc(
+    core: Arc<AppCore>,
+    mut incoming: BoxStream<'static, worklens_platform::ipc::IpcEvent>,
+) {
+    while let Some(event) = incoming.next().await {
+        on_ipc_event(&core, event).await;
+    }
+    tracing::info!("browser host stream ended");
+}
+
+#[cfg(unix)]
+async fn on_ipc_event(core: &AppCore, event: worklens_platform::ipc::IpcEvent) {
+    use worklens_core::events::browser::BrowserOutcome;
+    use worklens_platform::ipc::{IpcEvent, RejectReason};
+
+    use crate::adapter::extension_message;
+
+    let helper_changed = |connected: bool| async move {
+        if let Err(e) = core.session.set_helper_connected(connected).await {
+            core.session_error("helper connected", &e);
+        }
+    };
+    match event {
+        IpcEvent::Connected {
+            conn,
+            host,
+            buffered,
+        } => {
+            tracing::info!(
+                conn,
+                buffered,
+                browser = %host.browser,
+                host_version = %host.host_version,
+                "browser host connected"
+            );
+            if host.host_version == env!("CARGO_PKG_VERSION") {
+                core.notices.clear(Condition::HelperOutdated);
+            } else {
+                core.notices
+                    .set(Condition::HelperOutdated, NoticePayload::None);
+            }
+            let connected = core.helper_connected(conn, host.browser);
+            helper_changed(connected).await;
+            emit_pairing(core).await;
+        }
+        IpcEvent::Disconnected { conn } => {
+            tracing::info!(conn, "browser host disconnected");
+            let connected = core.helper_disconnected(conn);
+            helper_changed(connected).await;
+            emit_pairing(core).await;
+        }
+        IpcEvent::Rejected {
+            reason: RejectReason::Protocol { protocol, .. },
+        } => {
+            tracing::warn!(protocol, "browser host refused: other protocol");
+            core.notices
+                .set(Condition::HelperOutdated, NoticePayload::None);
+        }
+        IpcEvent::Message { conn, message } => {
+            let Some(msg) = extension_message(&message) else {
+                tracing::debug!(conn, "browser message without profile or token dropped");
+                return;
+            };
+            match core.session.on_extension(msg).await {
+                Ok(Some(BrowserOutcome::PairingRequest { .. })) => emit_pairing(core).await,
+                Ok(Some(BrowserOutcome::WrongBrowser { profile })) => {
+                    if core.note_wrong_browser(profile) {
+                        emit_pairing(core).await;
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => core.session_error("browser message", &e),
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn emit_pairing(core: &AppCore) {
+    if let Err(e) = core.emit_pairing().await {
+        tracing::warn!(code = e.code, "pairing state not emitted");
+    }
+}
+
+/// The kind of a frame notice, for logs.
+fn notice_kind(n: &FrameNotice) -> &'static str {
+    match n {
+        FrameNotice::Spilled { .. } => "spilled",
+        FrameNotice::FramesLost { .. } => "frames_lost",
+        FrameNotice::SummarisingStopped { .. } => "summarising_stopped",
+        FrameNotice::BatchError { .. } => "batch_error",
+        FrameNotice::Capture { .. } => "capture",
+        FrameNotice::FrameNotStored { .. } => "frame_not_stored",
+        FrameNotice::DiskFull => "disk_full",
+    }
+}
+
+/// One poll: drains the session's notices (pull-only; Task 5 maps them)
+/// and refreshes the status.
+pub async fn poll_once(core: &AppCore) {
+    for n in core.session.take_notices().await {
+        tracing::debug!(notice = notice_kind(&n), "frame notice");
+    }
+    core.refresh_status().await;
+}
+
+/// Every 2 s: [`poll_once`], until the app quits.
+pub async fn run_poll(core: Arc<AppCore>) {
+    while !core.is_quitting() {
+        core.sleeper.sleep_ms(POLL_MS).await;
+        poll_once(&core).await;
+    }
+}
+
+/// Ends "Connecting extension…" after 2 s if no link arrived first.
+pub async fn run_linking_timeout(core: Arc<AppCore>) {
+    core.sleeper.sleep_ms(LINKING_MS).await;
+    if core.end_linking() {
+        tracing::info!("no extension link within 2 s");
+        core.refresh_status().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use futures_util::stream;
+    use worklens_platform::{Capabilities, FocusEvent, LinkStatus, SessionSignal};
+
+    use super::*;
+    use crate::commands::session;
+    use crate::notices::{Condition, NoticePayload};
+    use crate::testing::{MIN, T0, TestCore};
+
+    pub(crate) fn focus_at(class: &str, title: &str, window: u64, ts_ms: i64) -> PlatformEvent {
+        PlatformEvent::Focus(FocusEvent {
+            wm_class: Some(class.into()),
+            title: Some(title.into()),
+            pid: None,
+            window_id: Some(window),
+            hidden: false,
+            hidden_reason: None,
+            ts_ms,
+        })
+    }
+
+    pub(crate) async fn feed(t: &TestCore, events: Vec<PlatformEvent>) {
+        run_platform_events(t.core.clone(), Box::pin(stream::iter(events))).await;
+    }
+
+    async fn recording() -> TestCore {
+        let t = TestCore::build();
+        session::start_session(&t.core).await.expect("start");
+        t
+    }
+
+    const ALL: Capabilities = Capabilities {
+        focus: true,
+        capture: true,
+        picker: true,
+    };
+
+    #[tokio::test]
+    async fn focus_events_reach_the_session() {
+        let t = recording().await;
+        feed(&t, vec![focus_at("code", "main.rs - Project B", 17, T0)]).await;
+        t.at_minute(5);
+        let timeline = t.timeline().await;
+        assert!(
+            timeline.contains("08:00\u{2013}08:05  code  main.rs - Project B"),
+            "{timeline}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unlock_active_and_wake_replay_the_last_focus_and_resync() {
+        use SessionSignal as S;
+        for (away, back) in [
+            (S::Locked, S::Unlocked),
+            (S::Idle, S::Active),
+            (S::Sleep, S::Wake),
+        ] {
+            let t = recording().await;
+            assert_eq!(t.host.resyncs(), 1, "start resyncs");
+            feed(&t, vec![focus_at("code", "main.rs", 17, T0)]).await;
+            t.at_minute(5);
+            feed(&t, vec![PlatformEvent::Session(away)]).await;
+            t.at_minute(10);
+            feed(&t, vec![PlatformEvent::Session(back)]).await;
+            assert_eq!(t.host.resyncs(), 2, "{back:?} resyncs once");
+            t.at_minute(12);
+            let timeline = t.timeline().await;
+            assert!(
+                timeline.contains("08:00\u{2013}08:05  code  main.rs"),
+                "{back:?}: {timeline}"
+            );
+            assert!(
+                timeline.contains("08:10\u{2013}08:12  code  main.rs"),
+                "{back:?} replays the focus dated now: {timeline}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn wake_replays_the_last_focus() {
+        let t = recording().await;
+        feed(&t, vec![focus_at("code", "main.rs", 17, T0)]).await;
+        t.at_minute(2);
+        session::pause_session(&t.core, Some(T0 + 10 * MIN))
+            .await
+            .expect("pause");
+        t.at_minute(5);
+        feed(&t, vec![PlatformEvent::Session(SessionSignal::Sleep)]).await;
+        // Suspended past the pause's end: its timer never fired.
+        t.at_minute(30);
+        feed(&t, vec![PlatformEvent::Session(SessionSignal::Wake)]).await;
+        assert_eq!(t.core.cached_status().phase, "recording");
+        t.at_minute(31);
+        let timeline = t.timeline().await;
+        assert!(
+            timeline.contains("08:30\u{2013}08:31  code  main.rs"),
+            "work time restarts at the wake: {timeline}"
+        );
+    }
+
+    #[tokio::test]
+    async fn extension_gone_then_back_closes_then_replays_focus() {
+        let t = recording().await;
+        feed(&t, vec![focus_at("code", "main.rs", 17, T0)]).await;
+        t.at_minute(5);
+        t.platform.set_capabilities(Capabilities::default());
+        feed(&t, vec![PlatformEvent::ExtensionGone]).await;
+        assert_eq!(
+            t.core.notices.payload(Condition::Extension),
+            Some(NoticePayload::extension("gone"))
+        );
+        assert!(t.core.cached_status().degraded);
+        t.at_minute(10);
+        t.platform.set_capabilities(ALL);
+        feed(
+            &t,
+            vec![
+                PlatformEvent::ExtensionBack,
+                PlatformEvent::Link(LinkStatus::Paired),
+            ],
+        )
+        .await;
+        assert!(!t.core.notices.is_active(Condition::Extension));
+        let last = t.sink.notices().pop().expect("a notice change");
+        assert_eq!((last.id, last.active), (Condition::Extension, false));
+        assert!(!t.core.cached_status().degraded);
+        t.at_minute(12);
+        let timeline = t.timeline().await;
+        assert!(
+            timeline.contains("08:00\u{2013}08:05  code  main.rs"),
+            "closed when the extension left: {timeline}"
+        );
+        assert!(
+            timeline.contains("08:10\u{2013}08:12  code  main.rs"),
+            "replayed on return: {timeline}"
+        );
+    }
+
+    #[tokio::test]
+    async fn link_states_map_to_extension_notices() {
+        let t = TestCore::build();
+        assert!(t.core.cached_status().linking);
+        feed(&t, vec![PlatformEvent::Link(LinkStatus::NotPaired)]).await;
+        assert_eq!(
+            t.core.notices.payload(Condition::Extension),
+            Some(NoticePayload::extension("not_paired"))
+        );
+        assert!(
+            !t.core.cached_status().linking,
+            "the first link ends linking"
+        );
+        feed(
+            &t,
+            vec![PlatformEvent::Link(LinkStatus::TooOld {
+                need: 3,
+                found: 2,
+            })],
+        )
+        .await;
+        assert_eq!(
+            t.core.notices.payload(Condition::Extension),
+            Some(NoticePayload::Extension {
+                state: "too_old",
+                need: Some(3),
+                found: Some(2)
+            })
+        );
+        feed(&t, vec![PlatformEvent::Link(LinkStatus::Paired)]).await;
+        assert!(!t.core.notices.is_active(Condition::Extension));
+    }
+
+    #[tokio::test]
+    async fn linking_ends_after_two_seconds_without_a_link() {
+        let t = TestCore::build();
+        let task = tokio::spawn(run_linking_timeout(t.core.clone()));
+        crate::testing::settle().await;
+        t.timer.advance_ms(1_999);
+        crate::testing::settle().await;
+        assert!(t.core.cached_status().linking);
+        t.timer.advance_ms(1);
+        task.await.expect("timeout task");
+        assert!(!t.core.cached_status().linking);
+        assert!(!t.sink.sessions().last().expect("emitted").linking);
+    }
+
+    #[cfg(unix)]
+    mod ipc {
+        use worklens_core::browser_protocol::{Focus, WireToken};
+        use worklens_platform::ipc::{BrowserEvent, HostInfo, HostMessage, IpcEvent, RejectReason};
+
+        use super::*;
+
+        const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+        fn host(browser: &str, version: &str) -> HostInfo {
+            HostInfo {
+                host_version: version.into(),
+                protocol: 1,
+                browser: browser.into(),
+            }
+        }
+
+        fn connected(conn: u64, browser: &str) -> IpcEvent {
+            connected_v(conn, browser, env!("CARGO_PKG_VERSION"))
+        }
+
+        fn connected_v(conn: u64, browser: &str, version: &str) -> IpcEvent {
+            IpcEvent::Connected {
+                conn,
+                host: host(browser, version),
+                buffered: 0,
+            }
+        }
+
+        pub(crate) fn focus_message(conn: u64, profile: &str, token: &str) -> IpcEvent {
+            IpcEvent::Message {
+                conn,
+                message: HostMessage {
+                    host: host("firefox", env!("CARGO_PKG_VERSION")),
+                    event: BrowserEvent::Focus(Focus {
+                        profile: Some(profile.into()),
+                        token: Some(WireToken::new(token)),
+                        url: Some("https://example.com/private?q=1".into()),
+                        title: Some("Docs".into()),
+                        ts: T0,
+                    }),
+                },
+            }
+        }
+
+        pub(crate) async fn feed_ipc(t: &TestCore, events: Vec<IpcEvent>) {
+            run_ipc(t.core.clone(), Box::pin(stream::iter(events))).await;
+        }
+
+        #[tokio::test]
+        async fn ipc_connections_drive_helper_connected() {
+            let t = recording().await;
+            feed_ipc(
+                &t,
+                vec![
+                    connected(1, "firefox"),
+                    connected(2, "chrome"),
+                    IpcEvent::Disconnected { conn: 1 },
+                ],
+            )
+            .await;
+            assert_eq!(
+                t.sink
+                    .pairings()
+                    .last()
+                    .expect("pairing")
+                    .connected_browsers,
+                vec!["chrome".to_string()]
+            );
+            // One host still connected: the browser window waits for its
+            // extension's event instead of being denied.
+            feed(
+                &t,
+                vec![focus_at("firefox", "Docs — Mozilla Firefox", 21, T0)],
+            )
+            .await;
+            t.at_minute(1);
+            let timeline = t.timeline().await;
+            assert!(!timeline.contains("Hidden"), "{timeline}");
+
+            feed_ipc(&t, vec![IpcEvent::Disconnected { conn: 2 }]).await;
+            assert!(
+                t.sink
+                    .pairings()
+                    .last()
+                    .expect("pairing")
+                    .connected_browsers
+                    .is_empty()
+            );
+            feed(
+                &t,
+                vec![focus_at("firefox", "Mail — Mozilla Firefox", 22, T0 + MIN)],
+            )
+            .await;
+            t.at_minute(2);
+            let timeline = t.timeline().await;
+            assert!(
+                timeline.contains("08:01\u{2013}08:02  Hidden"),
+                "helper_offline denies the next browser window: {timeline}"
+            );
+        }
+
+        #[tokio::test]
+        async fn unknown_token_emits_pairing_state() {
+            let t = TestCore::build();
+            feed_ipc(
+                &t,
+                vec![connected(1, "firefox"), focus_message(1, "Work", TOKEN)],
+            )
+            .await;
+            let state = t.sink.pairings().pop().expect("pairing emitted");
+            assert_eq!(state.pending.len(), 1);
+            assert_eq!(state.pending[0].name, "Work");
+            assert_eq!(state.pending[0].browser, "firefox");
+            assert!(state.pending[0].supported);
+            let json = serde_json::to_string(&state).expect("json");
+            assert!(!json.contains("token"), "{json}");
+            assert!(!json.contains(TOKEN), "{json}");
+        }
+
+        #[tokio::test]
+        async fn stale_host_version_sets_helper_outdated_and_matching_hello_clears() {
+            let t = TestCore::build();
+            let outdated = |t: &TestCore| {
+                t.sink
+                    .notices()
+                    .into_iter()
+                    .filter(|n| n.id == Condition::HelperOutdated)
+                    .map(|n| n.active)
+                    .collect::<Vec<_>>()
+            };
+            feed_ipc(&t, vec![connected_v(1, "firefox", "0.0.1")]).await;
+            assert!(t.core.notices.is_active(Condition::HelperOutdated));
+            feed_ipc(
+                &t,
+                vec![
+                    connected_v(2, "chrome", "0.0.1"),
+                    IpcEvent::Rejected {
+                        reason: RejectReason::Protocol {
+                            protocol: 9,
+                            host_version: "9.0.0".into(),
+                            browser: "firefox".into(),
+                        },
+                    },
+                ],
+            )
+            .await;
+            assert_eq!(outdated(&t), vec![true], "de-duplicated");
+            feed_ipc(&t, vec![connected(3, "firefox")]).await;
+            assert!(!t.core.notices.is_active(Condition::HelperOutdated));
+            assert_eq!(outdated(&t), vec![true, false]);
+        }
+    }
+}

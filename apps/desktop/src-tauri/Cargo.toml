@@ -14,6 +14,7 @@ tauri-build = { version = "2.7.4", features = [] }
 
 [dependencies]
 tauri = { version = "2.12.5", features = [] }
+tauri-plugin-dialog = "2.8.3"
 serde.workspace = true
 serde_json.workspace = true
 worklens-core = { workspace = true, features = ["tokio"] }
@@ -21,6 +22,7 @@ worklens-platform.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time", "macros", "process"] }
 futures-util = "0.3"
 tracing.workspace = true
+chrono = { version = "0.4.45", features = ["clock"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 worklens-platform-linux-gnome.workspace = true

@@ -1,0 +1,245 @@
+//! Session commands: plain functions over `AppCore` (the Tauri wrappers in
+//! `commands/mod.rs` only extract the state and call these). Each command
+//! refreshes the status cache before it returns.
+
+use std::sync::Arc;
+
+use worklens_core::reports::cost;
+use worklens_core::session::{Phase, SummaryOutcome};
+
+use crate::core::AppCore;
+use crate::error::{CommandError, llm_error_code};
+use crate::ui::{HeaderInfo, PairingState, SessionView, SummaryEvent, UiEvent};
+
+pub async fn get_status(core: &AppCore) -> Result<SessionView, CommandError> {
+    Ok(core.refresh_status().await)
+}
+
+/// Refused with `degraded` while the platform has no focus events.
+pub async fn start_session(core: &AppCore) -> Result<SessionView, CommandError> {
+    if !core.platform.capabilities().focus {
+        return Err(CommandError::new("degraded"));
+    }
+    let at = core.clock.now_ms();
+    core.session.start().await?;
+    core.note_started(at);
+    core.request_resync();
+    Ok(core.refresh_status().await)
+}
+
+pub async fn pause_session(
+    core: &AppCore,
+    until_ms: Option<i64>,
+) -> Result<SessionView, CommandError> {
+    let result = core.session.pause(until_ms).await;
+    let view = core.refresh_status().await;
+    result?;
+    Ok(view)
+}
+
+pub async fn resume_session(core: &AppCore) -> Result<SessionView, CommandError> {
+    core.session.resume().await?;
+    core.request_resync();
+    Ok(core.refresh_status().await)
+}
+
+/// The `SummaryEvent` of a Stop's outcome.
+fn summary_event(
+    outcome: &Result<SummaryOutcome, worklens_core::session::SessionError>,
+) -> SummaryEvent {
+    let (outcome, draft_id, error) = match outcome {
+        Ok(SummaryOutcome::Drafted(d)) => ("drafted", Some(d.id), None),
+        Ok(SummaryOutcome::NothingRecorded) => ("nothing", None, None),
+        Ok(SummaryOutcome::Failed(e)) => ("failed", None, Some(llm_error_code(e))),
+        Ok(SummaryOutcome::Cancelled) => ("cancelled", None, None),
+        Err(_) => ("failed", None, None),
+    };
+    SummaryEvent {
+        source: "stop",
+        outcome,
+        draft_id,
+        error,
+    }
+}
+
+/// Starts Stop & Summarize on its own task and returns at once with the
+/// phase `summarizing`; the task emits `Summary{source:"stop"}` and
+/// refreshes the status. `invalid_transition` unless recording or paused
+/// (a second click while a Stop runs included).
+pub async fn stop_and_summarize(core: &Arc<AppCore>) -> Result<SessionView, CommandError> {
+    let invalid = || CommandError::new("invalid_transition");
+    let current = core.refresh_status().await;
+    if !matches!(core.cached_phase(), Phase::Recording | Phase::Paused) {
+        tracing::warn!(phase = current.phase, "stop refused");
+        return Err(invalid());
+    }
+    let Some((id, cancel)) = core.begin_stop() else {
+        return Err(invalid());
+    };
+    let day = core.zone.today(core.clock.now_ms());
+    // The slot is taken, so the cache reads `summarizing` from here on,
+    // before the task can run (or finish).
+    let view = core.refresh_status().await;
+    let task_core = core.clone();
+    tokio::spawn(async move {
+        let core = task_core;
+        let deps = core.pass2_deps(day, cancel).await;
+        let outcome = core.session.stop_and_summarize(deps).await;
+        core.end_stop(id);
+        if let Err(e) = &outcome {
+            core.session_error("stop", e);
+        }
+        let event = summary_event(&outcome);
+        tracing::info!(outcome = event.outcome, error = ?event.error, "stop finished");
+        core.ui.emit(UiEvent::Summary(event));
+        core.refresh_status().await;
+    });
+    Ok(view)
+}
+
+/// Cancels the running Stop (nothing to do when none runs).
+pub async fn cancel_summary(core: &AppCore) -> Result<(), CommandError> {
+    if core.cancel_stop() {
+        tracing::info!("stop cancelled by the user");
+    }
+    Ok(())
+}
+
+/// Today's LLM spend (`reports::cost::total` over the local day).
+pub async fn get_header(core: &AppCore) -> Result<HeaderInfo, CommandError> {
+    let today = core.zone.today(core.clock.now_ms());
+    let total = core
+        .session
+        .with_store(|s| cost::total(s, today.start_ms, today.end_ms))
+        .await?;
+    Ok(HeaderInfo {
+        cost_today_usd: total.usd,
+        tokens_today: total.tokens,
+        unknown_cost_calls: total.unknown_cost_calls,
+        today: today.day.format("%Y-%m-%d").to_string(),
+    })
+}
+
+pub async fn get_pairing_state(core: &AppCore) -> Result<PairingState, CommandError> {
+    core.emit_pairing().await
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use worklens_platform::null::NullPlatform;
+
+    use super::*;
+    use crate::notices::{Condition, NoticePayload};
+    use crate::testing::{NeverLlm, Rig, T0, TestCore, eventually, settle};
+
+    #[tokio::test]
+    async fn null_platform_is_degraded_and_start_is_refused() {
+        let mut rig = Rig::new();
+        rig.parts.platform = Arc::new(NullPlatform);
+        let t = rig.build();
+        assert!(t.core.cached_status().degraded);
+        assert_eq!(
+            t.core.notices.payload(Condition::Extension),
+            Some(NoticePayload::extension("unsupported"))
+        );
+        let err = start_session(&t.core).await.expect_err("refused");
+        assert_eq!(err.code, "degraded");
+        assert_eq!(get_status(&t.core).await.expect("status").phase, "idle");
+        assert_eq!(t.host.resyncs(), 0);
+    }
+
+    #[tokio::test]
+    async fn start_and_resume_request_resync() {
+        let t = TestCore::build();
+        let view = start_session(&t.core).await.expect("start");
+        assert_eq!(view.phase, "recording");
+        assert_eq!(view.started_at_ms, Some(T0));
+        assert_eq!(t.host.resyncs(), 1);
+        let view = pause_session(&t.core, None).await.expect("pause");
+        assert_eq!(view.phase, "paused");
+        assert_eq!(t.host.resyncs(), 1, "pause does not resync");
+        let view = resume_session(&t.core).await.expect("resume");
+        assert_eq!(view.phase, "recording");
+        assert_eq!(t.host.resyncs(), 2);
+        assert_eq!(t.core.cached_status(), view, "the cache is current");
+    }
+
+    #[tokio::test]
+    async fn stop_runs_on_its_own_task_and_reports_nothing_recorded() {
+        let t = TestCore::build();
+        start_session(&t.core).await.expect("start");
+        let view = stop_and_summarize(&t.core).await.expect("stop");
+        assert_eq!(view.phase, "summarizing");
+        assert_eq!(
+            t.core.cached_phase(),
+            worklens_core::session::Phase::Summarizing
+        );
+        assert!(
+            t.sink.summaries().is_empty(),
+            "the command returns before the Stop has run"
+        );
+        assert!(eventually(|| !t.sink.summaries().is_empty()).await);
+        assert_eq!(
+            t.sink.summaries(),
+            vec![crate::ui::SummaryEvent {
+                source: "stop",
+                outcome: "nothing",
+                draft_id: None,
+                error: None,
+            }]
+        );
+        assert!(eventually(|| t.core.cached_status().phase == "idle").await);
+        assert_eq!(t.sink.sessions().last().expect("emitted").phase, "idle");
+    }
+
+    #[tokio::test]
+    async fn double_stop_is_invalid_transition() {
+        let t = TestCore::build();
+        let idle = stop_and_summarize(&t.core).await.expect_err("idle");
+        assert_eq!(idle.code, "invalid_transition");
+        start_session(&t.core).await.expect("start");
+        stop_and_summarize(&t.core).await.expect("first stop");
+        let second = stop_and_summarize(&t.core).await.expect_err("second stop");
+        assert_eq!(second.code, "invalid_transition");
+        assert!(eventually(|| t.sink.summaries().len() == 1).await);
+        settle().await;
+        assert_eq!(t.sink.summaries().len(), 1, "one Stop ran");
+    }
+
+    #[tokio::test]
+    async fn cancel_summary_cancels_the_running_stop() {
+        let t = TestCore::build();
+        let never = Arc::new(NeverLlm::default());
+        t.core.llm.set(Some(never.clone()));
+        start_session(&t.core).await.expect("start");
+        let today = t.core.zone.today(T0);
+        t.core
+            .session
+            .add_manual_task("Reviewed Project B", 30, &today, T0)
+            .await
+            .expect("manual task");
+        stop_and_summarize(&t.core).await.expect("stop");
+        assert!(
+            eventually(|| never.requests() == 1).await,
+            "pass 2 is waiting on the model"
+        );
+        assert!(t.sink.summaries().is_empty());
+        cancel_summary(&t.core).await.expect("cancel");
+        assert!(eventually(|| !t.sink.summaries().is_empty()).await);
+        let summary = t.sink.summaries().remove(0);
+        assert_eq!((summary.source, summary.outcome), ("stop", "cancelled"));
+        assert!(eventually(|| t.core.cached_status().phase == "idle").await);
+    }
+
+    #[tokio::test]
+    async fn get_header_totals_today() {
+        let t = TestCore::build();
+        let header = get_header(&t.core).await.expect("header");
+        assert_eq!(header.today, "2027-01-15");
+        assert_eq!(header.tokens_today, 0);
+        assert_eq!(header.unknown_cost_calls, 0);
+        assert!(header.cost_today_usd.abs() < f64::EPSILON);
+    }
+}

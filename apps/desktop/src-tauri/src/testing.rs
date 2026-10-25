@@ -1,20 +1,33 @@
 //! Test doubles shared by the desktop crate's unit tests.
 
-// FakePlatform is shared by later tasks' tests; not every helper is used yet.
+// The fakes are shared by later tasks' tests; not every helper is used yet.
 #![allow(dead_code)]
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use futures_util::stream;
 use tokio::sync::mpsc;
 use worklens_core::BoxFuture;
+use worklens_core::llm::error::LlmError;
+use worklens_core::llm::types::{LlmCompletion, LlmRequest};
+use worklens_core::llm::{FakeLlmClient, KeyInfo, LlmClient};
 use worklens_core::secret::Secret;
+use worklens_core::session::LaunchRecovery;
+use worklens_core::settings::AppSettings;
+use worklens_core::store::Store;
+use worklens_core::time::{FakeClock, FakeTimer, Millis};
 use worklens_platform::{
     BoxStream, Capabilities, CaptureError, CaptureRequest, CapturedFrame, Keystore, KeystoreError,
     MemoryKeystore, Platform, PlatformEvent, SecretItem, TrayAction, TrayState,
 };
+
+use crate::core::{AppCore, CoreParts, HostLink};
+use crate::llm::LlmHandle;
+use crate::notices::NoticeChange;
+use crate::ui::{PairingState, SessionView, SummaryEvent, UiEvent, UiSink};
+use crate::zone::Zone;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -22,10 +35,13 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// A [`MemoryKeystore`] that counts `set` calls and yields inside `get`, so
 /// two unserialised callers would both see an empty keystore.
+/// `set_locked(true)` makes every call answer `Unavailable` (a locked
+/// keyring) until unlocked.
 #[derive(Default)]
 pub struct CountingKeystore {
     inner: MemoryKeystore,
     sets: AtomicUsize,
+    locked: AtomicBool,
 }
 
 impl CountingKeystore {
@@ -35,6 +51,16 @@ impl CountingKeystore {
     pub fn inner(&self) -> &MemoryKeystore {
         &self.inner
     }
+    pub fn set_locked(&self, locked: bool) {
+        self.locked.store(locked, Ordering::SeqCst);
+    }
+    fn check(&self) -> Result<(), KeystoreError> {
+        if self.locked.load(Ordering::SeqCst) {
+            Err(KeystoreError::Unavailable("fake: locked".into()))
+        } else {
+            Ok(())
+        }
+    }
 }
 
 impl Keystore for CountingKeystore {
@@ -43,6 +69,7 @@ impl Keystore for CountingKeystore {
         item: SecretItem,
     ) -> BoxFuture<'_, Result<Option<Secret<Vec<u8>>>, KeystoreError>> {
         Box::pin(async move {
+            self.check()?;
             let found = self.inner.get(item).await;
             tokio::task::yield_now().await;
             found
@@ -53,18 +80,27 @@ impl Keystore for CountingKeystore {
         item: SecretItem,
         value: &'a [u8],
     ) -> BoxFuture<'a, Result<(), KeystoreError>> {
-        self.sets.fetch_add(1, Ordering::SeqCst);
-        self.inner.set(item, value)
+        Box::pin(async move {
+            self.check()?;
+            self.sets.fetch_add(1, Ordering::SeqCst);
+            self.inner.set(item, value).await
+        })
     }
     fn delete(&self, item: SecretItem) -> BoxFuture<'_, Result<(), KeystoreError>> {
-        self.inner.delete(item)
+        Box::pin(async move {
+            self.check()?;
+            self.inner.delete(item).await
+        })
     }
 }
 
 /// A scriptable [`Platform`]: events and tray actions come from the
-/// senders, calls are recorded, results are queued.
+/// senders, calls are recorded, results are queued. Unlike a real backend,
+/// `events()` can be called again (a relaunched core over the same fake):
+/// each call returns a new stream that gets the later `send_event`s, and
+/// the previous stream ends.
 pub struct FakePlatform {
-    event_tx: mpsc::UnboundedSender<PlatformEvent>,
+    event_tx: Mutex<mpsc::UnboundedSender<PlatformEvent>>,
     event_rx: Mutex<Option<mpsc::UnboundedReceiver<PlatformEvent>>>,
     tray_tx: mpsc::UnboundedSender<TrayAction>,
     tray_rx: Mutex<Option<mpsc::UnboundedReceiver<TrayAction>>>,
@@ -88,7 +124,7 @@ impl FakePlatform {
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let (tray_tx, tray_rx) = mpsc::unbounded_channel();
         Self {
-            event_tx,
+            event_tx: Mutex::new(event_tx),
             event_rx: Mutex::new(Some(event_rx)),
             tray_tx,
             tray_rx: Mutex::new(Some(tray_rx)),
@@ -108,7 +144,7 @@ impl FakePlatform {
 
     /// Sends an event down the `events()` stream.
     pub fn send_event(&self, e: PlatformEvent) {
-        let _ = self.event_tx.send(e);
+        let _ = lock(&self.event_tx).send(e);
     }
     /// Sends an action down the `tray_actions()` stream.
     pub fn send_tray(&self, a: TrayAction) {
@@ -152,7 +188,13 @@ fn drain<T: Send + 'static>(rx: Option<mpsc::UnboundedReceiver<T>>) -> BoxStream
 
 impl Platform for FakePlatform {
     fn events(&self) -> BoxStream<'static, PlatformEvent> {
-        drain(lock(&self.event_rx).take())
+        let first = lock(&self.event_rx).take();
+        let rx = first.unwrap_or_else(|| {
+            let (tx, rx) = mpsc::unbounded_channel();
+            *lock(&self.event_tx) = tx;
+            rx
+        });
+        drain(Some(rx))
     }
     fn capture_focused<'a>(
         &'a self,
@@ -186,5 +228,282 @@ impl Platform for FakePlatform {
     fn relink(&self) -> BoxFuture<'_, ()> {
         self.relinks.fetch_add(1, Ordering::SeqCst);
         Box::pin(async {})
+    }
+}
+
+/// Records every [`UiEvent`].
+#[derive(Default)]
+pub struct RecordingSink {
+    events: Mutex<Vec<UiEvent>>,
+}
+
+impl RecordingSink {
+    pub fn events(&self) -> Vec<UiEvent> {
+        lock(&self.events).clone()
+    }
+    pub fn clear(&self) {
+        lock(&self.events).clear();
+    }
+    pub fn notices(&self) -> Vec<NoticeChange> {
+        self.events()
+            .into_iter()
+            .filter_map(|e| match e {
+                UiEvent::Notice(n) => Some(n),
+                _ => None,
+            })
+            .collect()
+    }
+    pub fn sessions(&self) -> Vec<SessionView> {
+        self.events()
+            .into_iter()
+            .filter_map(|e| match e {
+                UiEvent::Session(v) => Some(v),
+                _ => None,
+            })
+            .collect()
+    }
+    pub fn pairings(&self) -> Vec<PairingState> {
+        self.events()
+            .into_iter()
+            .filter_map(|e| match e {
+                UiEvent::Pairing(v) => Some(v),
+                _ => None,
+            })
+            .collect()
+    }
+    pub fn summaries(&self) -> Vec<SummaryEvent> {
+        self.events()
+            .into_iter()
+            .filter_map(|e| match e {
+                UiEvent::Summary(v) => Some(v),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+impl UiSink for RecordingSink {
+    fn emit(&self, event: UiEvent) {
+        lock(&self.events).push(event);
+    }
+}
+
+/// Counts `request_resync` calls.
+#[derive(Default)]
+pub struct FakeHostLink {
+    resyncs: AtomicUsize,
+}
+
+impl FakeHostLink {
+    pub fn resyncs(&self) -> usize {
+        self.resyncs.load(Ordering::SeqCst)
+    }
+}
+
+impl HostLink for FakeHostLink {
+    fn request_resync(&self) {
+        self.resyncs.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// An LLM that never answers (counts the requests it got).
+#[derive(Default)]
+pub struct NeverLlm {
+    requests: AtomicUsize,
+}
+
+impl NeverLlm {
+    pub fn requests(&self) -> usize {
+        self.requests.load(Ordering::SeqCst)
+    }
+}
+
+impl LlmClient for NeverLlm {
+    fn complete<'a>(
+        &'a self,
+        _req: &'a LlmRequest,
+    ) -> BoxFuture<'a, Result<LlmCompletion, LlmError>> {
+        self.requests.fetch_add(1, Ordering::SeqCst);
+        Box::pin(std::future::pending())
+    }
+    fn key_info<'a>(&'a self) -> BoxFuture<'a, Result<KeyInfo, LlmError>> {
+        Box::pin(std::future::pending())
+    }
+}
+
+/// A 16×16 white JPEG (decodes, so the capture policy keeps it).
+pub const WHITE_JPEG: &[u8] = include_bytes!("testdata/white16.jpg");
+
+/// 2027-01-15 08:00:00 UTC.
+pub const T0: Millis = 1_800_000_000_000;
+pub const MIN: Millis = 60_000;
+
+/// The pieces of a test core before it is built; tweak `parts` (store,
+/// platform) first.
+pub struct Rig {
+    pub parts: CoreParts,
+    pub platform: Arc<FakePlatform>,
+    pub sink: Arc<RecordingSink>,
+    pub llm: Arc<FakeLlmClient>,
+    pub clock: FakeClock,
+    pub timer: FakeTimer,
+    pub host: Arc<FakeHostLink>,
+}
+
+impl Rig {
+    /// An in-memory store, the [`FakePlatform`], a [`FakeLlmClient`] in the
+    /// LLM handle, a fake clock at [`T0`] driving a [`FakeTimer`], UTC.
+    pub fn new() -> Self {
+        Self::with_platform(Arc::new(FakePlatform::new()))
+    }
+
+    pub fn with_platform(platform: Arc<FakePlatform>) -> Self {
+        let store = match Store::open_in_memory() {
+            Ok(s) => s,
+            Err(e) => panic!("in-memory store: {e}"),
+        };
+        Self::over(store, platform)
+    }
+
+    pub fn over(store: Store, platform: Arc<FakePlatform>) -> Self {
+        let sink = Arc::new(RecordingSink::default());
+        let llm = Arc::new(FakeLlmClient::new());
+        let handle = Arc::new(LlmHandle::new());
+        handle.set(Some(llm.clone()));
+        let clock = FakeClock::new(T0);
+        let timer = FakeTimer::new(clock.clone());
+        let host = Arc::new(FakeHostLink::default());
+        let parts = CoreParts {
+            store,
+            platform: platform.clone(),
+            ui: sink.clone(),
+            clock: Arc::new(clock.clone()),
+            sleeper: Arc::new(timer.clone()),
+            llm: handle,
+            settings: AppSettings::default(),
+            zone: Zone::Fixed(
+                chrono::FixedOffset::east_opt(0).unwrap_or_else(|| panic!("utc offset")),
+            ),
+            host_link: Some(host.clone()),
+        };
+        Self {
+            parts,
+            platform,
+            sink,
+            llm,
+            clock,
+            timer,
+            host,
+        }
+    }
+
+    /// Splits off the parts; the rest becomes the test core once built.
+    fn split(
+        self,
+    ) -> (
+        CoreParts,
+        impl FnOnce((Arc<AppCore>, LaunchRecovery)) -> TestCore,
+    ) {
+        let Rig {
+            parts,
+            platform,
+            sink,
+            llm,
+            clock,
+            timer,
+            host,
+        } = self;
+        (parts, move |(core, recovery)| TestCore {
+            core,
+            recovery,
+            platform,
+            sink,
+            llm,
+            clock,
+            timer,
+            host,
+        })
+    }
+
+    /// `AppCore::new`.
+    pub fn build(self) -> TestCore {
+        let (parts, finish) = self.split();
+        match AppCore::new(parts) {
+            Ok(built) => finish(built),
+            Err(e) => panic!("core: {e:?}"),
+        }
+    }
+
+    /// The launch path (`startup::launch_core`).
+    pub async fn launch(self) -> TestCore {
+        let (parts, finish) = self.split();
+        match crate::startup::launch_core(parts).await {
+            Ok(built) => finish(built),
+            Err(e) => panic!("launch: {e:?}"),
+        }
+    }
+}
+
+impl Default for Rig {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A core over fakes, as `Rig` built it.
+pub struct TestCore {
+    pub core: Arc<AppCore>,
+    pub recovery: LaunchRecovery,
+    pub platform: Arc<FakePlatform>,
+    pub sink: Arc<RecordingSink>,
+    pub llm: Arc<FakeLlmClient>,
+    pub clock: FakeClock,
+    pub timer: FakeTimer,
+    pub host: Arc<FakeHostLink>,
+}
+
+impl TestCore {
+    pub fn build() -> Self {
+        Rig::new().build()
+    }
+
+    /// The day's shell and manual rows (`events::render_day`, UTC), one
+    /// `HH:MM–HH:MM  app  title` line each; open rows end now.
+    pub async fn timeline(&self) -> String {
+        let clock = self.clock.clone();
+        let rendered = self
+            .core
+            .session
+            .with_store(|s| worklens_core::events::render_day(s, None, 0, &clock))
+            .await;
+        match rendered {
+            Ok(t) => t,
+            Err(e) => panic!("render_day: {e}"),
+        }
+    }
+
+    /// Moves the fake clock to `T0 + minutes` without firing timers (as
+    /// across a suspend).
+    pub fn at_minute(&self, minutes: i64) {
+        self.clock.set_ms(T0 + minutes * MIN);
+    }
+}
+
+/// Polls `cond` (yielding to other tasks, with short real sleeps) for up
+/// to 5 s; whether it held.
+pub async fn eventually(mut cond: impl FnMut() -> bool) -> bool {
+    for _ in 0..500 {
+        if cond() {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    cond()
+}
+
+/// Lets spawned tasks run until they block.
+pub async fn settle() {
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
     }
 }

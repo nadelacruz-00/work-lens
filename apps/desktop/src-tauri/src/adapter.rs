@@ -13,8 +13,10 @@ use worklens_core::BoxFuture;
 use worklens_core::capture::CaptureError;
 use worklens_core::capture::envelope::FrameKey;
 use worklens_core::capture::policy::{CaptureTarget, CapturedImage, Capturer};
+#[cfg(unix)]
 use worklens_core::events::browser::BrowserKind;
 use worklens_core::events::{self, ShellFocus};
+#[cfg(unix)]
 use worklens_core::pairing::{ExtensionMessage, PairingToken};
 use worklens_core::secret::Secret;
 use worklens_core::session::FrameKeySource;
