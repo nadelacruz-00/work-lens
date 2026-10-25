@@ -15,7 +15,8 @@
 //! 4. The stored settings and the keystore's API key.
 //! 5. `AppCore::new` (the session opens; launch recovery runs).
 //! 6. One retry of the spilled frames of failed batches.
-//! 7. The pumps (platform, IPC), the poll and the linking timeout.
+//! 7. The pumps (platform, IPC), the phase watcher (resync on every
+//!    Paused → Recording), the poll and the linking timeout.
 //! 8. The main window (`"create": false` in `tauri.conf.json`).
 //!
 //! Any [`StartupFailure`] shows its copy in a non-blocking dialog whose
@@ -201,6 +202,7 @@ fn spawn_tasks(core: &Arc<AppCore>) {
         core.clone(),
         core.platform.events(),
     ));
+    spawn(crate::pumps::watch_phase(core.clone()));
     spawn(crate::pumps::run_poll(core.clone()));
     spawn(crate::pumps::run_linking_timeout(core.clone()));
 }
@@ -301,7 +303,7 @@ mod tests {
 
     use super::*;
     use crate::commands::session::start_session;
-    use crate::testing::{FakePlatform, Rig, T0, WHITE_JPEG, eventually};
+    use crate::testing::{FakePlatform, Rig, T0, WHITE_JPEG, eventually, eventually_async};
 
     /// Rewrites the SQLite header's `user_version` (offset 60, big-endian).
     fn set_user_version(path: &Path, v: u32) {
@@ -458,10 +460,17 @@ mod tests {
             crate::testing::settle().await;
             t.timer.advance_ms(1_500);
             assert!(eventually(|| fake.capture_requests().len() == 1).await);
-            // The decode runs on the blocking pool; let it land.
-            for _ in 0..50 {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
+            // The decode runs on the blocking pool; wait until the frame
+            // is held in the open batch.
+            let session = t.core.session.clone();
+            assert!(
+                eventually_async(|| {
+                    let session = session.clone();
+                    async move { session.memory_frames().await == 1 }
+                })
+                .await,
+                "the frame was kept"
+            );
             assert_eq!(
                 t.core.session.shutdown().await.expect("shutdown"),
                 1,

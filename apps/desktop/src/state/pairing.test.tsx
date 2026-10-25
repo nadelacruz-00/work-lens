@@ -1,5 +1,6 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { call, subscribe } from "../ipc/bridge";
 import type { PairingState } from "../ipc/types";
 import { installBridgeMock, type BridgeMock } from "../test/bridge-mock";
 import { usePairingState } from "./pairing";
@@ -41,11 +42,16 @@ beforeEach(() => {
 
 describe("usePairingState", () => {
   it("subscribes to pairing before it snapshots", async () => {
+    const listening = deferred<() => void>();
+    vi.mocked(subscribe).mockImplementationOnce(() => listening.promise);
     mock.handle("get_pairing_state", () => state(1));
     const { result } = renderHook(() => usePairingState());
-    await waitFor(() => expect(result.current?.version).toBe(1));
-    const { subscribe, call } = await import("../ipc/bridge");
+    await act(async () => {});
+    expect(mock.calls).toEqual([]);
     expect(vi.mocked(subscribe)).toHaveBeenCalledWith("pairing", expect.any(Function));
+    await act(async () => listening.resolve(() => {}));
+    await waitFor(() => expect(result.current?.version).toBe(1));
+    expect(mock.calls.map((c) => c.cmd)).toEqual(["get_pairing_state"]);
     expect(vi.mocked(subscribe).mock.invocationCallOrder[0]).toBeLessThan(
       vi.mocked(call).mock.invocationCallOrder[0] ?? 0,
     );

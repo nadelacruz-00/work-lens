@@ -37,9 +37,10 @@ pub async fn pause_session(
     Ok(view)
 }
 
+/// The browser-host resync for every Paused → Recording (this one, a timed
+/// pause's own end) comes from `pumps::watch_phase`, so it happens once.
 pub async fn resume_session(core: &AppCore) -> Result<SessionView, CommandError> {
     core.session.resume().await?;
-    core.request_resync();
     Ok(core.refresh_status().await)
 }
 
@@ -153,17 +154,27 @@ mod tests {
     #[tokio::test]
     async fn start_and_resume_request_resync() {
         let t = TestCore::build();
+        tokio::spawn(crate::pumps::watch_phase(t.core.clone()));
         let view = start_session(&t.core).await.expect("start");
         assert_eq!(view.phase, "recording");
         assert_eq!(view.started_at_ms, Some(T0));
         assert_eq!(t.host.resyncs(), 1);
+        settle().await;
+        assert_eq!(t.host.resyncs(), 1, "start resyncs once");
         let view = pause_session(&t.core, None).await.expect("pause");
         assert_eq!(view.phase, "paused");
+        settle().await;
         assert_eq!(t.host.resyncs(), 1, "pause does not resync");
         let view = resume_session(&t.core).await.expect("resume");
         assert_eq!(view.phase, "recording");
-        assert_eq!(t.host.resyncs(), 2);
-        assert_eq!(t.core.cached_status(), view, "the cache is current");
+        assert_eq!(
+            t.core.cached_status().phase,
+            "recording",
+            "the cache is current"
+        );
+        assert!(eventually(|| t.host.resyncs() == 2).await, "resume resyncs");
+        settle().await;
+        assert_eq!(t.host.resyncs(), 2, "a manual resume resyncs exactly once");
     }
 
     #[tokio::test]

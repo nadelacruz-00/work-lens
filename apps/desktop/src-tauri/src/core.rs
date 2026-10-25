@@ -8,7 +8,8 @@
 //!   `Session::status`) → `status` (std). It is never taken by a code path
 //!   that already holds the session mutex.
 //! * `pairing_gate` (async) does the same for the pairing lists and
-//!   `version`.
+//!   `version`; `settings_gate` (async) serialises `save_settings` (read →
+//!   store → replace), taken before the session mutex.
 //! * Every std mutex (`status`, `helper`, `last_focus`, `stop`,
 //!   `started_at`) is held only for a copy in or out, never across an await,
 //!   and never while another of them is taken.
@@ -116,6 +117,8 @@ pub struct AppCore {
     stop: Mutex<Option<StopSlot>>,
     next_stop: AtomicU64,
     pairing_gate: tokio::sync::Mutex<u64>,
+    /// Held across read → store → replace in `save_settings`.
+    settings_gate: tokio::sync::Mutex<()>,
     quitting: AtomicBool,
 }
 
@@ -209,6 +212,7 @@ impl AppCore {
             stop: Mutex::new(None),
             next_stop: AtomicU64::new(0),
             pairing_gate: tokio::sync::Mutex::new(0),
+            settings_gate: tokio::sync::Mutex::new(()),
             quitting: AtomicBool::new(false),
         });
         Ok((core, recovery))
@@ -306,11 +310,13 @@ impl AppCore {
     }
 
     /// Applies `f` to a copy of the settings, validates and stores it, then
-    /// makes it current.
+    /// makes it current. Saves are serialised, so two saves of different
+    /// fields both persist.
     pub async fn save_settings(
         &self,
         f: impl FnOnce(&mut AppSettings),
     ) -> Result<AppSettings, CommandError> {
+        let _gate = self.settings_gate.lock().await;
         let mut next = self.settings.get();
         f(&mut next);
         self.session
@@ -487,6 +493,48 @@ mod tests {
             ("validation", "30 to 300 seconds")
         );
         assert_eq!(t.core.settings.get().capture_period_s, 60, "unchanged");
+    }
+
+    #[tokio::test]
+    async fn concurrent_saves_of_different_fields_both_persist() {
+        use futures_util::FutureExt;
+        let t = TestCore::build();
+        let core = t.core.clone();
+        let mut inner_done = false;
+        t.core
+            .save_settings(|s| {
+                s.model = "vendor/a".into();
+                // A second save runs while this one is between its read and
+                // its write (it completes here unless it has to wait).
+                inner_done = core
+                    .save_settings(|s| s.capture_period_s = 120)
+                    .now_or_never()
+                    .is_some();
+            })
+            .await
+            .expect("outer save");
+        if !inner_done {
+            t.core
+                .save_settings(|s| s.capture_period_s = 120)
+                .await
+                .expect("inner save, after the outer one");
+        }
+        let stored = t
+            .core
+            .session
+            .with_store(settings::load)
+            .await
+            .expect("load");
+        assert_eq!(
+            (stored.model.as_str(), stored.capture_period_s),
+            ("vendor/a", 120),
+            "both fields stored"
+        );
+        let current = t.core.settings.get();
+        assert_eq!(
+            (current.model.as_str(), current.capture_period_s),
+            ("vendor/a", 120)
+        );
     }
 
     #[tokio::test]

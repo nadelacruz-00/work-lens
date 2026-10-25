@@ -222,6 +222,31 @@ pub async fn run_poll(core: Arc<AppCore>) {
     }
 }
 
+/// Watches the session phase (subscribed before the future is returned):
+/// asks the browser hosts to resync on every Paused → Recording, and
+/// refreshes the status on every change.
+///
+/// The watch keeps only the newest phase, so a quick Recording → Paused →
+/// Recording can arrive as Recording → Recording with a change flagged:
+/// that is a resume too. (A Stop then Start this fast resyncs once more
+/// than needed, which is harmless.)
+pub fn watch_phase(core: Arc<AppCore>) -> impl std::future::Future<Output = ()> + Send {
+    use worklens_core::session::Phase;
+    let mut rx = core.session.watch_phase();
+    async move {
+        let mut prev = *rx.borrow_and_update();
+        while rx.changed().await.is_ok() {
+            let now = *rx.borrow_and_update();
+            if now == Phase::Recording && matches!(prev, Phase::Paused | Phase::Recording) {
+                tracing::info!("recording resumed: browser hosts resync");
+                core.request_resync();
+            }
+            prev = now;
+            core.refresh_status().await;
+        }
+    }
+}
+
 /// Ends "Connecting extension…" after 2 s if no link arrived first.
 pub async fn run_linking_timeout(core: Arc<AppCore>) {
     core.sleeper.sleep_ms(LINKING_MS).await;
@@ -401,6 +426,28 @@ mod tests {
         );
         feed(&t, vec![PlatformEvent::Link(LinkStatus::Paired)]).await;
         assert!(!t.core.notices.is_active(Condition::Extension));
+    }
+
+    #[tokio::test]
+    async fn timed_pause_end_requests_resync() {
+        let t = TestCore::build();
+        tokio::spawn(watch_phase(t.core.clone()));
+        session::start_session(&t.core).await.expect("start");
+        crate::testing::settle().await;
+        let before = t.host.resyncs();
+        session::pause_session(&t.core, Some(T0 + 10 * MIN))
+            .await
+            .expect("pause");
+        crate::testing::settle().await;
+        assert_eq!(t.host.resyncs(), before, "pausing does not resync");
+        t.timer.advance_ms(10 * MIN);
+        assert!(
+            crate::testing::eventually(|| t.host.resyncs() == before + 1).await,
+            "the timer's resume resyncs, without any poll"
+        );
+        assert!(crate::testing::eventually(|| t.core.cached_status().phase == "recording").await);
+        crate::testing::settle().await;
+        assert_eq!(t.host.resyncs(), before + 1);
     }
 
     #[tokio::test]
