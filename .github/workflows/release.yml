@@ -24,15 +24,41 @@ jobs:
     outputs:
       release_id: ${{ steps.create.outputs.release_id }}
     steps:
-      # One job creates the draft so the matrix builds below never race to.
+      # The tag must name the version the bundles will carry. Tauri takes the
+      # version from tauri.conf.json when set, else from the Cargo package, which
+      # inherits the workspace version.
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the tag against the app version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          want="${TAG#v}"
+          cargo_version="$(sed -n '/^\[workspace.package\]/,/^\[/{s/^version *= *"\(.*\)"/\1/p}' Cargo.toml | head -n1)"
+          conf_version="$(jq -r '.version // empty' apps/desktop/src-tauri/tauri.conf.json)"
+          echo "tag=$want cargo=$cargo_version tauri.conf=${conf_version:-<unset>}"
+          test -n "$cargo_version"
+          test "$want" = "$cargo_version"
+          if [ -n "$conf_version" ]; then test "$want" = "$conf_version"; fi
+
+      # One job creates the draft so the matrix builds below never race to. On a
+      # re-run of the whole workflow the existing draft for the tag is reused.
       - name: Create the draft release
         id: create
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "WorkLens $TAG" --notes "Draft. Review the artifacts, then publish."
-          id="$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate -q ".[] | select(.tag_name == \"$TAG\" and .draft) | .id" | head -n1)"
+          find_id() {
+            gh api "repos/$GITHUB_REPOSITORY/releases" --paginate -q ".[] | select(.tag_name == \"$TAG\" and .draft) | .id" | head -n1
+          }
+          id="$(find_id)"
+          if [ -z "$id" ]; then
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "WorkLens $TAG" --notes "Draft. Review the artifacts, then publish."
+            id="$(find_id)"
+          fi
           test -n "$id"
           echo "release_id=$id" >> "$GITHUB_OUTPUT"
 
@@ -151,6 +177,9 @@ jobs:
   smoke:
     name: smoke (${{ matrix.arch }})
     needs: bundle
+    # Run even when the other arch's bundle failed: a missing artifact then
+    # fails only its own leg, at the download step.
+    if: ${{ !cancelled() }}
     timeout-minutes: 20
     runs-on: ${{ matrix.os }}
     strategy:
@@ -193,7 +222,8 @@ jobs:
       # ubuntu:24.04 is the clean-system floor: the .deb must pull in what it needs.
       - name: .deb install and doctor in ubuntu:24.04
         run: |
-          docker run --rm -v "$PWD/bundles:/bundles:ro" ubuntu:24.04 bash -euxc '
+          docker run --rm -e DEBIAN_FRONTEND=noninteractive -e TZ=Etc/UTC \
+            -v "$PWD/bundles:/bundles:ro" ubuntu:24.04 bash -euxc '
             apt-get update
             apt-get install -y /bundles/*.deb
             worklens --version

@@ -28,6 +28,8 @@
   "bundle": {
     "active": true,
     "targets": ["appimage", "deb"],
+    "shortDescription": "Local work-activity recorder and end-of-day summary tool",
+    "longDescription": "WorkLens records what you work on during the day, keeping the data on your machine, and turns it into a timeline and an end-of-day summary you can review.",
     "externalBin": ["binaries/worklens"],
     "icon": [
       "icons/32x32.png",
