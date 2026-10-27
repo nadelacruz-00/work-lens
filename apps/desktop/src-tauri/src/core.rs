@@ -92,6 +92,11 @@ struct StopSlot {
 struct Helper {
     /// Live host connections and the browser each one reported.
     live: BTreeMap<u64, String>,
+    /// The live connections whose host is another version than the app.
+    outdated: BTreeSet<u64>,
+    /// A host of another protocol was refused since the last up-to-date
+    /// host connected.
+    rejected: bool,
     wrong_browser: BTreeSet<String>,
 }
 
@@ -422,11 +427,18 @@ impl AppCore {
         *lock(&self.started_at) = Some(at);
     }
 
-    /// A host connection said `hostHello`; whether any is live now.
+    /// A host connection said `hostHello` (`outdated`: another version than
+    /// the app); whether any is live now. An up-to-date host ends a
+    /// protocol refusal.
     #[cfg_attr(not(unix), allow(dead_code))]
-    pub(crate) fn helper_connected(&self, conn: u64, browser: String) -> bool {
+    pub(crate) fn helper_connected(&self, conn: u64, browser: String, outdated: bool) -> bool {
         let mut h = lock(&self.helper);
         h.live.insert(conn, browser);
+        if outdated {
+            h.outdated.insert(conn);
+        } else {
+            h.rejected = false;
+        }
         !h.live.is_empty()
     }
 
@@ -435,7 +447,23 @@ impl AppCore {
     pub(crate) fn helper_disconnected(&self, conn: u64) -> bool {
         let mut h = lock(&self.helper);
         h.live.remove(&conn);
+        h.outdated.remove(&conn);
         !h.live.is_empty()
+    }
+
+    /// A host of another protocol was refused.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn helper_rejected(&self) {
+        lock(&self.helper).rejected = true;
+    }
+
+    /// Whether "Browser helper outdated" holds: an outdated host is
+    /// connected, or a refused one has not been replaced by an up-to-date
+    /// host.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn helper_outdated(&self) -> bool {
+        let h = lock(&self.helper);
+        h.rejected || !h.outdated.is_empty()
     }
 
     /// Adds a wrong-browser profile name (at most [`MAX_WRONG_BROWSER`]);

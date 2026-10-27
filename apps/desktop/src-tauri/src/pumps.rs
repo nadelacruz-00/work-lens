@@ -163,19 +163,16 @@ async fn on_ipc_event(core: &AppCore, event: worklens_platform::ipc::IpcEvent) {
                 host_version = %host.host_version,
                 "browser host connected"
             );
-            if host.host_version == env!("CARGO_PKG_VERSION") {
-                core.notices.clear(Condition::HelperOutdated);
-            } else {
-                core.notices
-                    .set(Condition::HelperOutdated, NoticePayload::None);
-            }
-            let connected = core.helper_connected(conn, host.browser);
+            let outdated = host.host_version != env!("CARGO_PKG_VERSION");
+            let connected = core.helper_connected(conn, host.browser, outdated);
+            sync_helper_outdated(core);
             helper_changed(connected).await;
             emit_pairing(core).await;
         }
         IpcEvent::Disconnected { conn } => {
             tracing::info!(conn, "browser host disconnected");
             let connected = core.helper_disconnected(conn);
+            sync_helper_outdated(core);
             helper_changed(connected).await;
             emit_pairing(core).await;
         }
@@ -183,8 +180,8 @@ async fn on_ipc_event(core: &AppCore, event: worklens_platform::ipc::IpcEvent) {
             reason: RejectReason::Protocol { protocol, .. },
         } => {
             tracing::warn!(protocol, "browser host refused: other protocol");
-            core.notices
-                .set(Condition::HelperOutdated, NoticePayload::None);
+            core.helper_rejected();
+            sync_helper_outdated(core);
         }
         IpcEvent::ShowRequested => {
             tracing::info!("a second launch asked to show the window");
@@ -208,6 +205,17 @@ async fn on_ipc_event(core: &AppCore, event: worklens_platform::ipc::IpcEvent) {
                 Err(e) => core.session_error("browser message", &e).await,
             }
         }
+    }
+}
+
+/// `HelperOutdated` from the live connections (`AppCore::helper_outdated`).
+#[cfg(unix)]
+fn sync_helper_outdated(core: &AppCore) {
+    if core.helper_outdated() {
+        core.notices
+            .set(Condition::HelperOutdated, NoticePayload::None);
+    } else {
+        core.notices.clear(Condition::HelperOutdated);
     }
 }
 
@@ -717,7 +725,7 @@ pub(crate) mod tests {
         }
 
         #[tokio::test]
-        async fn stale_host_version_sets_helper_outdated_and_matching_hello_clears() {
+        async fn helper_outdated_follows_the_live_outdated_hosts() {
             let t = TestCore::build();
             let outdated = |t: &TestCore| {
                 t.sink
@@ -729,24 +737,61 @@ pub(crate) mod tests {
             };
             feed_ipc(&t, vec![connected_v(1, "firefox", "0.0.1")]).await;
             assert!(t.core.notices.is_active(Condition::HelperOutdated));
+            // An up-to-date host does not clear it while an outdated one is
+            // still connected.
+            feed_ipc(&t, vec![connected(2, "chrome")]).await;
+            assert!(t.core.notices.is_active(Condition::HelperOutdated));
+            // The outdated host leaves: nothing outdated is connected.
+            feed_ipc(&t, vec![IpcEvent::Disconnected { conn: 1 }]).await;
+            assert!(!t.core.notices.is_active(Condition::HelperOutdated));
+            assert_eq!(outdated(&t), vec![true, false]);
+            // Two outdated hosts: cleared only when both are gone.
             feed_ipc(
                 &t,
                 vec![
-                    connected_v(2, "chrome", "0.0.1"),
-                    IpcEvent::Rejected {
-                        reason: RejectReason::Protocol {
-                            protocol: 9,
-                            host_version: "9.0.0".into(),
-                            browser: "firefox".into(),
-                        },
-                    },
+                    connected_v(3, "firefox", "0.0.1"),
+                    connected_v(4, "zen", "0.0.2"),
+                    IpcEvent::Disconnected { conn: 3 },
                 ],
             )
             .await;
-            assert_eq!(outdated(&t), vec![true], "de-duplicated");
-            feed_ipc(&t, vec![connected(3, "firefox")]).await;
+            assert!(t.core.notices.is_active(Condition::HelperOutdated));
+            feed_ipc(&t, vec![IpcEvent::Disconnected { conn: 4 }]).await;
             assert!(!t.core.notices.is_active(Condition::HelperOutdated));
-            assert_eq!(outdated(&t), vec![true, false]);
+            assert_eq!(
+                outdated(&t),
+                vec![true, false, true, false],
+                "de-duplicated"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_host_of_another_protocol_is_outdated_until_a_current_one_connects() {
+            let t = TestCore::build();
+            feed_ipc(
+                &t,
+                vec![IpcEvent::Rejected {
+                    reason: RejectReason::Protocol {
+                        protocol: 9,
+                        host_version: "9.0.0".into(),
+                        browser: "firefox".into(),
+                    },
+                }],
+            )
+            .await;
+            assert!(t.core.notices.is_active(Condition::HelperOutdated));
+            // An outdated host coming and going does not end it.
+            feed_ipc(
+                &t,
+                vec![
+                    connected_v(1, "chrome", "0.0.1"),
+                    IpcEvent::Disconnected { conn: 1 },
+                ],
+            )
+            .await;
+            assert!(t.core.notices.is_active(Condition::HelperOutdated));
+            feed_ipc(&t, vec![connected(2, "firefox")]).await;
+            assert!(!t.core.notices.is_active(Condition::HelperOutdated));
         }
     }
 }
