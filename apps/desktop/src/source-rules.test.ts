@@ -11,10 +11,18 @@ const COLOUR_ALLOWED = new Set(["styles/theme.css", "styles/theme.pairs.json", "
 const j = (...p: string[]) => p.join("");
 
 // Hex colour: 6/8 digits anywhere a word does not precede the "#"; 3/4 digits
-// only when the value ends like a declaration or string (so CSS id selectors
-// followed by "{" or a combinator are not flagged).
+// only when the value ends like a declaration, a list item or a string (";",
+// ")", "}", a quote, "]", ",", "!important" or the line end), so CSS id
+// selectors followed by "{" or a combinator are not flagged. An SVG fragment
+// reference (`url(#id)`) is never a colour.
+const NOT_A_REF = "(?<![\\w&/])(?<!url\\(\\s*['\"]?)";
 export const HEX = new RegExp(
-  j("(?<![\\w&/])#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6})(?![\\w-])|", "(?<![\\w&/])#[0-9a-fA-F]{3,4}(?![\\w-])(?=\\s*(?:[;)}'\"`\\]]|$))"),
+  j(
+    NOT_A_REF,
+    "#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6})(?![\\w-])|",
+    NOT_A_REF,
+    "#[0-9a-fA-F]{3,4}(?![\\w-])(?=\\s*(?:[;)}'\"`\\],!]|$))",
+  ),
   "m",
 );
 export const COLOUR_FN = new RegExp(j("\\b(?:rg", "ba?|hs", "la?|hwb|oklch|oklab|lch|lab|color|color-mix)\\("), "i");
@@ -61,9 +69,20 @@ describe("the rules themselves", () => {
     "border: 1px solid #fff;",
     "bg-[#eb6200]",
     "fill: #12345678;",
+    "grad: #abc, white",
+    "color: #fff !important;",
   ])("flags a hex colour in %s", (s) => expect(HEX.test(s)).toBe(true));
 
-  it.each(["#root { margin: 0 }", "a #add { x: y }", "url(page.html#section)", "// issue #123 fixed", "#abcdefg"])(
+  it.each([
+    "#root { margin: 0 }",
+    "a #add { x: y }",
+    "url(page.html#section)",
+    "// issue #123 fixed",
+    "#abcdefg",
+    "fill: url(#face);",
+    'mask="url(#bead)"',
+    "clip-path: url( '#facade' );",
+  ])(
     "leaves %s alone",
     (s) => expect(HEX.test(s)).toBe(false),
   );

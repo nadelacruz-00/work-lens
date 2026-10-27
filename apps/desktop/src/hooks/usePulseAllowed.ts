@@ -2,8 +2,6 @@ import { useEffect, useState } from "react";
 import { subscribe } from "../ipc/bridge";
 import { useMediaQuery } from "./useMediaQuery";
 
-// Rust emits `window-hidden` with a bare bool payload.
-
 /** False while the page or the window (hidden to the tray) is hidden, or under
  *  reduced motion, so an all-day session does not keep the compositor busy. */
 export function usePulseAllowed(): boolean {
