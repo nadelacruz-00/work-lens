@@ -103,12 +103,18 @@ pub async fn get_setup(core: &AppCore, include_helper: bool) -> Result<SetupStat
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use worklens_core::events::browser::BrowserKind;
+    #[cfg(unix)]
     use worklens_core::pairing::{ExtensionMessage, PairingToken};
 
     use super::*;
-    use crate::testing::{T0, TestCore};
+    #[cfg(unix)]
+    use crate::testing::T0;
+    use crate::testing::TestCore;
 
+    // The helper stubs are shell scripts, so the CLI-backed tests are unix-only.
+    #[cfg(unix)]
     const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
     #[cfg(unix)]
