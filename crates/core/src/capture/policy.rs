@@ -708,9 +708,7 @@ async fn tick<H: CaptureHost>(
         }
         Err(e) => Err(e),
     };
-    if shot.is_ok() {
-        crate::telemetry::log_elapsed(crate::telemetry::SPAN_CAPTURE, started);
-    }
+    crate::telemetry::log_elapsed_ok(crate::telemetry::SPAN_CAPTURE, started, shot.is_ok());
     let Some(state) = shared.upgrade() else {
         tracing::debug!("frame dropped: the session ended during the capture");
         return false;

@@ -368,7 +368,7 @@ fn an_unopenable_log_dir_is_an_error_not_a_panic() {
 }
 
 #[test]
-fn a_timing_line_carries_only_the_span_and_elapsed_ms() {
+fn a_timing_line_carries_only_the_span_elapsed_ms_and_ok() {
     let (_dir, lines, _) = logs(|| {
         log_elapsed(SPAN_PASS2, std::time::Instant::now());
     });
@@ -383,5 +383,26 @@ fn a_timing_line_carries_only_the_span_and_elapsed_ms() {
             .is_some_and(|ms| ms >= 0.0)
     );
     let keys: Vec<_> = line["fields"].as_object().expect("fields").keys().collect();
-    assert_eq!(keys.len(), 3, "{keys:?}");
+    assert_eq!(line["fields"]["ok"], true);
+    assert_eq!(keys.len(), 4, "{keys:?}");
+}
+
+#[test]
+fn a_failed_timing_line_says_ok_false() {
+    let (_dir, lines, _) = logs(|| {
+        log_elapsed_ok(SPAN_CAPTURE, std::time::Instant::now(), false);
+    });
+    let line = lines
+        .iter()
+        .find(|l| l["fields"]["span"] == "capture")
+        .expect("the timing line");
+    assert_eq!(line["fields"]["ok"], false);
+    let mut keys: Vec<_> = line["fields"]
+        .as_object()
+        .expect("fields")
+        .keys()
+        .cloned()
+        .collect();
+    keys.sort();
+    assert_eq!(keys, ["elapsed_ms", "message", "ok", "span"]);
 }

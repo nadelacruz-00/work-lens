@@ -28,7 +28,7 @@ pub use logging::{
     KEEP_DAYS, LogGuard, default_log_dir, default_log_dir_from, flush_logs, init_default_logging,
     init_logging, is_log_name, open_logs, prune_logs,
 };
-pub use perf::{SPAN_BATCH_SEND, SPAN_CAPTURE, SPAN_PASS2, log_elapsed};
+pub use perf::{SPAN_BATCH_SEND, SPAN_CAPTURE, SPAN_PASS2, log_elapsed, log_elapsed_ok};
 pub use ring::{ErrorRecord, LastErrors, last_errors};
 
 #[cfg(test)]
