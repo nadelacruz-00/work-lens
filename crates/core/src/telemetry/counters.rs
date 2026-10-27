@@ -73,6 +73,8 @@ counters! {
     gate_timeout,
     /// The browser helper connected (the first connect included).
     helper_connects,
+    /// The GNOME extension link became paired (the first link included).
+    extension_relinks,
     /// Capture paused because the keystore was locked or absent.
     keystore_pauses,
 }

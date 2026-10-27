@@ -725,6 +725,9 @@ impl Shared {
 
     fn set_status(&self, status: LinkStatus, token: Option<Arc<Secret<String>>>) {
         let mut st = lock(&self.state);
+        if status == LinkStatus::Paired && st.status != LinkStatus::Paired {
+            worklens_core::telemetry::counters().extension_relinks.inc();
+        }
         st.status = status;
         st.token = token;
         st.transient = false;
@@ -1437,6 +1440,37 @@ mod tests {
         );
         assert_eq!(fake.count("GetInfo"), 2);
         assert_eq!(fake.count("Pair"), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn each_link_that_pairs_counts_one_extension_relink() {
+        use crate::testing::{FakeExtension, FakeOptions, PrivateBus};
+        use worklens_core::telemetry::counters;
+        let Some(bus) = PrivateBus::start() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let pair = dir.path().join("worklens/pair");
+        let _fake = FakeExtension::start(bus.address(), FakeOptions::new(&pair))
+            .await
+            .unwrap();
+        let before = counters().extension_relinks.get();
+        let p = GnomePlatform::connect(GnomeConfig::new(
+            pair,
+            BusTarget::Address(bus.address().to_owned()),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(p.status(), Paired);
+        let linked = counters().extension_relinks.get();
+        assert!(linked > before, "the first link counts");
+        p.shared.set_transient_failure();
+        p.shared.relink().await;
+        assert_eq!(p.status(), Paired);
+        assert!(
+            counters().extension_relinks.get() > linked,
+            "a relink counts"
+        );
     }
 
     #[test]

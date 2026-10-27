@@ -48,7 +48,7 @@ fn file_name_for(day: chrono::NaiveDate) -> String {
 }
 
 /// True for `worklens-YYYY-MM-DD.json` exactly.
-fn is_log_name(name: &str) -> bool {
+pub fn is_log_name(name: &str) -> bool {
     let Some(date) = name
         .strip_prefix(PREFIX)
         .and_then(|rest| rest.strip_suffix(SUFFIX))

@@ -526,11 +526,9 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let home = tempfile::tempdir().expect("tempdir");
         let data = data_dir(Some(home.path().as_os_str()), None).expect("data dir");
-        let logs = worklens_core::telemetry::default_log_dir_from(
-            Some(home.path().as_os_str()),
-            None,
-        )
-        .expect("log dir");
+        let logs =
+            worklens_core::telemetry::default_log_dir_from(Some(home.path().as_os_str()), None)
+                .expect("log dir");
         assert!(logs.starts_with(&data));
         let guard = worklens_core::telemetry::open_logs(&logs, 7).expect("open logs");
         drop(open_store(&data.join("worklens.db")).expect("store"));

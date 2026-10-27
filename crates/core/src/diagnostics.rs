@@ -1,7 +1,7 @@
 //! The diagnostics bundle: one zip a user can attach to a bug report.
 //!
 //! Entries (exactly these): `logs/<file>` for the newest seven
-//! `worklens-*.json` files of the log directory, `settings.json` (the app
+//! `worklens-YYYY-MM-DD.json` files of the log directory, `settings.json` (the app
 //! settings without the never-include phrases, which are user content: only
 //! `neverIncludeCount` is kept; no secret lives in settings, the API key is
 //! only in the keystore, or `{"unavailable": "<reason>"}` when they could not
@@ -35,7 +35,7 @@ pub enum DiagnosticsError {
     Zip(String),
 }
 
-/// The newest [`LOG_FILES`] `worklens-*.json` regular files of `dir`
+/// The newest [`LOG_FILES`] `worklens-YYYY-MM-DD.json` regular files of `dir`
 /// (the date in the name orders them), newest first. A missing directory
 /// yields none.
 pub fn recent_logs(dir: &Path) -> Vec<PathBuf> {
@@ -49,7 +49,7 @@ pub fn recent_logs(dir: &Path) -> Vec<PathBuf> {
         .filter(|p| {
             p.file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("worklens-") && n.ends_with(".json"))
+                .is_some_and(crate::telemetry::is_log_name)
         })
         .collect();
     files.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
@@ -172,6 +172,24 @@ mod tests {
         assert_eq!(names[0], "worklens-2026-10-09.json");
         assert_eq!(names[6], "worklens-2026-10-03.json");
         assert!(recent_logs(&dir.path().join("missing")).is_empty());
+    }
+
+    #[test]
+    fn names_that_only_look_like_logs_are_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        write_logs(dir.path(), &["2026-10-01"]);
+        for name in [
+            "worklens-notes.json",
+            "worklens-2026-13-01.json",
+            "worklens-2026-10-01-old.json",
+        ] {
+            std::fs::write(dir.path().join(name), "{}").unwrap();
+        }
+        let names: Vec<String> = recent_logs(dir.path())
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["worklens-2026-10-01.json"]);
     }
 
     #[test]

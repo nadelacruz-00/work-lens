@@ -25,7 +25,7 @@ pub use audit::{AuditEvent, audit};
 pub use counters::{Counter, Counters, CountersSnapshot, counters};
 pub use logging::{
     KEEP_DAYS, LogGuard, default_log_dir, default_log_dir_from, flush_logs, init_default_logging,
-    init_logging, open_logs, prune_logs,
+    init_logging, is_log_name, open_logs, prune_logs,
 };
 pub use ring::{ErrorRecord, LastErrors, last_errors};
 

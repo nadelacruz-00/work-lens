@@ -173,6 +173,7 @@ fn counters_snapshot_serialises_every_counter() {
         "gate_denied",
         "gate_timeout",
         "helper_connects",
+        "extension_relinks",
         "keystore_pauses",
     ] {
         assert!(v.get(key).is_some(), "{key}");
