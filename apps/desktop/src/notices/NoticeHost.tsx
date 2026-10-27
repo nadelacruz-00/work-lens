@@ -85,6 +85,8 @@ export function NoticeHost(props: {
   const [state, dispatch] = useReducer(noticeReducer, initialNoticeState);
   const nextId = useRef(1);
   const resolvers = useRef(new Map<number, (v: boolean) => void>());
+  // Who had focus when confirm() was called, recorded before `inert` can blur it.
+  const openers = useRef(new Map<number, HTMLElement | null>());
   const timers = useRef(new Set<ReturnType<typeof setTimeout>>());
 
   const toast = useCallback((text: string) => {
@@ -99,6 +101,8 @@ export function NoticeHost(props: {
 
   const confirm = useCallback((request: Omit<ModalRequest, "id">) => {
     const id = nextId.current++;
+    const active = document.activeElement;
+    openers.current.set(id, active instanceof HTMLElement && active !== document.body ? active : null);
     return new Promise<boolean>((resolve) => {
       resolvers.current.set(id, resolve);
       dispatch({ type: "modalOpen", request: { ...request, id } });
@@ -108,6 +112,7 @@ export function NoticeHost(props: {
   const closeModal = useCallback((id: number, result: boolean) => {
     resolvers.current.get(id)?.(result);
     resolvers.current.delete(id);
+    openers.current.delete(id);
     dispatch({ type: "modalClose", id });
   }, []);
 
@@ -168,8 +173,8 @@ export function NoticeHost(props: {
 
   return (
     <NoticeContext.Provider value={ctx}>
-      <div inert={modal !== undefined}>
-        <div role="status" aria-live="polite">
+      <div inert={modal !== undefined} className="flex h-screen flex-col">
+        <div role="status" aria-live="polite" className="order-2 shrink-0">
           {top && view && (
             <StatusBar id={top.id} view={view} onOpenSettings={onOpenSettings} onGoCosts={onGoCosts} />
           )}
@@ -191,7 +196,7 @@ export function NoticeHost(props: {
           </div>
         ))}
       </div>
-      {modal && <ModalView key={modal.id} request={modal} onClose={closeModal} />}
+      {modal && <ModalView key={modal.id} request={modal} opener={openers.current.get(modal.id) ?? null} onClose={closeModal} />}
     </NoticeContext.Provider>
   );
 }
@@ -237,18 +242,21 @@ function StatusBar(props: {
 
 const FOCUSABLE = "button, [href], input, select, textarea, [tabindex]:not([tabindex='-1'])";
 
-function ModalView(props: { request: ModalRequest; onClose: (id: number, result: boolean) => void }) {
-  const { request, onClose } = props;
+function ModalView(props: {
+  request: ModalRequest;
+  opener: HTMLElement | null;
+  onClose: (id: number, result: boolean) => void;
+}) {
+  const { request, opener, onClose } = props;
   const dialog = useRef<HTMLDivElement>(null);
   const cancel = useRef<HTMLButtonElement>(null);
   const titleId = `wl-modal-${request.id}`;
 
   // Return focus to whatever opened the modal when it closes.
   useEffect(() => {
-    const opener = document.activeElement as HTMLElement | null;
     cancel.current?.focus();
     return () => opener?.focus();
-  }, []);
+  }, [opener]);
 
   // Document-level so Esc and Tab work wherever focus is (e.g. on the body).
   const onClose_ = useRef(onClose);

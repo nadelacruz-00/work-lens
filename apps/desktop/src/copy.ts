@@ -10,6 +10,18 @@ export const copy = {
     migration: "Upgrade failed; database restored",
     couldNotStart: "WorkLens couldn't start: {reason}",
   },
+  shell: {
+    navLabel: "Views",
+    version: "WorkLens {version}",
+    views: { live: "Live Workspace", privacy: "Privacy", costs: "Costs", calendar: "Calendar" },
+    settings: { title: "Settings", close: "Close settings", placeholder: "These settings arrive in the next update." },
+    settingsSections: {
+      openrouter: "OpenRouter",
+      "browser-helper": "Browser helper",
+      capture: "Capture",
+      diagnostics: "Diagnostics",
+    },
+  },
   session: {
     linking: "Connecting extension…",
   },

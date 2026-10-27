@@ -325,6 +325,41 @@ describe("modal", () => {
     expect(document.activeElement).toBe(opener);
   });
 
+  it("returns focus to the element focused when confirm() was called, not when the dialog mounted", async () => {
+    bridge.handle("get_notices", () => ({ seq: 0, active: [] }));
+    function Probe() {
+      const { confirm } = useModal();
+      return (
+        <>
+          <button
+            onClick={() => {
+              void confirm({ title: "Sure?", confirmLabel: "Yes", cancelLabel: "No" });
+              // Applying `inert` blurs the active element in real browsers.
+              (document.activeElement as HTMLElement).blur();
+              screen.getByRole("link", { name: "elsewhere" }).focus();
+            }}
+          >
+            Ask
+          </button>
+          <a href="#y">elsewhere</a>
+        </>
+      );
+    }
+    render(
+      <NoticeHost>
+        <Probe />
+      </NoticeHost>,
+    );
+    await flush();
+    const ask = screen.getByRole("button", { name: "Ask" });
+    ask.focus();
+    fireEvent.click(ask);
+    await flush();
+    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+    await flush();
+    expect(document.activeElement).toBe(ask);
+  });
+
   it("Esc closes it even when focus is on the body", async () => {
     const onResult = vi.fn();
     await open(onResult);
