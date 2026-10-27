@@ -101,7 +101,7 @@ mod tests {
         tokio::spawn(run_disk_recheck(
             t.core.clone(),
             disk.clone(),
-            PathBuf::from("/fake"),
+            std::env::temp_dir().join("fake"),
         ));
         settle().await;
         map_frame_notice(&t.core, &FrameNotice::DiskFull).await;
@@ -147,7 +147,7 @@ mod tests {
         tokio::spawn(run_disk_recheck(
             t.core.clone(),
             disk.clone(),
-            PathBuf::from("/fake"),
+            std::env::temp_dir().join("fake"),
         ));
         settle().await;
         t.timer.advance_ms(30_000);

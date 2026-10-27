@@ -504,21 +504,28 @@ mod tests {
 
     #[test]
     fn data_dir_prefers_an_absolute_xdg_data_home() {
+        // Absolute on every OS (a Windows path needs a drive prefix).
+        let root = std::env::temp_dir();
+        let xdg = root.join("x").join("data");
+        let home = root.join("home").join("u");
+        assert!(xdg.is_absolute() && home.is_absolute());
         let os = |s: &'static str| Some(OsStr::new(s));
+        let home_data = home.join(".local").join("share").join("worklens");
         assert_eq!(
-            data_dir(os("/x/data"), os("/home/u")),
-            Some(PathBuf::from("/x/data/worklens"))
+            data_dir(Some(xdg.as_os_str()), Some(home.as_os_str())),
+            Some(xdg.join("worklens"))
         );
         assert_eq!(
-            data_dir(os(""), os("/home/u")),
-            Some(PathBuf::from("/home/u/.local/share/worklens"))
+            data_dir(os(""), Some(home.as_os_str())),
+            Some(home_data.clone())
         );
         assert_eq!(
-            data_dir(os("relative"), os("/home/u")),
-            Some(PathBuf::from("/home/u/.local/share/worklens"))
+            data_dir(os("relative"), Some(home.as_os_str())),
+            Some(home_data)
         );
         assert_eq!(data_dir(None, None), None);
         assert_eq!(data_dir(None, os("")), None);
+        assert_eq!(data_dir(None, os("relative")), None);
     }
 
     #[test]

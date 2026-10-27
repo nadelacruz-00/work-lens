@@ -177,7 +177,7 @@ mod tests {
         let disk = FakeDisk::with_free(10);
         t.core.install_disk_watch(DiskWatch {
             probe: disk.clone(),
-            dir: "/fake".into(),
+            dir: std::env::temp_dir().join("fake"),
         });
         crate::notices::map::map_frame_notice(
             &t.core,
@@ -289,7 +289,7 @@ mod tests {
         let t = Rig::new()
             .launch_with_disk(Some(DiskWatch {
                 probe: disk.clone(),
-                dir: "/fake".into(),
+                dir: std::env::temp_dir().join("fake"),
             }))
             .await;
         crate::notices::map::map_frame_notice(
