@@ -91,7 +91,7 @@ describe('idleThresholdMs', () => {
 
 describe('infoJson', () => {
     it('reports version-name and interface 1', () => {
-        assert.equal(infoJson('0.1.0'), '{"version":"0.1.0","interface":1}');
+        assert.equal(infoJson('0.1.0'), '{"version":"0.1.0","interface":2}');
     });
 });
 

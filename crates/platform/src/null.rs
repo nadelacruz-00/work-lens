@@ -110,6 +110,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn default_extension_settings_are_unsupported() {
+        let unsupported = CaptureError::Backend("unsupported".into());
+        assert_eq!(
+            NullPlatform.extension_settings().await,
+            Err(unsupported.clone())
+        );
+        assert_eq!(
+            NullPlatform
+                .set_extension_settings(&crate::ExtensionSettingsPatch::default())
+                .await,
+            Err(unsupported)
+        );
+    }
+
+    #[tokio::test]
     async fn set_tray_is_never_delivered_and_keystore_unavailable() {
         assert!(
             !NullPlatform.set_tray(&TrayState::Degraded).await,

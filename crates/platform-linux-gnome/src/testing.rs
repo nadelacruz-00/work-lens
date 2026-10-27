@@ -207,6 +207,10 @@ pub struct FakeOptions {
     pub allow_replacement: bool,
     /// Take the WorkLens name over from an owner that allows replacement.
     pub replace_existing: bool,
+    /// The extension's `hidden-apps` GSettings key at start.
+    pub hidden_apps: Vec<String>,
+    /// The extension's `idle-threshold-minutes` GSettings key at start.
+    pub idle_threshold_minutes: u32,
 }
 
 impl FakeOptions {
@@ -226,7 +230,7 @@ impl FakeOptions {
     pub fn new(pair_file: impl Into<PathBuf>) -> Self {
         Self {
             own_shell_name: true,
-            interface_version: 1,
+            interface_version: 2,
             pair_file: pair_file.into(),
             jpeg: b"\xff\xd8\xff\xe0fake-jpeg\xff\xd9".to_vec(),
             focused_window: Some(FAKE_FOCUSED_WINDOW),
@@ -237,6 +241,8 @@ impl FakeOptions {
             capture_delay: None,
             allow_replacement: false,
             replace_existing: false,
+            hidden_apps: Vec::new(),
+            idle_threshold_minutes: 5,
         }
     }
 }
@@ -480,6 +486,90 @@ impl FakeIface {
         Ok(st.pick_result.clone())
     }
 
+    /// lib/policy.js settingsDecision, then the GSettings mirror in `opts`.
+    async fn get_settings(
+        &self,
+        token: String,
+        #[zbus(header)] hdr: Header<'_>,
+    ) -> Result<String, FakeError> {
+        let sender = sender_of(&hdr);
+        let mut st = lock(&self.state);
+        st.calls.push(FakeCall {
+            method: "GetSettings",
+            sender: sender.clone(),
+        });
+        if !st.authorized(&sender, &token) {
+            return Err(FakeError::AccessDenied("caller is not paired".into()));
+        }
+        if let Some(f) = st.take_failure("GetSettings") {
+            return Err(f.error());
+        }
+        Ok(serde_json::json!({
+            "hiddenApps": st.opts.hidden_apps,
+            "idleThresholdMinutes": st.opts.idle_threshold_minutes,
+        })
+        .to_string())
+    }
+
+    /// Mirrors lib/policy.js settingsPatch: all or nothing, deduplicated,
+    /// the own app never stored, threshold 1..=30.
+    async fn set_settings(
+        &self,
+        token: String,
+        json: String,
+        #[zbus(header)] hdr: Header<'_>,
+    ) -> Result<bool, FakeError> {
+        let sender = sender_of(&hdr);
+        let mut st = lock(&self.state);
+        st.calls.push(FakeCall {
+            method: "SetSettings",
+            sender: sender.clone(),
+        });
+        if !st.authorized(&sender, &token) {
+            return Err(FakeError::AccessDenied("caller is not paired".into()));
+        }
+        if let Some(f) = st.take_failure("SetSettings") {
+            return Err(f.error());
+        }
+        let bad = |m: &str| FakeError::BadArgs(m.to_owned());
+        let patch: serde_json::Value =
+            serde_json::from_str(&json).map_err(|_| bad("settings patch is not valid JSON"))?;
+        let obj = patch
+            .as_object()
+            .ok_or_else(|| bad("settings patch must be an object"))?;
+        let mut hidden = None;
+        if let Some(v) = obj.get("hiddenApps") {
+            let arr = v
+                .as_array()
+                .ok_or_else(|| bad("hiddenApps must be an array of strings"))?;
+            let mut list: Vec<String> = Vec::new();
+            for item in arr {
+                let s = item
+                    .as_str()
+                    .ok_or_else(|| bad("hiddenApps must be an array of strings"))?;
+                if !s.is_empty() && s != "com.nadelacruz.worklens" && !list.iter().any(|x| x == s) {
+                    list.push(s.to_owned());
+                }
+            }
+            hidden = Some(list);
+        }
+        let mut minutes = None;
+        if let Some(v) = obj.get("idleThresholdMinutes") {
+            let n = v
+                .as_u64()
+                .filter(|n| (1..=30).contains(n))
+                .ok_or_else(|| bad("idleThresholdMinutes must be an integer 1..30"))?;
+            minutes = Some(n as u32);
+        }
+        if let Some(list) = hidden {
+            st.opts.hidden_apps = list;
+        }
+        if let Some(n) = minutes {
+            st.opts.idle_threshold_minutes = n;
+        }
+        Ok(true)
+    }
+
     async fn set_status(
         &self,
         token: String,
@@ -677,7 +767,7 @@ impl FakeExtension {
     }
 
     /// Fails the next call of `method` (`"Pair"`, `"GetInfo"`,
-    /// `"CaptureFocused"`, `"CaptureWindow"` or `"PickWindow"`).
+    /// `"CaptureFocused"`, `"CaptureWindow"`, `"PickWindow"`, `"GetSettings"` or `"SetSettings"`).
     pub fn fail_next(&self, method: &'static str, failure: FakeFailure) {
         lock(&self.state).failures.push_back((method, failure));
     }
@@ -685,6 +775,12 @@ impl FakeExtension {
     /// Holds every later `Pair` reply this long (`None`: reply at once).
     pub fn set_pair_delay(&self, delay: Option<Duration>) {
         lock(&self.state).opts.pair_delay = delay;
+    }
+
+    /// The fake's GSettings mirror: `(hidden-apps, idle-threshold-minutes)`.
+    pub fn settings(&self) -> (Vec<String>, u32) {
+        let st = lock(&self.state);
+        (st.opts.hidden_apps.clone(), st.opts.idle_threshold_minutes)
     }
 
     /// What `PickWindow` returns.

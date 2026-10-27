@@ -87,7 +87,7 @@ async function main(address) {
         info: () => {
             if (mode === 'throw')
                 throw new Error('boom');
-            return '{"version":"0.1.0","interface":1}';
+            return '{"version":"0.1.0","interface":2}';
         },
         captureFocused: async (sender, token, includeCursor, scale, quality) => {
             calls.push(['capture', sender, token, includeCursor, scale, quality]);
@@ -122,6 +122,15 @@ async function main(address) {
             if (mode === 'throw')
                 throw new Error('boom');
             return state === 'idle' ? {ok: true} : {ok: false, error: 'BadArgs', message: 'state'};
+        },
+        getSettings: (sender, token) => pairing.isAuthorized(token, sender)
+            ? {ok: true, value: '{"hiddenApps":["firefox"],"idleThresholdMinutes":5}'}
+            : {ok: false, error: 'AccessDenied', message: 'nope'},
+        setSettings: (sender, token, json) => {
+            calls.push(['setSettings', sender, token, json]);
+            if (!pairing.isAuthorized(token, sender))
+                return {ok: false, error: 'AccessDenied', message: 'nope'};
+            return json === '{}' ? {ok: true, value: true} : {ok: false, error: 'BadArgs', message: 'bad'};
         },
         nameVanished: name => {
             vanished.push(name);
@@ -164,7 +173,17 @@ async function main(address) {
     check('a failed Pair keeps the binding', pairing.signalDestination() === clientName);
 
     const [info] = (await busCall(client, 'GetInfo', null, '(s)')).deepUnpack();
-    check('GetInfo returns the JSON', info === '{"version":"0.1.0","interface":1}');
+    check('GetInfo returns the JSON', info === '{"version":"0.1.0","interface":2}');
+
+    const [settingsJson] = (await busCall(client, 'GetSettings', new GLib.Variant('(s)', ['good']), '(s)')).deepUnpack();
+    check('GetSettings returns the JSON string', settingsJson === '{"hiddenApps":["firefox"],"idleThresholdMinutes":5}',
+        settingsJson);
+    const [setOk] = (await busCall(client, 'SetSettings', new GLib.Variant('(ss)', ['good', '{}']), '(b)')).deepUnpack();
+    check('SetSettings returns the handler boolean', setOk === true);
+    const setBad = await remoteError(busCall(client, 'SetSettings', new GLib.Variant('(ss)', ['good', 'x']), '(b)'));
+    check('SetSettings maps a BadArgs result', setBad === `${ERR}BadArgs`, String(setBad));
+    const getDenied = await remoteError(busCall(other, 'GetSettings', new GLib.Variant('(s)', ['good']), '(s)'));
+    check('unpaired caller gets AccessDenied from GetSettings', getDenied === `${ERR}AccessDenied`, String(getDenied));
 
     const reply = await busCall(client, 'CaptureFocused', new GLib.Variant('(sbuu)', ['good', true, 60, 70]), '(ay)');
     const bytes = reply.get_child_value(0).get_data_as_bytes().toArray();

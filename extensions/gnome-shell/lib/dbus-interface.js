@@ -34,6 +34,15 @@ export const INTERFACE_XML = `<node>
       <arg type="s" direction="in" name="state"/>
       <arg type="s" direction="in" name="label"/>
     </method>
+    <method name="GetSettings">
+      <arg type="s" direction="in" name="token"/>
+      <arg type="s" direction="out" name="json"/>
+    </method>
+    <method name="SetSettings">
+      <arg type="s" direction="in" name="token"/>
+      <arg type="s" direction="in" name="json"/>
+      <arg type="b" direction="out" name="ok"/>
+    </method>
     <signal name="FocusChanged"><arg type="s" name="json"/></signal>
     <signal name="Locked"/>
     <signal name="Unlocked"/>

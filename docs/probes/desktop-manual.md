@@ -311,3 +311,4 @@ WorkLens commit (git rev-parse --short HEAD):
 | 11 | Extension enable: panel icon recording (and paused) again, not idle |  | n/a |  |
 | 11 | "Open OpenRouter" opens the credits page |  | n/a |  |
 | 11 | kill -9 then relaunch: "Frames from HH:MM–HH:MM were lost" |  | n/a |  |
+| 5 | Reinstall the extension zip (`extensions/gnome-shell/pack.sh`), log out and in; the Privacy view lists hidden apps and the idle threshold changes take effect live |  | n/a |  |

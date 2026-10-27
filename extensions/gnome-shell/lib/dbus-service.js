@@ -20,6 +20,8 @@ import {BUS_NAME, OBJECT_PATH, INTERFACE_NAME, dbusErrorName, failureError} from
  * @property {(sender, token, windowId, includeCursor, scale, quality) => Promise<object>} captureWindow
  * @property {(sender, token) => Promise<object>} pickWindow
  * @property {(sender, token, state, label) => object} setStatus
+ * @property {(sender, token) => object} getSettings
+ * @property {(sender, token, json) => object} setSettings
  * @property {(uniqueName: string) => void} nameVanished
  */
 export class WorkLensService {
@@ -68,6 +70,13 @@ export class WorkLensService {
             SetStatusAsync([token, state, label], invocation) {
                 return run(invocation, 'SetStatus', null,
                     () => h.setStatus(invocation.get_sender(), token, state, label));
+            },
+            GetSettingsAsync([token], invocation) {
+                return run(invocation, 'GetSettings', '(s)', () => h.getSettings(invocation.get_sender(), token));
+            },
+            SetSettingsAsync([token, json], invocation) {
+                return run(invocation, 'SetSettings', '(b)',
+                    () => h.setSettings(invocation.get_sender(), token, json));
             },
         };
 

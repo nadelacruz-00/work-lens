@@ -19,8 +19,9 @@ use worklens_core::settings::AppSettings;
 use worklens_core::store::Store;
 use worklens_core::time::{FakeClock, FakeTimer, Millis};
 use worklens_platform::{
-    BoxStream, Capabilities, CaptureError, CaptureRequest, CapturedFrame, Keystore, KeystoreError,
-    MemoryKeystore, Platform, PlatformEvent, SecretItem, TrayAction, TrayState,
+    BoxStream, Capabilities, CaptureError, CaptureRequest, CapturedFrame, ExtensionSettings,
+    ExtensionSettingsPatch, Keystore, KeystoreError, MemoryKeystore, Platform, PlatformEvent,
+    SecretItem, TrayAction, TrayState,
 };
 
 use crate::core::{AppCore, CoreParts, HostLink};
@@ -144,6 +145,9 @@ pub struct FakePlatform {
     picks: Mutex<VecDeque<Result<String, CaptureError>>>,
     tray_hangs: AtomicBool,
     tray_refuses: AtomicBool,
+    ext_settings: Mutex<ExtensionSettings>,
+    settings_patches: Mutex<Vec<ExtensionSettingsPatch>>,
+    settings_error: Mutex<Option<CaptureError>>,
 }
 
 impl Default for FakePlatform {
@@ -174,6 +178,12 @@ impl FakePlatform {
             picks: Mutex::default(),
             tray_hangs: AtomicBool::new(false),
             tray_refuses: AtomicBool::new(false),
+            ext_settings: Mutex::new(ExtensionSettings {
+                hidden_apps: Vec::new(),
+                idle_threshold_minutes: 5,
+            }),
+            settings_patches: Mutex::default(),
+            settings_error: Mutex::new(None),
         }
     }
 
@@ -213,6 +223,24 @@ impl FakePlatform {
     /// delivered (the extension gone or unpaired).
     pub fn set_tray_refuses(&self, refuses: bool) {
         self.tray_refuses.store(refuses, Ordering::SeqCst);
+    }
+    /// The in-memory extension settings (what the extension's GSettings
+    /// would hold).
+    pub fn extension_settings_now(&self) -> ExtensionSettings {
+        lock(&self.ext_settings).clone()
+    }
+    /// Replaces the in-memory extension settings.
+    pub fn set_extension_settings_now(&self, s: ExtensionSettings) {
+        *lock(&self.ext_settings) = s;
+    }
+    /// Every `set_extension_settings` patch, in call order.
+    pub fn settings_patches(&self) -> Vec<ExtensionSettingsPatch> {
+        lock(&self.settings_patches).clone()
+    }
+    /// While set, `extension_settings` and `set_extension_settings` fail
+    /// with this error (a patch is still recorded, never applied).
+    pub fn set_settings_error(&self, e: Option<CaptureError>) {
+        *lock(&self.settings_error) = e;
     }
     pub fn relink_count(&self) -> usize {
         self.relinks.load(Ordering::SeqCst)
@@ -280,6 +308,47 @@ impl Platform for FakePlatform {
     fn relink(&self) -> BoxFuture<'_, ()> {
         self.relinks.fetch_add(1, Ordering::SeqCst);
         Box::pin(async {})
+    }
+    fn extension_settings(&self) -> BoxFuture<'_, Result<ExtensionSettings, CaptureError>> {
+        let result = match lock(&self.settings_error).clone() {
+            Some(e) => Err(e),
+            None => Ok(lock(&self.ext_settings).clone()),
+        };
+        Box::pin(async move { result })
+    }
+    fn set_extension_settings<'a>(
+        &'a self,
+        patch: &'a ExtensionSettingsPatch,
+    ) -> BoxFuture<'a, Result<(), CaptureError>> {
+        lock(&self.settings_patches).push(patch.clone());
+        let result = match lock(&self.settings_error).clone() {
+            Some(e) => Err(e),
+            None if patch
+                .idle_threshold_minutes
+                .is_some_and(|m| !(1..=30).contains(&m)) =>
+            {
+                // All or nothing, like the extension.
+                Err(CaptureError::BadArgs("idleThresholdMinutes".into()))
+            }
+            None => {
+                let mut cur = lock(&self.ext_settings);
+                // Same rules as the extension: deduplicated, own app never stored.
+                if let Some(apps) = &patch.hidden_apps {
+                    let mut list: Vec<String> = Vec::new();
+                    for a in apps {
+                        if !a.is_empty() && a != "com.nadelacruz.worklens" && !list.contains(a) {
+                            list.push(a.clone());
+                        }
+                    }
+                    cur.hidden_apps = list;
+                }
+                if let Some(m) = patch.idle_threshold_minutes {
+                    cur.idle_threshold_minutes = m;
+                }
+                Ok(())
+            }
+        };
+        Box::pin(async move { result })
     }
 }
 
@@ -760,5 +829,43 @@ pub async fn record_one_frame_and_exit(path: &std::path::Path, fake: &Arc<FakePl
     match t.core.session.shutdown().await {
         Ok(1) => {}
         other => panic!("one frame spilled at exit, got {other:?}"),
+    }
+}
+
+#[cfg(test)]
+mod fake_settings_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn fake_platform_settings_round_trip_and_reject_atomically() {
+        let p = FakePlatform::new();
+        assert_eq!(
+            p.extension_settings().await.unwrap().idle_threshold_minutes,
+            5
+        );
+        p.set_extension_settings(&ExtensionSettingsPatch {
+            hidden_apps: Some(vec![
+                "a".into(),
+                "a".into(),
+                "com.nadelacruz.worklens".into(),
+            ]),
+            idle_threshold_minutes: Some(9),
+        })
+        .await
+        .unwrap();
+        let got = p.extension_settings().await.unwrap();
+        assert_eq!(
+            (got.hidden_apps, got.idle_threshold_minutes),
+            (vec!["a".to_owned()], 9)
+        );
+        let bad = p
+            .set_extension_settings(&ExtensionSettingsPatch {
+                hidden_apps: Some(vec!["b".into()]),
+                idle_threshold_minutes: Some(0),
+            })
+            .await;
+        assert!(matches!(bad, Err(CaptureError::BadArgs(_))));
+        assert_eq!(p.extension_settings_now().hidden_apps, ["a"]);
+        assert_eq!(p.settings_patches().len(), 2);
     }
 }

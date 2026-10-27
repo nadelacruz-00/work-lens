@@ -7,7 +7,7 @@ export const MENU_ACTIONS = ['pause_resume', 'stop_summarize', 'open', 'quit'];
 export const BUS_NAME = 'org.gnome.Shell.Extensions.WorkLens';
 export const OBJECT_PATH = '/org/gnome/Shell/Extensions/WorkLens';
 export const INTERFACE_NAME = 'org.gnome.Shell.Extensions.WorkLens';
-export const INTERFACE_VERSION = 1;
+export const INTERFACE_VERSION = 2;
 
 export const SCALE_MIN = 10;
 export const SCALE_MAX = 100;
@@ -15,6 +15,9 @@ export const QUALITY_MIN = 30;
 export const QUALITY_MAX = 95;
 
 export const PICK_TIMEOUT_SECONDS = 30;
+
+export const IDLE_MINUTES_MIN = 1;
+export const IDLE_MINUTES_MAX = 30;
 
 /** Panel state before the app has called SetStatus (or after it left the bus). */
 export const DEFAULT_STATUS = Object.freeze({state: 'idle', label: 'WorkLens is not running'});
@@ -187,6 +190,49 @@ export function addHiddenApp(hiddenApps, wmClass) {
     return {list, changed: true};
 }
 
+/** GetSettings / SetSettings gate: only the paired caller may read or change settings. */
+export function settingsDecision({authorized}) {
+    if (!authorized)
+        return {ok: false, error: 'AccessDenied', message: 'caller is not paired'};
+    return {ok: true};
+}
+
+/**
+ * Validates a SetSettings patch (`{"hiddenApps"?: string[],
+ * "idleThresholdMinutes"?: integer 1..30}`). All or nothing: any bad field
+ * rejects the whole patch. hiddenApps is deduplicated in first-seen order,
+ * entries pickCandidate rejects (empty, the own app) are dropped, so the own
+ * app is never stored. Fields absent from the patch are absent from the result.
+ * `current` is the stored state; it is not changed.
+ *
+ * @returns {{ok: true, hiddenApps?: string[], idleThresholdMinutes?: number}|{ok: false, error: 'BadArgs', message: string}}
+ */
+export function settingsPatch(_current, patchJson) {
+    const bad = message => ({ok: false, error: 'BadArgs', message});
+    let patch;
+    try {
+        patch = JSON.parse(patchJson);
+    } catch (_e) {
+        return bad('settings patch is not valid JSON');
+    }
+    if (patch === null || typeof patch !== 'object' || Array.isArray(patch))
+        return bad('settings patch must be an object');
+    const result = {ok: true};
+    if ('hiddenApps' in patch) {
+        const apps = patch.hiddenApps;
+        if (!Array.isArray(apps) || !apps.every(a => typeof a === 'string'))
+            return bad('hiddenApps must be an array of strings');
+        result.hiddenApps = [...new Set(apps)].filter(a => pickCandidate(a) !== null);
+    }
+    if ('idleThresholdMinutes' in patch) {
+        const n = patch.idleThresholdMinutes;
+        if (!Number.isInteger(n) || n < IDLE_MINUTES_MIN || n > IDLE_MINUTES_MAX)
+            return bad(`idleThresholdMinutes must be an integer ${IDLE_MINUTES_MIN}..${IDLE_MINUTES_MAX}`);
+        result.idleThresholdMinutes = n;
+    }
+    return result;
+}
+
 /**
  * CaptureFocused when grabbing or encoding the frame failed (a GNOME API or
  * encoder error), as opposed to NoCapture, which is a policy refusal.
@@ -200,6 +246,8 @@ const HANDLER_FAILURE = {
     Pair: 'AccessDenied',
     SetStatus: 'BadArgs',
     GetInfo: 'BadArgs',
+    GetSettings: 'Failed',
+    SetSettings: 'Failed',
 };
 
 /**
@@ -214,7 +262,7 @@ const HANDLER_FAILURE = {
  * - BadArgs: invalid arguments, or a reply that could not be packed.
  * - Timeout: PickWindow ended without a pick.
  * - Failed: capture, encode or GNOME API failure in CaptureFocused,
- *   CaptureWindow or PickWindow (the handler threw); the app treats it as a
+ *   CaptureWindow, PickWindow, GetSettings or SetSettings (the handler threw); the app treats it as a
  *   backend error.
  */
 export function failureError(method, phase) {
