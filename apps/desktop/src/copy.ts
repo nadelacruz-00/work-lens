@@ -14,9 +14,42 @@ export const copy = {
     linking: "Connecting extension…",
   },
   notices: {
-    // `{from}` and `{to}` are local HH:MM; the dash is an en dash.
-    framesLost: "Frames from {from}\u2013{to} were lost; your events were kept",
-    dismiss: "Dismiss",
+    // One entry per notice condition (notices/conditions.ts). `{need}`, `{count}`,
+    // `{from}` and `{to}` are filled in; the dash is an en dash.
+    conditions: {
+      picking: "Pick a window on screen\u2026",
+      keystore_locked: "Keystore locked; capture paused",
+      disk_full: "Disk full; capture paused",
+      extension: {
+        gone: "Extension not running",
+        not_paired: "Pairing failed; reinstall extension",
+        too_old: "Update the WorkLens extension (need interface {need})",
+        unsupported: "Degraded: no window hook. Install the WorkLens extension",
+      },
+      helper_outdated: "Browser helper outdated",
+      api_key: {
+        missing: "API key missing \u00b7 capture paused",
+        rejected: "API key rejected \u00b7 capture paused",
+      },
+      credits_exhausted: "OpenRouter credits exhausted \u00b7 capture paused",
+      spending_cap: "Spending cap reached \u00b7 recording paused",
+      frames_waiting: { one: "1 frame waiting encrypted", other: "{count} frames waiting encrypted" },
+      capture_cap: "Capture cap reached",
+      frames_lost: {
+        crash: "Frames from {from}\u2013{to} were lost; your events were kept",
+        encryption: "Frames from {from} lost (encryption error)",
+      },
+    },
+    actions: {
+      retry: "Retry",
+      repair: "Re-pair",
+      openSettings: "Open Settings",
+      openOpenRouter: "Open OpenRouter",
+      raiseCap: "Raise cap",
+      dismiss: "Dismiss",
+    },
+    regionLabel: "Notifications",
+    modalCancelFallback: "Cancel",
   },
   // `CommandError.message` by `code` (error.rs `MESSAGES`).
   commandErrors: {

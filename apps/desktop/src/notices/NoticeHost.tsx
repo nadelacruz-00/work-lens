@@ -1,0 +1,284 @@
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useReducer,
+  useRef,
+  type KeyboardEvent,
+  type ReactNode,
+} from "react";
+import { PillButton } from "../components/primitives/PillButton";
+import { copy } from "../copy";
+import { subscribe } from "../ipc/bridge";
+import { dismissNotice, getNotices, noticeAction, openLink } from "../ipc/commands";
+import type { CommandError, ConditionId, LinkId, NoticeChange } from "../ipc/types";
+import { conditionView, type ConditionAction } from "./conditions";
+import { initialNoticeState, noticeReducer, topCondition, type ModalRequest } from "./reducer";
+
+const TOAST_MS = 4000;
+
+interface Notices {
+  toast(text: string): void;
+  confirm(request: Omit<ModalRequest, "id">): Promise<boolean>;
+}
+const NoticeContext = createContext<Notices | null>(null);
+
+function useNotices(): Notices {
+  const ctx = useContext(NoticeContext);
+  if (!ctx) throw new Error("useToast, useModal and useCommand need a NoticeHost");
+  return ctx;
+}
+
+export function useToast(): { push(text: string): void } {
+  const { toast } = useNotices();
+  return useMemo(() => ({ push: toast }), [toast]);
+}
+
+export function useModal(): { confirm(request: Omit<ModalRequest, "id">): Promise<boolean> } {
+  const { confirm } = useNotices();
+  return useMemo(() => ({ confirm }), [confirm]);
+}
+
+/**
+ * Section 2's catch-all: a rejected command toasts "{message} ({code})".
+ * `invalid_transition` is ignored (the UI already disables it); `validation`
+ * is rethrown for the field to show inline.
+ */
+export function useCommand(): <T>(p: Promise<T>) => Promise<T | undefined> {
+  const { toast } = useNotices();
+  return useCallback(
+    async <T,>(p: Promise<T>): Promise<T | undefined> => {
+      try {
+        return await p;
+      } catch (e) {
+        const err = (e ?? {}) as Partial<CommandError>;
+        if (err.code === "invalid_transition") return undefined;
+        if (err.code === "validation") throw e;
+        const code = err.code ?? "internal";
+        toast(`${err.message ?? copy.commandErrors.internal} (${code})`);
+        return undefined;
+      }
+    },
+    [toast],
+  );
+}
+
+export function NoticeHost(props: {
+  children: ReactNode;
+  /** Shell navigation for the bar's "Open Settings" action; `target` is the section. */
+  onOpenSettings?: (target: string) => void;
+  /** Shell navigation for the bar's "Raise cap" action. */
+  onGoCosts?: () => void;
+}) {
+  const { children, onOpenSettings, onGoCosts } = props;
+  const [state, dispatch] = useReducer(noticeReducer, initialNoticeState);
+  const nextId = useRef(1);
+  const resolvers = useRef(new Map<number, (v: boolean) => void>());
+  const timers = useRef(new Set<ReturnType<typeof setTimeout>>());
+
+  const toast = useCallback((text: string) => {
+    const id = nextId.current++;
+    dispatch({ type: "toast", id, text });
+    const t = setTimeout(() => {
+      timers.current.delete(t);
+      dispatch({ type: "toastExpired", id });
+    }, TOAST_MS);
+    timers.current.add(t);
+  }, []);
+
+  const confirm = useCallback((request: Omit<ModalRequest, "id">) => {
+    const id = nextId.current++;
+    return new Promise<boolean>((resolve) => {
+      resolvers.current.set(id, resolve);
+      dispatch({ type: "modalOpen", request: { ...request, id } });
+    });
+  }, []);
+
+  const closeModal = useCallback((id: number, result: boolean) => {
+    resolvers.current.get(id)?.(result);
+    resolvers.current.delete(id);
+    dispatch({ type: "modalClose", id });
+  }, []);
+
+  // Subscribe first, then ask for the snapshot (R16); the reducer converges.
+  useEffect(() => {
+    let active = true;
+    const unlisten: (() => void)[] = [];
+    void (async () => {
+      try {
+        const un1 = await subscribe<NoticeChange>("notice", (change) => {
+          if (active) dispatch({ type: "notice", change });
+        });
+        const un2 = await subscribe<string>("toast", (text) => {
+          if (active) toast(text);
+        });
+        unlisten.push(un1, un2);
+        if (!active) return;
+        const snapshot = await getNotices();
+        if (active) dispatch({ type: "snapshot", snapshot });
+      } catch {
+        // The next event brings the state.
+      }
+    })();
+    return () => {
+      active = false;
+      for (const un of unlisten) un();
+    };
+  }, [toast]);
+
+  useEffect(() => {
+    const pending = timers.current;
+    const waiting = resolvers.current;
+    return () => {
+      for (const t of pending) clearTimeout(t);
+      pending.clear();
+      for (const resolve of waiting.values()) resolve(false);
+      waiting.clear();
+    };
+  }, []);
+
+  const ctx = useMemo(() => ({ toast, confirm }), [toast, confirm]);
+  const top = topCondition(state);
+  const view = top ? conditionView(top.id, top.payload) : null;
+  const modal = state.modals[0];
+
+  return (
+    <NoticeContext.Provider value={ctx}>
+      <div role="status" aria-live="polite">
+        {top && view && (
+          <StatusBar id={top.id} view={view} onOpenSettings={onOpenSettings} onGoCosts={onGoCosts} />
+        )}
+      </div>
+      {children}
+      <div
+        role="region"
+        aria-label={copy.notices.regionLabel}
+        aria-live="polite"
+        className="pointer-events-none fixed bottom-6 left-6 z-40 flex flex-col gap-2"
+      >
+        {state.toasts.map((t) => (
+          <div
+            key={t.id}
+            className="wl-toast-in pointer-events-auto rounded-input border border-hairline bg-surface px-4 py-3 text-sm text-text shadow-float"
+          >
+            {t.text}
+          </div>
+        ))}
+      </div>
+      {modal && <ModalView key={modal.id} request={modal} onClose={closeModal} />}
+    </NoticeContext.Provider>
+  );
+}
+
+function StatusBar(props: {
+  id: ConditionId;
+  view: ReturnType<typeof conditionView>;
+  onOpenSettings: ((target: string) => void) | undefined;
+  onGoCosts: (() => void) | undefined;
+}) {
+  const { id, view, onOpenSettings, onGoCosts } = props;
+  const command = useCommand();
+  const tone = view.tone === "coral" ? "border-coral bg-coral-surface" : "border-marigold bg-marigold-surface";
+
+  const run = (action: ConditionAction) => {
+    switch (action.run) {
+      case "notice_action":
+        return void command(noticeAction(id));
+      case "dismiss":
+        return void command(dismissNotice(id));
+      case "open_link":
+        return void command(openLink(action.target as LinkId));
+      case "open_settings":
+        return onOpenSettings?.(action.target ?? "");
+      case "go_costs":
+        return onGoCosts?.();
+    }
+  };
+
+  return (
+    <div className={`wl-fade flex w-full items-center gap-4 border-l-4 px-5 py-2 text-sm text-text ${tone}`}>
+      <span className="flex-1">{view.text}</span>
+      {view.action && (
+        <PillButton variant="secondary" className="h-8 px-4" onClick={() => run(view.action!)}>
+          {view.action.label}
+        </PillButton>
+      )}
+    </div>
+  );
+}
+
+const FOCUSABLE = "button, [href], input, select, textarea, [tabindex]:not([tabindex='-1'])";
+
+function ModalView(props: { request: ModalRequest; onClose: (id: number, result: boolean) => void }) {
+  const { request, onClose } = props;
+  const dialog = useRef<HTMLDivElement>(null);
+  const cancel = useRef<HTMLButtonElement>(null);
+  const titleId = `wl-modal-${request.id}`;
+
+  // Return focus to whatever opened the modal when it closes.
+  useEffect(() => {
+    const opener = document.activeElement as HTMLElement | null;
+    cancel.current?.focus();
+    return () => opener?.focus();
+  }, []);
+
+  const onKeyDown = (e: KeyboardEvent) => {
+    if (e.key === "Escape") {
+      e.stopPropagation();
+      onClose(request.id, false);
+      return;
+    }
+    if (e.key !== "Tab") return;
+    const items = [...(dialog.current?.querySelectorAll<HTMLElement>(FOCUSABLE) ?? [])];
+    const first = items[0];
+    const last = items[items.length - 1];
+    if (!first || !last) return;
+    const at = document.activeElement;
+    if (e.shiftKey && (at === first || !dialog.current?.contains(at))) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && (at === last || !dialog.current?.contains(at))) {
+      e.preventDefault();
+      first.focus();
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-text/30">
+      <div
+        ref={dialog}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        onKeyDown={onKeyDown}
+        className="wl-fade w-[min(28rem,calc(100vw-2rem))] rounded-surface border border-hairline bg-surface p-5 shadow-float"
+      >
+        <h2 id={titleId} className="font-serif text-xl text-text">
+          {request.title}
+        </h2>
+        {request.body && <p className="mt-2 text-sm text-muted">{request.body}</p>}
+        <div className="mt-5 flex justify-end gap-3">
+          <button
+            ref={cancel}
+            type="button"
+            className="wl-focus h-10 rounded-full border border-text px-5 text-sm font-semibold text-text"
+            onClick={() => onClose(request.id, false)}
+          >
+            {request.cancelLabel}
+          </button>
+          <button
+            type="button"
+            className={`wl-focus h-10 rounded-full border border-transparent px-5 text-sm font-semibold text-text ${
+              request.tone === "coral" ? "bg-coral-surface border-coral" : "bg-accent"
+            }`}
+            onClick={() => onClose(request.id, true)}
+          >
+            {request.confirmLabel}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -285,9 +285,9 @@ mod tests {
         let copy = include_str!("../../../src/copy.ts");
         let template = copy
             .lines()
-            .find_map(|l| l.trim().strip_prefix("framesLost: \""))
+            .find_map(|l| l.trim().strip_prefix("crash: \""))
             .and_then(|l| l.strip_suffix("\","))
-            .expect("copy.ts has notices.framesLost");
+            .expect("copy.ts has notices.conditions.frames_lost.crash");
         let rendered = template
             .replace("\\u2013", "\u{2013}")
             .replace("{from}", "10:12")
