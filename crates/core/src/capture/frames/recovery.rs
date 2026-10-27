@@ -177,12 +177,14 @@ impl FrameStore {
     }
 
     /// Purges one batch's spilled frames now (the user's Discard on that
-    /// batch); other batches' frames stay. Idempotent. Returns the frames
-    /// purged.
+    /// batch); other batches' frames stay. A batch whose send is in flight
+    /// (`sending`, a Retry) keeps its frames: a failed send must still find
+    /// them to spill again. Idempotent. Returns the frames actually purged.
     pub fn discard_batch(&mut self, store: &Store, batch_id: i64) -> Result<usize, StoreError> {
         let n = store.conn().execute(
             "UPDATE frames SET state = 'purged', bytes_encrypted = NULL
-             WHERE batch_id = ?1 AND state = 'spilled'",
+             WHERE batch_id = ?1 AND state = 'spilled'
+               AND NOT EXISTS (SELECT 1 FROM batches WHERE id = ?1 AND state = 'sending')",
             [batch_id],
         )?;
         tracing::info!(

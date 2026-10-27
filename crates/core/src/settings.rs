@@ -63,8 +63,9 @@ pub const MAX_MODEL_CHARS: usize = 200;
 /// The most fallback models.
 pub const MAX_FALLBACK_MODELS: usize = 5;
 
+/// The bound counts characters (as the inline copy says), not bytes.
 fn model_ok(m: &str) -> bool {
-    !m.is_empty() && m.len() <= MAX_MODEL_CHARS
+    !m.is_empty() && m.chars().count() <= MAX_MODEL_CHARS
 }
 fn fallbacks_ok(f: &[String]) -> bool {
     f.len() <= MAX_FALLBACK_MODELS && f.iter().all(|m| model_ok(m))
@@ -78,9 +79,12 @@ fn quality_ok(v: u32) -> bool {
 fn period_ok(v: u32) -> bool {
     (30..=300).contains(&v)
 }
+/// The smallest and largest spending cap, in dollars.
+pub const MIN_CAP_USD: f64 = 0.01;
+pub const MAX_CAP_USD: f64 = 10_000.0;
 /// NaN and infinity fail the range test too.
 fn cap_ok(v: f64) -> bool {
-    v > 0.0 && v <= 10_000.0
+    (MIN_CAP_USD..=MAX_CAP_USD).contains(&v)
 }
 fn hours_ok(v: u32) -> bool {
     (1..=168).contains(&v)
@@ -111,7 +115,9 @@ impl AppSettings {
             return Err(SettingsError::Invalid("30 to 300 seconds"));
         }
         if !cap_ok(self.spend_cap_usd) {
-            return Err(SettingsError::Invalid("Enter an amount above $0"));
+            return Err(SettingsError::Invalid(
+                "Enter an amount from $0.01 to $10,000",
+            ));
         }
         if !hours_ok(self.weekly_capacity_hours) {
             return Err(SettingsError::Invalid("1 to 168 hours"));
@@ -130,8 +136,11 @@ impl AppSettings {
             }
         };
         fix(model_ok(&self.model), &mut || self.model = d.model.clone());
+        // A bad fallback entry is dropped (and the list cut to the most
+        // allowed); the good ones stay.
         fix(fallbacks_ok(&self.fallback_models), &mut || {
-            self.fallback_models = d.fallback_models.clone()
+            self.fallback_models.retain(|m| model_ok(m));
+            self.fallback_models.truncate(MAX_FALLBACK_MODELS);
         });
         fix(scale_ok(self.capture_scale_percent), &mut || {
             self.capture_scale_percent = d.capture_scale_percent
@@ -339,6 +348,7 @@ mod tests {
         for (v, ok) in [
             (0.0, false),
             (-1.0, false),
+            (0.005, false),
             (0.01, true),
             (10_000.0, true),
             (10_000.01, false),
@@ -348,7 +358,7 @@ mod tests {
             let r = with(|s| s.spend_cap_usd = v);
             assert_eq!(r.is_ok(), ok, "cap {v}");
             if !ok {
-                assert_eq!(msg(r), Some("Enter an amount above $0"));
+                assert_eq!(msg(r), Some("Enter an amount from $0.01 to $10,000"));
             }
         }
         for (v, ok) in [(0, false), (1, true), (168, true), (169, false)] {
@@ -360,6 +370,13 @@ mod tests {
         }
         assert_eq!(msg(with(|s| s.model = String::new())), Some("Name a model"));
         assert!(with(|s| s.model = "m".repeat(200)).is_ok());
+        // The bound counts characters, not bytes.
+        assert!(with(|s| s.model = "é".repeat(200)).is_ok());
+        assert!(with(|s| s.fallback_models = vec!["é".repeat(200)]).is_ok());
+        assert_eq!(
+            msg(with(|s| s.model = "é".repeat(201))),
+            Some("200 characters per model at most")
+        );
         assert_eq!(
             msg(with(|s| s.model = "m".repeat(201))),
             Some("200 characters per model at most")
@@ -407,6 +424,26 @@ mod tests {
         assert!(s.validate().is_ok());
         raw(&store, r#"{"model":""}"#);
         assert_eq!(load(&store).unwrap().model, AppSettings::default().model);
+    }
+
+    #[test]
+    fn a_bad_stored_fallback_drops_only_that_entry() {
+        let store = Store::open_in_memory().unwrap();
+        let long = "m".repeat(MAX_MODEL_CHARS + 1);
+        raw(
+            &store,
+            &format!(r#"{{"fallbackModels":["a/b","","{long}","c/d"]}}"#),
+        );
+        assert_eq!(load(&store).unwrap().fallback_models, vec!["a/b", "c/d"]);
+        // Too many: the first five are kept.
+        let seven: Vec<String> = (0..7).map(|i| format!("v/m{i}")).collect();
+        raw(
+            &store,
+            &serde_json::json!({ "fallbackModels": seven }).to_string(),
+        );
+        let s = load(&store).unwrap();
+        assert_eq!(s.fallback_models, seven[..5].to_vec());
+        assert!(s.validate().is_ok());
     }
 
     #[test]

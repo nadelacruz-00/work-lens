@@ -224,3 +224,50 @@ async fn hiding_a_browser_forgets_its_familys_gate_events() {
     assert_eq!(h.capturer.calls(), 0);
     h.assert_privacy().await;
 }
+
+#[tokio::test]
+async fn a_hidden_browser_counts_its_hidden_minutes_once() {
+    let h = recording_two_browsers().await;
+    assert!(matches!(
+        send(&h, "firefox", FIREFOX_TOKEN, "Docs").await,
+        Some(BrowserOutcome::Stored { .. })
+    ));
+    h.focus(firefox("Docs", 1, h.now())).await;
+    h.advance(60 * MIN).await;
+    h.session.hide_app("firefox", &day()).await.unwrap();
+    // Another window ends the (now hidden) firefox shell row.
+    h.focus(win("code", "a.rs", 2, h.now())).await;
+    h.advance(MIN).await;
+    let rows = h.shell_rows().await;
+    assert!(rows[0].hidden, "{rows:?}");
+    assert!(browser_rows(&h, "firefox").await[0].2, "browser row hidden");
+
+    let input = h
+        .session
+        .with_store(|s| crate::eod::pass2::build_input(s, &day(), Vec::new(), None))
+        .await
+        .unwrap();
+    // The hidden shell row and the hidden browser row over it: one hour.
+    assert_eq!(input.hidden_minutes, 60, "{input:?}");
+    h.assert_privacy().await;
+}
+
+#[tokio::test]
+async fn set_hidden_apps_forgets_a_newly_hidden_familys_gate_events() {
+    let h = recording_two_browsers().await;
+    // A Firefox work tab reported just before the list arrives...
+    assert!(matches!(
+        send(&h, "firefox", FIREFOX_TOKEN, "Docs").await,
+        Some(BrowserOutcome::Stored { .. })
+    ));
+    h.session.set_hidden_apps(vec!["firefox".into()]).await;
+    // ...must not authorise another Firefox-family window class.
+    h.focus(win("firefox-esr", "Docs — Mozilla Firefox", 4, h.now()))
+        .await;
+    h.advance(1_000).await;
+    let row = h.shell_rows().await.pop().expect("the firefox-esr row");
+    assert!(row.hidden, "{row:?}");
+    assert_eq!(row.hidden_reason.as_deref(), Some("no_work_signal"));
+    assert_eq!(h.capturer.calls(), 0);
+    h.assert_privacy().await;
+}

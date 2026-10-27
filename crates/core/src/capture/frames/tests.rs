@@ -662,6 +662,27 @@ async fn discard_batch_purges_only_that_batches_spilled_frames() {
 }
 
 #[tokio::test]
+async fn discard_batch_leaves_the_frames_of_a_send_in_flight() {
+    let (h, _) = spilled_six(Some(key())).await;
+    {
+        let mut guard = h.lock().await;
+        let State { store, frames } = &mut *guard;
+        // A Retry is sending batch 1 (its frames stay spilled until it lands).
+        store
+            .conn()
+            .execute("UPDATE batches SET state = 'sending' WHERE id = 1", [])
+            .unwrap();
+        assert_eq!(
+            frames.discard_batch(store, 1).unwrap(),
+            0,
+            "nothing discarded"
+        );
+        assert_eq!(spilled_count(store).unwrap(), 6);
+    }
+    assert_eq!(h.frames().await, vec![("spilled".to_string(), true); 6]);
+}
+
+#[tokio::test]
 async fn retry_batch_sends_only_that_batch() {
     let sender = FakeSender::new();
     sender.push(Err(BatchFailure::Failed(LlmError::Timeout)));

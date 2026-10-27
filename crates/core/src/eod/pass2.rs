@@ -218,6 +218,38 @@ fn union_ms(spans: &mut [(Millis, Millis)]) -> i64 {
     total
 }
 
+/// Sorted, non-overlapping union of `spans`.
+fn merge_spans(spans: &mut [(Millis, Millis)]) -> Vec<(Millis, Millis)> {
+    spans.sort_unstable();
+    let mut out: Vec<(Millis, Millis)> = Vec::new();
+    for &(s, e) in spans.iter() {
+        match out.last_mut() {
+            Some(last) if s <= last.1 => last.1 = last.1.max(e),
+            _ => out.push((s, e)),
+        }
+    }
+    out
+}
+
+/// The parts of `span` outside the merged spans in `covered`.
+fn uncovered(span: (Millis, Millis), covered: &[(Millis, Millis)]) -> Vec<(Millis, Millis)> {
+    let mut out = Vec::new();
+    let mut from = span.0;
+    for &(s, e) in covered {
+        if e <= from || s >= span.1 {
+            continue;
+        }
+        if s > from {
+            out.push((from, s));
+        }
+        from = from.max(e);
+    }
+    if span.1 > from {
+        out.push((from, span.1));
+    }
+    out
+}
+
 fn overlap(a: (Millis, Millis), b: (Millis, Millis)) -> i64 {
     (a.1.min(b.1) - a.0.max(b.0)).max(0)
 }
@@ -233,21 +265,43 @@ fn assemble(
     yesterday_ref: Option<String>,
 ) -> Pass2Input {
     let known = |id: i64| projects.iter().any(|p| p.id == id);
-    let (mut hidden_ms, mut afk_ms) = (0i64, 0i64);
+    let clip = |e: &EventRow| {
+        let end = e.end_ms.unwrap_or(e.start_ms);
+        (e.start_ms.max(range.start_ms), end.min(range.end_ms))
+    };
+    // Browser rows add titles, never minutes: where a shell (or manual) row
+    // covers the same time, that row already counts it as work, hidden or
+    // away, so a hidden or away browser row adds only the time no other row
+    // covers.
+    let mut covered: Vec<(Millis, Millis)> = events
+        .iter()
+        .filter(|e| e.source != "browser")
+        .map(clip)
+        .filter(|(s, e)| e > s)
+        .collect();
+    let covered = merge_spans(&mut covered);
+    let (mut hidden_spans, mut afk_spans) = (Vec::new(), Vec::new());
     // Visible events with their span clipped to the day.
     let mut visible: Vec<(&EventRow, Source, (Millis, Millis))> = Vec::new();
     for e in &events {
-        let end = e.end_ms.unwrap_or(e.start_ms);
-        let span = (e.start_ms.max(range.start_ms), end.min(range.end_ms));
-        let dur = (span.1 - span.0).max(0);
-        if e.hidden {
-            hidden_ms += dur;
-        } else if e.afk {
-            afk_ms += dur;
+        let span = clip(e);
+        if e.hidden || e.afk {
+            let out = if e.hidden {
+                &mut hidden_spans
+            } else {
+                &mut afk_spans
+            };
+            if e.source == "browser" {
+                out.extend(uncovered(span, &covered));
+            } else if span.1 > span.0 {
+                out.push(span);
+            }
         } else {
             visible.push((e, source_of(&e.source), span));
         }
     }
+    let hidden_ms = union_ms(&mut hidden_spans);
+    let afk_ms = union_ms(&mut afk_spans);
     let by_rules = |e: &EventRow, src: Source| {
         resolve_project(
             rules,
@@ -1233,6 +1287,79 @@ mod tests {
         let i = build(&s);
         assert!(i.project_summaries.is_empty());
         assert_eq!(i.hidden_minutes, 5);
+    }
+
+    #[test]
+    fn hidden_and_afk_browser_rows_add_no_minutes() {
+        let s = store_with_projects();
+        // A hidden shell row and the hidden browser row over it: 60, not 120.
+        for (src, app) in [("shell", "firefox"), ("browser", "firefox")] {
+            ev(
+                &s,
+                src,
+                Some(app),
+                None,
+                None,
+                T0,
+                Some(T0 + 60 * MIN),
+                true,
+                false,
+            );
+        }
+        // An away shell row and an away browser row over it: 30, not 60.
+        for src in ["shell", "browser"] {
+            ev(
+                &s,
+                src,
+                Some("firefox"),
+                None,
+                None,
+                T0 + 60 * MIN,
+                Some(T0 + 90 * MIN),
+                false,
+                true,
+            );
+        }
+        // A hidden browser row over visible work: the work keeps it.
+        ev(
+            &s,
+            "shell",
+            Some("firefox"),
+            Some("Docs"),
+            Some(1),
+            T0 + 90 * MIN,
+            Some(T0 + 120 * MIN),
+            false,
+            false,
+        );
+        ev(
+            &s,
+            "browser",
+            Some("firefox"),
+            None,
+            None,
+            T0 + 90 * MIN,
+            Some(T0 + 120 * MIN),
+            true,
+            false,
+        );
+        let i = build(&s);
+        assert_eq!(i.hidden_minutes, 60);
+        assert_eq!(i.afk_minutes, 30);
+        assert_eq!(i.work_minutes(), 30);
+        // A browser row no other row covers still counts its own time.
+        ev(
+            &s,
+            "browser",
+            None,
+            None,
+            None,
+            T0 + 200 * MIN,
+            Some(T0 + 208 * MIN),
+            true,
+            false,
+        );
+        assert_eq!(build(&s).hidden_minutes, 68);
     }
 
     #[test]

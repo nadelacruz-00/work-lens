@@ -13,14 +13,38 @@ pub struct CostTotal {
     pub unknown_cost_calls: usize,
 }
 
-/// Sums `llm_calls` with `created_at` in `[from_ms, to_ms)`.
+/// Sums `llm_calls` with `created_at` in `[from_ms, to_ms)`: every call,
+/// `key_info` included (what the spending cap counts).
 pub fn total(store: &Store, from_ms: Millis, to_ms: Millis) -> Result<CostTotal, StoreError> {
+    sum(store, from_ms, to_ms, "1")
+}
+
+/// [`total`] over the pass-1 and pass-2 calls only: the requests and tokens
+/// the Costs view reports, which leave out the `key_info` checks exactly as
+/// [`cost_rows`] does.
+pub fn report_total(
+    store: &Store,
+    from_ms: Millis,
+    to_ms: Millis,
+) -> Result<CostTotal, StoreError> {
+    sum(store, from_ms, to_ms, "kind IN ('pass1', 'pass2')")
+}
+
+/// `filter` is a fixed SQL condition, never user input.
+fn sum(
+    store: &Store,
+    from_ms: Millis,
+    to_ms: Millis,
+    filter: &'static str,
+) -> Result<CostTotal, StoreError> {
     Ok(store.conn().query_row(
-        "SELECT COALESCE(SUM(cost_usd), 0.0),
-                COALESCE(SUM(prompt_tokens + completion_tokens), 0),
-                COUNT(*),
-                COALESCE(SUM(status = 'ok' AND cost_usd IS NULL), 0)
-         FROM llm_calls WHERE created_at >= ?1 AND created_at < ?2",
+        &format!(
+            "SELECT COALESCE(SUM(cost_usd), 0.0),
+                    COALESCE(SUM(prompt_tokens + completion_tokens), 0),
+                    COUNT(*),
+                    COALESCE(SUM(status = 'ok' AND cost_usd IS NULL), 0)
+             FROM llm_calls WHERE created_at >= ?1 AND created_at < ?2 AND {filter}"
+        ),
         [from_ms, to_ms],
         |r| {
             Ok(CostTotal {
@@ -150,6 +174,20 @@ mod tests {
         assert!((t.usd - 0.75).abs() < 1e-9, "{}", t.usd);
         assert_eq!(t.unknown_cost_calls, 1);
         assert_eq!(total(&store, 5_000, 6_000).unwrap(), CostTotal::default());
+    }
+
+    #[test]
+    fn report_total_leaves_out_key_info_calls() {
+        let store = Store::open_in_memory().unwrap();
+        call(&store, "pass1", 100, 20, Some(0.25), "ok", 1_000);
+        call(&store, "pass2", 50, 5, None, "ok", 1_500);
+        call(&store, "key_info", 7, 3, Some(0.01), "ok", 1_600);
+        let r = report_total(&store, 1_000, 2_000).unwrap();
+        assert_eq!((r.calls, r.tokens, r.unknown_cost_calls), (2, 175, 1));
+        assert!((r.usd - 0.25).abs() < 1e-9, "{}", r.usd);
+        // The cap's total keeps it.
+        let t = total(&store, 1_000, 2_000).unwrap();
+        assert_eq!((t.calls, t.tokens), (3, 185));
     }
 
     #[test]

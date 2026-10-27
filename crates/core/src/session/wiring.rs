@@ -435,14 +435,22 @@ impl SessionState {
     /// Replaces the after-the-fact hidden list with `apps` (the extension's
     /// persistent list, read after each pairing and each Privacy read).
     /// Rewrites no rows and leaves a remembered or pending focus as it is:
-    /// the next focus is marked by the new list.
+    /// the next focus is marked by the new list. A browser family the list
+    /// newly hides forgets its buffered extension events, as
+    /// [`Self::hide_app`] does, so they authorise nothing.
     pub(super) fn set_hidden_apps(&mut self, apps: Vec<String>) {
-        self.hidden_apps = apps
+        let apps: std::collections::BTreeSet<String> = apps
             .iter()
             .map(|a| a.trim())
             .filter(|a| !a.is_empty())
             .map(str::to_owned)
             .collect();
+        for app in apps.difference(&self.hidden_apps) {
+            if let Some(family) = browser_family(app) {
+                self.gate.forget_family(family);
+            }
+        }
+        self.hidden_apps = apps;
         tracing::info!(apps = self.hidden_apps.len(), "hidden apps replaced");
     }
 
