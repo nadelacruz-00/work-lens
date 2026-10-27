@@ -1,4 +1,4 @@
-import { act, fireEvent, render, renderHook, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "../App";
 import { installBridgeMock, type BridgeMock } from "../test/bridge-mock";
@@ -13,18 +13,30 @@ const flush = () => act(async () => {});
 const session = (phase: string, rev = 1) => ({ rev, phase });
 const profile = (n: number) => ({ id: n });
 
-/** matchMedia that answers `(max-width: N px)` from a fake viewport width. */
-function setViewport(width: number) {
+/**
+ * matchMedia that answers `(max-width: N px)` from a fake viewport width and
+ * dispatches `change` to its listeners when `resize` moves the width.
+ */
+let width = 1440;
+const listeners = new Set<() => void>();
+function setViewport(next: number) {
+  width = next;
   window.matchMedia = ((query: string) => {
     const max = /max-width:\s*(\d+)px/.exec(query);
     return {
-      matches: max ? width <= Number(max[1]) : false,
+      get matches() {
+        return max ? width <= Number(max[1]) : false;
+      },
       media: query,
-      addEventListener: () => {},
-      removeEventListener: () => {},
+      addEventListener: (_: string, l: () => void) => listeners.add(l),
+      removeEventListener: (_: string, l: () => void) => listeners.delete(l),
     };
   }) as unknown as typeof window.matchMedia;
 }
+const resize = (next: number) => {
+  width = next;
+  for (const l of [...listeners]) l();
+};
 
 async function mount(phase = "idle", pending = 0) {
   bridge.handle("get_status", () => session(phase));
@@ -46,6 +58,7 @@ const key = (init: KeyboardEventInit, target: Element = document.body) => {
 const heading = () => screen.getByRole("heading", { level: 1 });
 
 beforeEach(() => {
+  listeners.clear();
   setViewport(1440);
   windowMock.close.mockClear();
   windowMock.hide.mockClear();
@@ -92,12 +105,50 @@ describe("Shell layout", () => {
     expect(screen.getByRole("main")).toHaveAttribute("data-layout", "stacked");
   });
 
-  it("puts the header first, then the status bar, then the body, inside the notice wrapper", async () => {
+  // jsdom has no layout engine: this pins the class contract only. The real
+  // order and widths are checked in a window (docs/probes/desktop-manual.md, Task 9).
+  it("class contract: header order-1, status bar order-2, body order-3 in a full-height flex column", async () => {
     await mount();
     expect(screen.getByRole("banner")).toHaveClass("order-1", "h-14");
     expect(screen.getByRole("status")).toHaveClass("order-2");
     expect(screen.getByRole("navigation", { name: "Views" }).parentElement).toHaveClass("order-3", "flex-1");
     expect(screen.getByRole("status").parentElement).toHaveClass("flex", "flex-col", "h-screen");
+  });
+
+  it.each([
+    [1200, "full", false],
+    [1199, "rail", false],
+    [1100, "rail", false],
+    [1099, "rail", true],
+  ])("at %i px the mode is %s (stacked: %s)", async (w, mode, stacked) => {
+    setViewport(w);
+    await mount();
+    expect(screen.getByRole("navigation", { name: "Views" })).toHaveAttribute("data-mode", mode);
+    if (stacked) expect(screen.getByRole("main")).toHaveAttribute("data-layout", "stacked");
+    else expect(screen.getByRole("main")).not.toHaveAttribute("data-layout");
+  });
+
+  it("follows a matchMedia change event and removes its listeners on unmount", async () => {
+    await mount();
+    expect(screen.getByRole("navigation", { name: "Views" })).toHaveAttribute("data-mode", "full");
+    act(() => resize(1150));
+    expect(screen.getByRole("navigation", { name: "Views" })).toHaveAttribute("data-mode", "rail");
+    act(() => resize(1050));
+    expect(screen.getByRole("main")).toHaveAttribute("data-layout", "stacked");
+    cleanup();
+    expect(listeners.size).toBe(0);
+  });
+
+  it("rail mode announces the pending count in the button name", async () => {
+    setViewport(1150);
+    await mount("idle", 2);
+    expect(screen.getByRole("button", { name: "Privacy, 2 pending" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Costs" })).toBeInTheDocument();
+  });
+
+  it("full mode names the item with its count too", async () => {
+    await mount("idle", 3);
+    expect(screen.getByRole("button", { name: "Privacy, 3 pending" })).toBeInTheDocument();
   });
 
   it("clicking an item switches the view", async () => {
@@ -224,6 +275,30 @@ describe("Shell shortcuts", () => {
     await key({ key: "Escape" }, field);
     expect(screen.queryByRole("dialog")).toBeNull();
     field.remove();
+  });
+
+  it("auto-repeat does not repeat start/stop, close or settings", async () => {
+    await mount("idle");
+    await key({ key: "S", ctrlKey: true, shiftKey: true, repeat: true });
+    await key({ key: "w", ctrlKey: true, repeat: true });
+    await key({ key: ",", ctrlKey: true, repeat: true });
+    expect(bridge.calls.map((c) => c.cmd)).not.toContain("start_session");
+    expect(windowMock.close).not.toHaveBeenCalled();
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("Escape ignores IME composition and an already-handled event", async () => {
+    await mount();
+    await key({ key: ",", ctrlKey: true });
+    await key({ key: "Escape", isComposing: true });
+    expect(screen.getByRole("dialog", { name: "Settings" })).toBeInTheDocument();
+    const swallow = (e: Event) => e.preventDefault();
+    window.addEventListener("keydown", swallow, true);
+    await key({ key: "Escape" });
+    window.removeEventListener("keydown", swallow, true);
+    expect(screen.getByRole("dialog", { name: "Settings" })).toBeInTheDocument();
+    await key({ key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
   });
 
   it("ignores keys without Ctrl and keys with Alt", async () => {

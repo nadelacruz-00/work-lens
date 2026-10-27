@@ -186,6 +186,11 @@ describe("Badge", () => {
     render(<Badge count={3} />);
     expect(screen.getByLabelText("3 pending")).toHaveTextContent("3");
   });
+
+  it("is an image with a name, so a name-from-content parent announces it", () => {
+    render(<Badge count={3} />);
+    expect(screen.getByRole("img", { name: "3 pending" })).toBeInTheDocument();
+  });
 });
 
 describe("wl-focus on every primitive", () => {

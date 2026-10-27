@@ -360,6 +360,67 @@ describe("modal", () => {
     expect(document.activeElement).toBe(ask);
   });
 
+  it("a queued modal whose opener is gone returns focus to the element focused before the first modal", async () => {
+    bridge.handle("get_notices", () => ({ seq: 0, active: [] }));
+    let ask!: (title: string) => Promise<boolean>;
+    function Probe() {
+      const { confirm } = useModal();
+      ask = (title) => confirm({ title, confirmLabel: "Yes", cancelLabel: "No" });
+      return <button onClick={() => void ask("First")}>Ask</button>;
+    }
+    render(
+      <NoticeHost>
+        <Probe />
+      </NoticeHost>,
+    );
+    await flush();
+    const button = screen.getByRole("button", { name: "Ask" });
+    button.focus();
+    fireEvent.click(button);
+    await flush();
+    // Queued while the first modal holds focus: its recorded opener is inside the first modal.
+    act(() => void ask("Second"));
+    fireEvent.keyDown(screen.getByRole("dialog", { name: "First" }), { key: "Escape" });
+    await flush();
+    expect(screen.getByRole("dialog", { name: "Second" })).toBeInTheDocument();
+    fireEvent.keyDown(screen.getByRole("dialog", { name: "Second" }), { key: "Escape" });
+    await flush();
+    expect(document.activeElement).toBe(button);
+  });
+
+  it("falls back to the main region when the opener left the page", async () => {
+    bridge.handle("get_notices", () => ({ seq: 0, active: [] }));
+    function Probe() {
+      const { confirm } = useModal();
+      const [gone, setGone] = useState(false);
+      return gone ? null : (
+        <button
+          onClick={() => {
+            void confirm({ title: "Sure?", confirmLabel: "Yes", cancelLabel: "No" });
+            setGone(true);
+          }}
+        >
+          Ask
+        </button>
+      );
+    }
+    render(
+      <NoticeHost>
+        <main tabIndex={-1}>
+          <Probe />
+        </main>
+      </NoticeHost>,
+    );
+    await flush();
+    const button = screen.getByRole("button", { name: "Ask" });
+    button.focus();
+    fireEvent.click(button);
+    await flush();
+    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+    await flush();
+    expect(document.activeElement).toBe(screen.getByRole("main"));
+  });
+
   it("Esc closes it even when focus is on the body", async () => {
     const onResult = vi.fn();
     await open(onResult);

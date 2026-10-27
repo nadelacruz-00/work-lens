@@ -87,6 +87,10 @@ export function NoticeHost(props: {
   const resolvers = useRef(new Map<number, (v: boolean) => void>());
   // Who had focus when confirm() was called, recorded before `inert` can blur it.
   const openers = useRef(new Map<number, HTMLElement | null>());
+  // The element focused before the first of a run of queued modals, and how many are open.
+  // A later modal's own opener is inside the earlier one and is gone when it closes.
+  const base = useRef<HTMLElement | null>(null);
+  const depth = useRef(0);
   const timers = useRef(new Set<ReturnType<typeof setTimeout>>());
 
   const toast = useCallback((text: string) => {
@@ -102,7 +106,10 @@ export function NoticeHost(props: {
   const confirm = useCallback((request: Omit<ModalRequest, "id">) => {
     const id = nextId.current++;
     const active = document.activeElement;
-    openers.current.set(id, active instanceof HTMLElement && active !== document.body ? active : null);
+    const opener = active instanceof HTMLElement && active !== document.body ? active : null;
+    openers.current.set(id, opener);
+    if (depth.current === 0) base.current = opener;
+    depth.current++;
     return new Promise<boolean>((resolve) => {
       resolvers.current.set(id, resolve);
       dispatch({ type: "modalOpen", request: { ...request, id } });
@@ -113,6 +120,7 @@ export function NoticeHost(props: {
     resolvers.current.get(id)?.(result);
     resolvers.current.delete(id);
     openers.current.delete(id);
+    depth.current = Math.max(0, depth.current - 1);
     dispatch({ type: "modalClose", id });
   }, []);
 
@@ -196,7 +204,7 @@ export function NoticeHost(props: {
           </div>
         ))}
       </div>
-      {modal && <ModalView key={modal.id} request={modal} opener={openers.current.get(modal.id) ?? null} onClose={closeModal} />}
+      {modal && <ModalView key={modal.id} request={modal} opener={openers.current.get(modal.id) ?? null} fallback={base} onClose={closeModal} />}
     </NoticeContext.Provider>
   );
 }
@@ -245,9 +253,10 @@ const FOCUSABLE = "button, [href], input, select, textarea, [tabindex]:not([tabi
 function ModalView(props: {
   request: ModalRequest;
   opener: HTMLElement | null;
+  fallback: { current: HTMLElement | null };
   onClose: (id: number, result: boolean) => void;
 }) {
-  const { request, opener, onClose } = props;
+  const { request, opener, fallback, onClose } = props;
   const dialog = useRef<HTMLDivElement>(null);
   const cancel = useRef<HTMLButtonElement>(null);
   const titleId = `wl-modal-${request.id}`;
@@ -255,8 +264,13 @@ function ModalView(props: {
   // Return focus to whatever opened the modal when it closes.
   useEffect(() => {
     cancel.current?.focus();
-    return () => opener?.focus();
-  }, [opener]);
+    return () => {
+      // The opener may be gone (inside an earlier modal, or unmounted): try the
+      // first opener of the run, then the main region.
+      const target = [opener, fallback.current].find((el) => el?.isConnected) ?? document.querySelector("main");
+      target?.focus();
+    };
+  }, [opener, fallback]);
 
   // Document-level so Esc and Tab work wherever focus is (e.g. on the body).
   const onClose_ = useRef(onClose);

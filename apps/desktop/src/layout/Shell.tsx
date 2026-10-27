@@ -56,6 +56,12 @@ export function Shell({ header }: { header?: ReactNode }) {
       const action = matchShortcut(e);
       if (!action) return;
       if (action !== "dismiss" && isTextEntry(e.target)) return;
+      // Held keys must not repeat these; Escape yields to IME composition and to handlers that ran first.
+      if (e.repeat && (action === "startStop" || action === "close" || action === "settings")) {
+        e.preventDefault();
+        return;
+      }
+      if (action === "dismiss" && (e.isComposing || e.defaultPrevented)) return;
       const quiet = (p: Promise<unknown>) => void command(p).catch(() => undefined);
       if (action === "dismiss") {
         if (nav.settingsOpen) {
@@ -101,7 +107,7 @@ export function Shell({ header }: { header?: ReactNode }) {
               <button
                 key={id}
                 type="button"
-                aria-label={rail ? name : undefined}
+                aria-label={id === "privacy" && pending > 0 ? `${name}, ${pending} pending` : rail ? name : undefined}
                 title={rail ? name : undefined}
                 aria-current={active ? "page" : undefined}
                 onClick={() => nav.go(id)}
@@ -128,13 +134,14 @@ export function Shell({ header }: { header?: ReactNode }) {
           )}
         </nav>
         <main
+          tabIndex={-1}
           data-layout={nav.mode === "stacked" ? "stacked" : undefined}
           className="min-w-0 flex-1 overflow-auto p-6"
         >
           <View />
         </main>
       </div>
-      <SettingsSheet open={nav.settingsOpen} anchor={nav.anchor} onClose={nav.closeSettings} />
+      <SettingsSheet open={nav.settingsOpen} anchor={nav.anchor} request={nav.settingsRequest} onClose={nav.closeSettings} />
     </div>
   );
 }

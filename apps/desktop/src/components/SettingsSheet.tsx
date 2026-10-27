@@ -6,13 +6,22 @@ import { settingsSections } from "../settings/registry";
 const FOCUSABLE = "button, [href], input, select, textarea, [tabindex]:not([tabindex='-1'])";
 
 /** The full-height right-side Settings panel; sections come from the registry. */
-export function SettingsSheet(props: { open: boolean; anchor: string | null; onClose: () => void }) {
-  const { open, anchor, onClose } = props;
+export function SettingsSheet(props: {
+  open: boolean;
+  anchor: string | null;
+  /** Changes on each request to show a section, so the same anchor scrolls again. */
+  request?: number;
+  onClose: () => void;
+}) {
+  const { open, anchor, request = 0, onClose } = props;
   const dialog = useRef<HTMLElement>(null);
   const title = useRef<HTMLHeadingElement>(null);
 
-  // Whoever had focus when the sheet opened. Read while rendering the opening
-  // render, before the commit applies `inert` (which blurs in real browsers).
+  // Whoever had focus when the sheet opened. It is read during the opening
+  // render on purpose: an effect or layout effect runs after the commit has
+  // applied `inert` to the background, and in real browsers that blurs the
+  // active element, so the opener would already be lost. The read is
+  // idempotent (guarded by `wasOpen`), so StrictMode's second render is safe.
   const opener = useRef<HTMLElement | null>(null);
   const wasOpen = useRef(false);
   if (open && !wasOpen.current) {
@@ -37,7 +46,7 @@ export function SettingsSheet(props: { open: boolean; anchor: string | null; onC
     } else {
       title.current?.focus();
     }
-  }, [open, anchor]);
+  }, [open, anchor, request]);
 
   // Document-level so Tab is trapped wherever focus has strayed.
   useEffect(() => {
@@ -49,7 +58,10 @@ export function SettingsSheet(props: { open: boolean; anchor: string | null; onC
       const last = items[items.length - 1];
       if (!first || !last) return;
       const at = document.activeElement;
-      const inside = dialog.current?.contains(at) ?? false;
+      // A notice modal opened from the sheet owns Tab while focus is in it.
+      if (e.defaultPrevented || (at?.closest('[aria-modal="true"]') ?? dialog.current) !== dialog.current) return;
+      // A non-tabbable element (the title, a section heading) counts as outside the tab order.
+      const inside = at instanceof HTMLElement && items.includes(at);
       if (e.shiftKey && (at === first || !inside)) {
         e.preventDefault();
         last.focus();
