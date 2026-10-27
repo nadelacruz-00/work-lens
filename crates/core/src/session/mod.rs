@@ -852,6 +852,13 @@ impl Session {
         st.set_hidden_apps(apps);
     }
 
+    /// The capture cadence (clamped to 30-300 s) the next `start` uses; the
+    /// running recording keeps the cadence it started with.
+    pub async fn set_capture_period_ms(&self, ms: u64) {
+        let mut st = self.shared.lock().await;
+        st.deps.capture = st.deps.capture.with_period_ms(ms);
+    }
+
     /// The user took `app_id` off Hide Windows: its later focuses are
     /// recorded and captured again, and when it has the focus now it is
     /// recorded at once (a new, visible row). A browser family's events

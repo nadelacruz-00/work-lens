@@ -5,6 +5,7 @@ import { Feed } from "../live/Feed";
 import { OfflineTaskCard } from "../live/OfflineTaskCard";
 import { SessionCard } from "../live/SessionCard";
 import { useDayOverview, workspaceMode } from "../live/workspaceMode";
+import { useOpenRouter } from "../state/openrouter";
 import { useSessionView } from "../state/session";
 import { StudioRail } from "../studio/StudioRail";
 import { useLastSummary } from "../studio/useLastSummary";
@@ -22,6 +23,7 @@ export function LiveWorkspace() {
   const overview = useDayOverview(session?.rev ?? null);
   // Kept here: the rail remounts when the mode changes.
   const summary = useLastSummary();
+  const fallbackModels = useOpenRouter().view?.fallbackModels ?? [];
   const taskRef = useRef<HTMLInputElement>(null);
   const [feedRefresh, setFeedRefresh] = useState(0);
   const heading = <h1 className="sr-only">{copy.shell.views.live}</h1>;
@@ -64,7 +66,7 @@ export function LiveWorkspace() {
         {mode === "recording" ? (
           <>
             {left}
-            <Feed refresh={feedRefresh} />
+            <Feed fallbackModels={fallbackModels} refresh={feedRefresh} />
             {rail}
           </>
         ) : (
@@ -72,7 +74,7 @@ export function LiveWorkspace() {
             {rail}
             {left}
             <div className={stacked ? "" : "col-span-2"}>
-              <Feed reviewing refresh={feedRefresh} />
+              <Feed reviewing fallbackModels={fallbackModels} refresh={feedRefresh} />
             </div>
           </>
         )}

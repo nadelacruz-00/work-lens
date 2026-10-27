@@ -9,7 +9,7 @@ use worklens_core::capture::frames::{BatchSender, OutgoingBatch, SummariseSender
 use worklens_core::llm::error::LlmError;
 use worklens_core::llm::types::{LlmCompletion, LlmRequest};
 use worklens_core::llm::{
-    KeyInfo, LlmClient, OpenRouterClient, RetryPolicy, Sleeper, SummariseReport,
+    BatchFailure, KeyInfo, LlmClient, OpenRouterClient, RetryPolicy, Sleeper, SummariseReport,
 };
 use worklens_core::secret::Secret;
 use worklens_core::time::Clock;
@@ -147,7 +147,10 @@ impl BatchSender for SettingsSender {
         Box::pin(async move {
             let s = self.settings.get();
             let (mut model, mut fallback_models) = (s.model, s.fallback_models);
-            if self.fallback_once.swap(false, Ordering::SeqCst) && !fallback_models.is_empty() {
+            // Armed means "the next send that reaches the model": without a
+            // key nothing is sent, so the flag is left for the user's retry.
+            let armed = self.llm.has_key() && self.fallback_once.swap(false, Ordering::SeqCst);
+            if armed && !fallback_models.is_empty() {
                 let first = fallback_models.remove(0);
                 fallback_models.insert(0, std::mem::replace(&mut model, first));
             }
@@ -160,7 +163,18 @@ impl BatchSender for SettingsSender {
                 fallback_models,
                 never_include: s.never_include,
             };
-            sender.send(batch).await
+            let report = sender.send(batch).await;
+            // A 401 means the model never judged the batch (the key was
+            // refused): the fallback stays armed for the retry.
+            if armed
+                && matches!(
+                    &report.result,
+                    Err(BatchFailure::Stopped(LlmError::Unauthorized))
+                )
+            {
+                self.fallback_once.store(true, Ordering::SeqCst);
+            }
+            report
         })
     }
 }
@@ -334,5 +348,43 @@ mod tests {
         r.sender.use_fallback_once();
         let _ = r.sender.send(batch()).await;
         assert_eq!(r.fake.requests()[0].model, "vendor/main");
+    }
+
+    #[tokio::test]
+    async fn fallback_stays_armed_for_a_send_without_a_key() {
+        let fake = Arc::new(FakeLlmClient::new());
+        let llm = Arc::new(LlmHandle::new());
+        let settings = SettingsHandle::new(AppSettings {
+            fallback_models: vec!["vendor/fb".into()],
+            ..AppSettings::default()
+        });
+        let sender = SettingsSender::new(
+            llm.clone(),
+            settings,
+            Arc::new(FakeClock::new(0)),
+            Arc::new(RecordingSleeper::new()),
+        );
+        sender.use_fallback_once();
+        let _ = sender.send(batch()).await;
+        assert!(sender.fallback_armed(), "a no-key send does not consume it");
+        llm.set(Some(fake.clone()));
+        let _ = sender.send(batch()).await;
+        assert_eq!(fake.requests()[0].model, "vendor/fb");
+        assert!(
+            !sender.fallback_armed(),
+            "a send that reached the model does"
+        );
+    }
+
+    #[tokio::test]
+    async fn fallback_stays_armed_when_the_key_is_refused() {
+        let r = rig(AppSettings {
+            fallback_models: vec!["vendor/fb".into()],
+            ..AppSettings::default()
+        });
+        r.fake.push_complete(Err(LlmError::Unauthorized));
+        r.sender.use_fallback_once();
+        let _ = r.sender.send(batch()).await;
+        assert!(r.sender.fallback_armed(), "401 leaves it armed");
     }
 }

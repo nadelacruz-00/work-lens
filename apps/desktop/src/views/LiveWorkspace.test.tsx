@@ -11,11 +11,11 @@ vi.mock("../ipc/bridge");
 let bridge: BridgeMock;
 const flush = () => act(async () => {});
 
-async function mount(hasDraft = false, view = sessionView()) {
+async function mount(hasDraft = false, view = sessionView(), failed: unknown[] = []) {
   bridge.handle("get_status", () => view);
   bridge.handle("get_day_overview", () => ({ today: "2025-10-24", hasDraft, yesterday: null }));
   bridge.handle("get_feed", () => ({ rows: [], hasEarlier: false, cursor: null }));
-  bridge.handle("get_failed_batches", () => []);
+  bridge.handle("get_failed_batches", () => failed);
   bridge.handle("get_studio", () => ({
     day: "2025-10-24",
     draft: hasDraft
@@ -77,6 +77,26 @@ describe("LiveWorkspace", () => {
     expect(studio).toHaveTextContent("Shipped");
     expect(screen.getByRole("button", { name: "Copy for Email" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Regenerate" })).toBeInTheDocument();
+  });
+
+  it("a configured fallback model offers Use fallback model in both modes", async () => {
+    mockWidth(1440);
+    bridge.handle("get_openrouter", () => ({ hasKey: true, keyVerified: false, model: "m/main", fallbackModels: ["m/fb"] }));
+    for (const hasDraft of [false, true]) {
+      const out = await mount(hasDraft, sessionView(), [{ batchId: 4, ordinal: 2, frames: 3 }]);
+      await flush();
+      expect(screen.getByRole("button", { name: "Use fallback model" })).toBeInTheDocument();
+      out.unmount();
+    }
+  });
+
+  it("no fallback model hides Use fallback model", async () => {
+    mockWidth(1440);
+    bridge.handle("get_openrouter", () => ({ hasKey: true, keyVerified: false, model: "m/main", fallbackModels: [] }));
+    await mount(false, sessionView(), [{ batchId: 4, ordinal: 2, frames: 3 }]);
+    await flush();
+    expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Use fallback model" })).toBeNull();
   });
 
   it("add while idle reloads the feed", async () => {

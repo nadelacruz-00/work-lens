@@ -17,6 +17,7 @@ pub mod feed;
 pub mod notices;
 pub mod privacy;
 pub mod session;
+pub mod settings;
 pub mod studio;
 
 type Core<'a> = State<'a, Arc<AppCore>>;
@@ -297,6 +298,48 @@ async fn set_never_include(
     privacy::set_never_include(&core, lines).await
 }
 
+#[tauri::command]
+async fn get_openrouter(core: Core<'_>) -> Result<settings::OpenRouterView, CommandError> {
+    settings::get_openrouter(&core).await
+}
+
+#[tauri::command]
+async fn set_api_key(
+    core: Core<'_>,
+    key: String,
+) -> Result<settings::OpenRouterView, CommandError> {
+    settings::set_api_key(&core, key).await
+}
+
+#[tauri::command]
+async fn test_key(core: Core<'_>) -> Result<settings::KeyTest, CommandError> {
+    settings::test_key(&core).await
+}
+
+#[tauri::command]
+async fn set_models(
+    core: Core<'_>,
+    model: String,
+    fallback_models: Vec<String>,
+) -> Result<settings::OpenRouterView, CommandError> {
+    settings::set_models(&core, model, fallback_models).await
+}
+
+#[tauri::command]
+async fn get_capture_settings(
+    core: Core<'_>,
+) -> Result<settings::CaptureSettingsView, CommandError> {
+    settings::get_capture_settings(&core).await
+}
+
+#[tauri::command]
+async fn set_capture_settings(
+    core: Core<'_>,
+    v: settings::CaptureSettingsView,
+) -> Result<settings::CaptureSettingsView, CommandError> {
+    settings::set_capture_settings(&core, v).await
+}
+
 /// Every command the webview may invoke (later tasks append).
 pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
     tauri::generate_handler![
@@ -345,6 +388,12 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         add_rule,
         delete_rule,
         set_never_include,
+        get_openrouter,
+        set_api_key,
+        test_key,
+        set_models,
+        get_capture_settings,
+        set_capture_settings,
         open_link,
         quit_app,
     ]

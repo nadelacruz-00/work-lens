@@ -313,3 +313,29 @@ export interface PrivacyView {
   projects: ProjectRef[];
   neverInclude: string[];
 }
+
+// Settings (commands/settings.rs).
+
+/** Never carries the key. */
+export interface OpenRouterView {
+  hasKey: boolean;
+  keyVerified: boolean;
+  model: string;
+  fallbackModels: string[];
+}
+
+export type KeyTest =
+  | { result: "works"; usageUsd: number; limitUsd: number | null }
+  | { result: "rejected" }
+  | { result: "unreachable" };
+
+export interface CaptureSettingsView {
+  /** Frame scale, percent. */
+  scale: number;
+  /** JPEG quality. */
+  quality: number;
+  /** Capture cadence, seconds. */
+  periodS: number;
+  /** Idle threshold, minutes; null when the GNOME extension is unavailable. */
+  idleMinutes: number | null;
+}

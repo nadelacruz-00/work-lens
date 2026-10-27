@@ -4,6 +4,7 @@
 import { call } from "./bridge";
 import type {
   BatchProgress,
+  CaptureSettingsView,
   ConditionId,
   CopyResult,
   DayOverview,
@@ -17,7 +18,9 @@ import type {
   HiddenAppView,
   ItemView,
   LinkId,
+  KeyTest,
   NoticeSnapshot,
+  OpenRouterView,
   PairingState,
   PersonalView,
   PrivacyView,
@@ -120,3 +123,15 @@ export const addRule = (pattern: string, kind: RuleKind, mode: RuleMode, project
 export const deleteRule = (id: number): Promise<void> => call<void>("delete_rule", { id });
 /** Resolves with the lines stored (trimmed, blanks dropped). */
 export const setNeverInclude = (lines: string[]): Promise<string[]> => call<string[]>("set_never_include", { lines });
+
+// Settings.
+export const getOpenRouter = (): Promise<OpenRouterView> => call<OpenRouterView>("get_openrouter");
+/** The key goes to the keyring; the view never carries it. Rejects `validation` (empty) or `keystore` (locked). */
+export const setApiKey = (key: string): Promise<OpenRouterView> => call<OpenRouterView>("set_api_key", { key });
+export const testKey = (): Promise<KeyTest> => call<KeyTest>("test_key");
+export const setModels = (model: string, fallbackModels: string[]): Promise<OpenRouterView> =>
+  call<OpenRouterView>("set_models", { model, fallbackModels });
+export const getCaptureSettings = (): Promise<CaptureSettingsView> => call<CaptureSettingsView>("get_capture_settings");
+/** Rejects `validation` with core's inline copy. */
+export const setCaptureSettings = (v: CaptureSettingsView): Promise<CaptureSettingsView> =>
+  call<CaptureSettingsView>("set_capture_settings", { v });
