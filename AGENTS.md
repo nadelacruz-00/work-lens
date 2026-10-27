@@ -34,7 +34,7 @@ Language, tooling and tests:
 - OpenRouter replies are parsed leniently (fenced or wrapped in prose), with one re-ask in JSON mode; indices are clamped to the batch. Keep that when touching `llm/parse.rs`.
 - Prompt changes under `crates/core/src/llm/prompts/**` need the live eval described in `CLAUDE.md`.
 - Fixtures must be anonymised; never commit real client names (`fixtures/private/` is ignored; the leak guard enforces the denylist).
-- Comments explain why, not what. Keep source comments ASCII, with no em dashes. Copy lives only in `apps/desktop/src/copy.ts` (and the Rust startup and tray mirrors); `apps/desktop/src/troubleshooting.test.ts` requires a `###` heading in `docs/TROUBLESHOOTING.md` for each string in `notices.conditions`, `startup`, `feed.failed.title` and `studio.fallback.title`. A notice in any other copy group is not checked: add the group to that test when you add one.
+- Comments explain why, not what. Keep source comments ASCII, with no em dashes. Copy lives only in `apps/desktop/src/copy.ts` (and the Rust startup and tray mirrors); `apps/desktop/src/troubleshooting.test.ts` requires a `###` heading in `docs/TROUBLESHOOTING.md` for each string in `notices.conditions`, `startup`, `window.quit.title`, `feed.failed.title` and `studio.fallback.title`. A notice in any other copy group is not checked: add the group to that test when you add one.
 
 ## State machines
 

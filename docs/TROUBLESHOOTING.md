@@ -25,7 +25,7 @@ Doctor: `keystore`.
 ### Disk full; capture paused
 
 Cause: a write failed because the disk holding the WorkLens database ran out of room.
-Already done: capture is paused. While the notice is up WorkLens checks the free space every 30 seconds, and when about 200 MiB is free again it clears the notice and resumes capture by itself.
+Already done: capture is paused. While the notice is up WorkLens checks the free space every 30 seconds, and when about 200 MiB is free again it clears the notice and resumes capture by itself. A frame write that succeeds does the same.
 You can: free some space, then press Retry to check right away.
 Doctor: no line; check free space with `df -h ~`.
 
@@ -38,16 +38,16 @@ Doctor: `extension`.
 
 ### Pairing failed; reinstall extension
 
-Cause: the extension did not accept the pairing token, or the pair file could not be prepared (for example its folder is not writable). A single failed attempt raises this notice.
-Already done: the app keeps the pair file in place (a missing, malformed or symlinked file is replaced with a fresh private one) and sends `Pair` again, at most once per relink interval, whenever a capture or a window pick needs the link. If the extension denies a call mid-session, the app checks who owns the extension's bus name and pairs once more before giving up.
-You can: press Re-pair; if it persists, reinstall the extension zip from Settings and log out and back in.
+Cause: the extension did not accept the pairing token, or the pair file could not be prepared (for example its folder is not writable). One failed attempt is enough to raise this notice.
+Already done: the app keeps the pair file in place (a missing, malformed or symlinked file is replaced with a fresh private one). If the failure was a transient one (the extension did not answer, or the pair file could not be prepared), a capture or a window pick sends `Pair` again, at most once per relink interval. If the extension actually refused the token, nothing is retried by itself. If the extension denies a call mid-session, the app checks who owns the extension's bus name and pairs once more before giving up.
+You can: press Re-pair on the notice, which relinks right away. If the extension keeps refusing, log out and back in so GNOME restarts it, and if that does not help, reinstall the extension zip (the "Download zip" button in the setup checklist on the Live Workspace, while the checklist is showing) and log out and back in.
 Doctor: `pair-file` (shows whether the file looks right), then `extension`.
 
 ### Update the WorkLens extension (need interface {need})
 
 Cause: the installed extension speaks an older interface than this app needs.
 Already done: capture disabled rather than guessing at an old protocol.
-You can: download the current zip from the setup checklist, install it, and log out and back in.
+You can: download the current zip with the "Download zip" button in the setup checklist, install it, and log out and back in.
 Doctor: `extension` (prints the interface version it found).
 
 ### Update the WorkLens extension
@@ -59,15 +59,15 @@ Doctor: `extension`.
 
 ### Degraded: no window hook. Install the WorkLens extension
 
-Cause: the extension is not installed. On GNOME Wayland nothing else can tell WorkLens which window has focus, so recording cannot start.
-Already done: nothing is captured.
-You can: install the extension from the setup checklist and log out and back in.
+Cause: WorkLens has no link to the extension. That is the case when the extension is not installed (on GNOME Wayland nothing else can tell WorkLens which window has focus), but also briefly at launch before the link has settled, and when there is no session bus to reach the extension on.
+Already done: nothing is captured while it shows.
+You can: if it stays, install the extension from the setup checklist and log out and back in; if it was only a moment after launch, it goes away by itself.
 Doctor: `extension`.
 
 ### Browser helper outdated
 
-Cause: the native-messaging helper that links your work browser profile to WorkLens is older than the app.
-Already done: browser windows stay hidden until it is replaced (they are not captured).
+Cause: the native-messaging helper that links your work browser profile to WorkLens speaks a different protocol than this app, or is an older build of the same protocol.
+Already done: if the app refused the helper's protocol, the helper cannot connect and browser windows stay hidden (they are not captured). If only its version differs, it stays connected and keeps working, and the notice is just a prompt to update.
 You can: open Settings, Browser helper, and install the helper again.
 Doctor: `browser-host`.
 
@@ -83,7 +83,7 @@ Doctor: `ipc-socket`, then `browser-host`.
 Cause: no OpenRouter key is saved.
 Already done: capture paused, because frames could not be summarised.
 You can: open Settings and add a key.
-Doctor: no line (the offline run does not call the network).
+Doctor: no check covers the key.
 
 ### API key rejected · capture paused
 
@@ -95,22 +95,22 @@ Doctor: no line.
 ### OpenRouter credits exhausted · capture paused
 
 Cause: OpenRouter answered 402: the account is out of credit.
-Already done: retries stopped and uploads paused; frames wait encrypted.
-You can: use Open OpenRouter to add credit; capture resumes on the next successful call.
+Already done: retries stopped and uploads paused, capture is paused, and frames wait encrypted.
+You can: use Open OpenRouter to add credit, then press Test key in Settings, OpenRouter. Capture stays paused until the key test succeeds, you save the key again, or a Stop & Summarize produces a draft.
 Doctor: no line.
 
 ### Spending cap reached · recording paused
 
-Cause: your OpenRouter spend reached the cap you set in Costs.
-Already done: recording paused so the bill cannot grow.
+Cause: the cost WorkLens has recorded locally for this calendar month reached the cap you set in Costs. (It is WorkLens's own tally, not your OpenRouter account's spend.)
+Already done: recording paused. Stop & Summarize still sends calls to produce your draft.
 You can: Raise cap (opens Costs), or leave it paused.
 Doctor: no line.
 
 ### 1 frame waiting encrypted
 
-Cause: a frame could not be summarised yet (offline, rate-limited, cap reached or a failed batch) and was set aside.
-Already done: it is kept encrypted for 24 hours and retried.
-You can: press Retry, or reconnect to the network. After 24 hours, or on Discard, it is purged.
+Cause: a frame could not be summarised yet (a failed batch, or the memory cap was reached) and was set aside.
+Already done: it is kept encrypted for 24 hours. While an API key exists, failed batches are retried every 10 minutes. A batch that failed for good (refusal or empty reply) is retried only by you.
+You can: press Retry. After 24 hours, or on Discard, the frames are purged.
 Doctor: no line.
 
 ### {count} frames waiting encrypted
@@ -120,7 +120,7 @@ Doctor: no line.
 
 ### Capture cap reached
 
-Cause: the session reached its limit on stored frames. (Per-event limits only show up in diagnostics, not as a notice.)
+Cause: the session reached its in-memory limit on frames. (Per-event limits only show up in diagnostics, not as a notice.)
 Already done: no more frames are kept for the session; events keep being recorded.
 You can: nothing needed; stop and summarise as usual.
 Doctor: no line.
@@ -143,9 +143,9 @@ Doctor: `keystore`.
 
 ### WorkLens is already running.
 
-Cause: a second copy was started.
+Cause: you started a second copy while the first did not answer. Normally the second launch just raises the first window and exits without a dialog; this dialog appears only when the running copy did not respond to that request within 2 seconds.
 Already done: the second copy exited.
-You can: look for the first one in the panel menu.
+You can: look for the first one in the panel menu; if it is frozen, quit it from there or end its process, then start WorkLens again.
 Doctor: no line.
 
 ### Update WorkLens or restore worklens.db.bak-{supported}
@@ -170,6 +170,13 @@ You can: run `worklens doctor` and read the failing line.
 Doctor: any.
 
 ## Other messages
+
+### Stop session and quit?
+
+Cause: you closed or quit WorkLens from the tray while a session is recording or summarising. If it is summarising, the dialog says quitting cancels the summary in progress.
+Already done: nothing yet; the dialog waits for your choice.
+You can: Stop and quit (recording stops and frames not yet summarised stay encrypted until you open WorkLens again; recorded events are kept), or Keep recording (Keep summarising).
+Doctor: no line.
 
 ### Batch {ordinal} couldn't be summarised
 
