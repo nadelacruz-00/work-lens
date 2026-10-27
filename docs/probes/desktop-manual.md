@@ -1,7 +1,7 @@
 chrome_wayland=pending chrome_xwayland=pending double_click_maximise=pending edge_resize=pending
-close_routing=pending no_tray_modal=pending exit_paths=pending tray=pending own_wm_class=pending
-startup=pending dialogs=pending modal_focus=pending layout=pending screenshots=pending
-reduced_motion=pending idle_cpu_pct=pending orca=pending inspector_release=pending browser_latency=pending
+close_routing=pending no_tray_modal=pending exit_paths=pending tray=pending own_wm_class=pending second_launch=pending hidden_window_returns=pending
+startup=pending dialogs=pending modal_focus=pending layout=pending screenshots=pending suspend_wake=pending suspend_timed_pause=pending lock_unlock=pending
+reduced_motion=pending idle_cpu_pct=pending orca=pending inspector_release=pending browser_latency=pending extension_reenable=pending openrouter_link=pending crash_lost_frames=pending
 
 # Desktop shell manual checklist
 
@@ -42,7 +42,11 @@ To find the app's process: `pid=$(pgrep -n -x worklens-desktop)`. The webview ru
 
 Each of these shows a small native dialog before any WorkLens window exists, and the process exits when you dismiss it (the dialog's own callback exits). Record `dialogs=` as pass only if all three behave.
 
-1. **Already running.** Start `target/release/worklens-desktop`, wait for its window, then start a second `target/release/worklens-desktop` in another terminal. The second shows "WorkLens is already running." and no window. Click OK, then `echo $?` in that terminal prints `0`. The first instance is unaffected. Quit the first one.
+1. **Already running.** A second launch asks the first to show its window and exits; the dialog is only the fallback when the first does not answer. Record `second_launch=` for a to c, and `dialogs=` (with steps 2 and 3) for c.
+
+   a. Start `target/release/worklens-desktop` and wait for its window. Minimise it, then in another terminal run `target/release/worklens-desktop; echo "exit=$?"`. The first window comes back to the front, focused; the terminal prints "WorkLens is already running." and `exit=0`; no dialog and no second window.
+   b. Start a recording in the first window and close it (it hides to the panel). Run `target/release/worklens-desktop; echo "exit=$?"` again: the hidden window shows again, still recording; `exit=0`. Stop & Summarize, then quit it from the window.
+   c. **Fallback dialog.** With nothing recording, start the first instance again, then freeze it so it cannot answer: `kill -STOP "$(pgrep -n -x worklens-desktop)"`. Run `target/release/worklens-desktop; echo "exit=$?"`: after about 2 seconds the dialog "WorkLens is already running." shows. Click OK: `exit=0`. Unfreeze the first with `kill -CONT "$(pgrep -n -x worklens-desktop)"` (it carries on as before) and quit it.
 2. **Couldn't start.** With WorkLens not running, in a throwaway data directory whose `worklens` folder cannot be opened:
 
    ```
@@ -119,6 +123,7 @@ The probe exercised the panel with a fake status (gnome-capture.md item 11). Her
    While recording, lock the login keyring (Passwords and Keys, right-click Login, Lock): the status bar reads "Keystore locked; capture paused" and the panel shows the degraded icon. Unlock it again (right-click Login, Unlock, enter your login password): back to the recording icon within a few seconds.
 6. **Summarising.** Pick Stop & Summarize: the status line reads "WorkLens · Summarising" until the draft arrives, then the idle icon.
 7. **Open.** Hide the window (close while recording), then pick Open WorkLens: it shows and takes focus.
+   **The tray going away.** Hide the window again (close while recording), then `gnome-extensions disable worklens@nadelacruz-00.github.io`: the panel icon goes and, within a second or two, the WorkLens window shows again on its own, with "Extension not running" in the status bar and the status pill reading "Degraded". Closing it now asks "Stop session and quit?" (pick "Keep recording"). Run `gnome-extensions enable worklens@nadelacruz-00.github.io`. Record `hidden_window_returns=`.
 8. **Quit.** Pick Quit while recording: the app exits.
 9. **CPU while hidden.** Start a recording, hide the window, then for 5 minutes:
 
@@ -174,6 +179,73 @@ The browser probe needs the app's event socket, so it runs with WorkLens not run
 2. Follow [browser-latency.md](browser-latency.md) from the top, in Chromium and in Zen/Firefox, including its idle run.
 3. Write the worst browser's p95 as `browser_focus_latency_ms=<value>` on line 3 of [gnome-capture.md](gnome-capture.md), and `pass` (p95 at most 500 ms) or `fail` as `browser_latency=` on line 4 of this file. A `fail` follows browser-latency.md's retune rule.
 
+## 11. Sleep, lock, extension restart and crash in a real session
+
+These are the promises the tests check only against fakes: work time restarts after a suspend, an unlock or an extension restart without you switching windows, the panel shows the right state after the extension comes back, and a crash is reported. Use your normal data directory and a recording of real work.
+
+To read the timeline, open another terminal and set these once (the CLI was built in [Before you start](#before-you-start); the offset is your local time zone in minutes):
+
+```
+db=~/.local/share/worklens/worklens.db
+tz=$(date +%z); off=$(( ${tz:0:1}1 * (10#${tz:1:2} * 60 + 10#${tz:3:2}) ))
+target/release/worklens day --db "$db" --tz-offset-minutes "$off" | tail -n 5
+```
+
+The last command prints today's last rows, one `HH:MM–HH:MM  app  title` line each; run it whenever a step says "read the timeline".
+
+1. **Suspend while recording.**
+
+   > **Warning:** this suspends the whole machine. Save your work in other apps first; network connections, calls and downloads in other apps drop while it sleeps.
+
+   Start a recording and work in one window (an editor) for 2 minutes. Note the time, then run `systemctl suspend`. Wait at least 2 minutes, wake the machine, and unlock if asked. Do not touch the keyboard focus: stay in the same editor window, and do not Alt+Tab. Wait 1 minute, then read the timeline: the editor's row before the suspend ends at the suspend time, and a new editor row starts at the wake (or the unlock) and runs to now. A gap with no new row until you switch windows is a `fail`. Record `suspend_wake=`.
+2. **Suspend across a timed pause.** (The same warning applies.) The timed-pause buttons arrive with the next update, so this step starts the pause from the web inspector of the debug build. Quit the release app, start `COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack npm@10.9.2 run tauri dev` in `apps/desktop`, start a recording and open the inspector (right-click, Inspect Element). In its Console run:
+
+   ```
+   window.__TAURI_INTERNALS__.invoke("pause_session", { untilMs: Date.now() + 60000 })
+   ```
+
+   The panel reads "WorkLens · Paused until HH:MM", one minute from now. Click into the editor, then right away run `systemctl suspend`, and wake the machine at least 2 minutes later, so the pause ended while it slept. Stay in the editor without switching windows. Within a few seconds of the wake the status pill reads "Recording" and the panel shows the recording icon; after 1 minute the timeline shows a new editor row starting at the wake. Record `suspend_timed_pause=`.
+3. **Lock and unlock.** While recording in the editor, lock the screen (Super+L), wait 2 minutes, unlock, and stay in the editor. After 1 minute the timeline shows the editor row ending at the lock and a new one starting at the unlock, without a window switch. Record `lock_unlock=`.
+4. **Extension disabled and enabled while recording.**
+
+   > **Warning:** while the extension is disabled the WorkLens panel icon is gone and nothing is recorded. Enable it again at the end of this step.
+
+   Start a recording in the editor and hide the WorkLens window (close glyph). Then:
+
+   ```
+   gnome-extensions disable worklens@nadelacruz-00.github.io
+   ```
+
+   - The WorkLens window shows again on its own (it was hidden to a panel icon that is gone), with "Extension not running" in the status bar and "Degraded" in the status pill.
+   - Click into the editor and wait 1 minute, then run:
+
+   ```
+   gnome-extensions enable worklens@nadelacruz-00.github.io
+   ```
+
+   - Within a few seconds the status bar clears and the pill reads "Recording" again.
+   - The panel icon is back and shows recording (not idle), and its first menu line reads "WorkLens · Recording" and the elapsed time.
+   - Click into the editor (the same window as before) without opening another one, wait 1 minute and read the timeline: the editor row before the disable ends at the disable, and a new editor row starts at the enable.
+   - Then pick Pause in the panel menu, disable and enable the extension again: the icon comes back as paused, with "WorkLens · Paused", and not idle. Pick Resume.
+
+   Record `extension_reenable=` (all of the above).
+5. **The "Open OpenRouter" link.** The link is on the "OpenRouter credits exhausted" notice, which shows when OpenRouter answers that the account has no credits. It needs an API key of an OpenRouter account with no credits left.
+
+   > **Warning:** this replaces the API key WorkLens uses. Keep your real key at hand (in your password manager or the OpenRouter dashboard) to put it back at the end.
+
+   Quit WorkLens. Store the empty account's key (`secret-tool` asks for it; nothing is echoed):
+
+   ```
+   secret-tool store --label='WorkLens OpenRouter API key' application com.nadelacruz.worklens item openrouter-api-key
+   ```
+
+   Start the app, record 2 minutes and Stop & Summarize. The status bar reads "OpenRouter credits exhausted · capture paused" with an "Open OpenRouter" button. Press it: your default browser opens `https://openrouter.ai/settings/credits`. Record `openrouter_link=`. Quit WorkLens and store your real key again with the same `secret-tool store` command.
+6. **A crash while recording.**
+
+   > **Warning:** this kills WorkLens without letting it save: the frames it held in memory (the last minutes of screenshots) are lost on purpose. Your timeline rows are kept.
+
+   Start a recording, work in the editor for 3 minutes, note the time, then run `kill -9 "$(pgrep -n -x worklens-desktop)"`. Start `target/release/worklens-desktop` again. The status bar reads "Frames from HH:MM–HH:MM were lost; your events were kept", the range ending about when you killed it. Its "Dismiss" button clears it. Record `crash_lost_frames=`.
+
 ## Results
 
 Fill in lines 1 to 4 at the top, then copy this table and the environment block into your notes (or below), one row per check. Result is `pass`, `fail` or `n/a`.
@@ -191,7 +263,9 @@ WorkLens commit (git rev-parse --short HEAD):
 |---------|-------|---------|----------|------|
 | 1 | `npm run tauri dev` starts and opens the window (`tauri_dev=` on gnome-capture.md line 2) |  | n/a |  |
 | 1 | Window opens without system title bar |  | n/a |  |
-| 2 | Already running, exit 0 |  | n/a |  |
+| 2 | Second launch shows the running window, exit 0, no dialog |  | n/a |  |
+| 2 | Second launch shows the hidden recording window |  | n/a |  |
+| 2 | Frozen first instance: "already running" dialog, exit 0 |  | n/a |  |
 | 2 | Couldn't start, exit 1 |  | n/a |  |
 | 2 | Database too new, exit 1 |  | n/a |  |
 | 3 | Drag (empty header, date, pills) |  |  |  |
@@ -211,6 +285,7 @@ WorkLens commit (git rev-parse --short HEAD):
 | 5 | Labels: Recording time, Paused, Summarising |  | n/a |  |
 | 5 | Pause, Resume, Stop & Summarize, Open, Quit act |  | n/a |  |
 | 5 | Hidden while recording: CPU under 1 % for 5 min |  | n/a |  |
+| 5 | Hidden window comes back when the extension is disabled |  | n/a |  |
 | 6 | wm_class is exactly com.nadelacruz.worklens |  | n/a |  |
 | 6 | If not: the real wm_class printed (write it in Note; WorkLens will record itself until fixed) | n/a | n/a |  |
 | 6 | Probe prints reason=self for the WorkLens window |  | n/a |  |
@@ -225,3 +300,11 @@ WorkLens commit (git rev-parse --short HEAD):
 | 9 | Orca reads the status bar |  | n/a |  |
 | 9 | Inspector only in the debug build |  | n/a |  |
 | 10 | Browser latency p95 at most 500 ms (value on gnome-capture.md line 3) |  | n/a |  |
+| 11 | Suspend while recording: new row at wake, no alt-tab |  | n/a |  |
+| 11 | Suspend across a 1-minute timed pause: recording and a new row at wake |  | n/a |  |
+| 11 | Lock and unlock: new row at unlock, no alt-tab |  | n/a |  |
+| 11 | Extension disable: window shows, banner; enable: banner clears |  | n/a |  |
+| 11 | Extension enable: same window resumes on the timeline |  | n/a |  |
+| 11 | Extension enable: panel icon recording (and paused) again, not idle |  | n/a |  |
+| 11 | "Open OpenRouter" opens the credits page |  | n/a |  |
+| 11 | kill -9 then relaunch: "Frames from HH:MM–HH:MM were lost" |  | n/a |  |

@@ -48,7 +48,8 @@ snapshots (R16), through one bridge module that tests mock.
   npm `@fontsource/playfair-display ^5.3.0`, `@fontsource/plus-jakarta-sans ^5.3.0`, `@fontsource/jetbrains-mono ^5.3.0`; cargo (desktop crate)
   `tauri-plugin-dialog = "2.8.3"`, `tauri-plugin-opener = "2.7.2"` (both used from Rust only, so no JS
   permission), `worklens-core` gains feature `tokio`, `tokio` (workspace, features `rt`,
-  `rt-multi-thread`, `sync`, `time`, `macros`, `process`), `futures-util = "0.3"`, `chrono = "0.4.45"`
+  `rt-multi-thread`, `sync`, `time`, `macros`, `process`, and `signal` for the SIGTERM/SIGINT quit ruled in
+  Task 9), `futures-util = "0.3"`, `chrono = "0.4.45"`
   (features `clock`), `tracing` (workspace), `rustix = { version = "1.1", features = ["fs"] }` under
   `cfg(unix)`; dev `tempfile`, `worklens-core` with `["tokio", "test-util"]`, `worklens-platform` with
   `["test-util"]`. If a plugin needs a newer `tauri` 2.x, bump within 2.x and say so in the report. Commit
@@ -322,7 +323,7 @@ IpcEvent, IpcError, RejectReason}`, `worklens_platform_linux_gnome::{GnomeConfig
 ```rust
 // ui.rs — every Rust→webview message; TauriSink emits `name()` with the payload; tests use RecordingSink
 pub enum UiEvent { Session(SessionView), Notice(NoticeChange), Pairing(PairingState), Summary(SummaryEvent),
-                   Toast(String), CloseRequested, WindowHidden(bool) }
+                   Toast(String), CloseRequested(&'static str /* the phase */), WindowHidden(bool) }
 impl UiEvent { pub fn name(&self) -> &'static str } // "session" "notice" "pairing" "summary" "toast" "close-requested" "window-hidden"
 pub trait UiSink: Send + Sync { fn emit(&self, event: UiEvent); }
 #[derive(Serialize, Clone, Debug, PartialEq)] #[serde(rename_all = "camelCase")]
