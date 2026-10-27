@@ -31,10 +31,15 @@ zip = { version = "=8.6.0", default-features = false }
 # Self dev-dependency: `cargo test -p worklens-core` builds core with its
 # `tokio` and `test-util` features, so the capture policy tests always run.
 worklens-core = { path = ".", features = ["tokio", "test-util"] }
+criterion = { version = "=0.8.2", default-features = false }
 insta = { version = "1.49.0", features = ["json", "yaml"] }
 tempfile.workspace = true
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread"] }
 wiremock = "0.6.5"
+
+[[bench]]
+name = "capture"
+harness = false
 
 [lints.rust]
 unsafe_code = "forbid"

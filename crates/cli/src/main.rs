@@ -7,6 +7,7 @@ mod day;
 mod doctor;
 mod eod;
 mod import_v1;
+mod logs;
 #[cfg(target_os = "linux")]
 mod probe;
 mod synth_fixture;
@@ -34,6 +35,8 @@ enum Command {
     /// Check the extension, pair file, keystore, browser helper, socket and database.
     #[cfg(target_os = "linux")]
     Doctor(doctor::Doctor),
+    /// Log tools: `logs stats` prints p50/p95/p99 per span name.
+    Logs(logs::Logs),
     /// Print one day's events from a WorkLens database.
     Day(day::Day),
     /// Write a deterministic synthetic fixture day (seeded; no real data).
@@ -80,6 +83,12 @@ fn main() {
         }
         Some(Command::Day(args)) => {
             if let Err(f) = day::run(args) {
+                eprintln!("worklens: {}", f.message);
+                exit(f.code);
+            }
+        }
+        Some(Command::Logs(args)) => {
+            if let Err(f) = logs::run(args) {
                 eprintln!("worklens: {}", f.message);
                 exit(f.code);
             }

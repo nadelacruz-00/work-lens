@@ -16,6 +16,7 @@
 mod audit;
 mod counters;
 mod logging;
+mod perf;
 mod redact;
 mod ring;
 #[cfg(any(test, feature = "test-util"))]
@@ -27,6 +28,7 @@ pub use logging::{
     KEEP_DAYS, LogGuard, default_log_dir, default_log_dir_from, flush_logs, init_default_logging,
     init_logging, is_log_name, open_logs, prune_logs,
 };
+pub use perf::{SPAN_BATCH_SEND, SPAN_CAPTURE, SPAN_PASS2, log_elapsed};
 pub use ring::{ErrorRecord, LastErrors, last_errors};
 
 #[cfg(test)]

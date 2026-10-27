@@ -366,3 +366,22 @@ fn an_unopenable_log_dir_is_an_error_not_a_panic() {
     // A path below a regular file cannot be created.
     assert!(open_logs(&file.path().join("logs"), 7).is_err());
 }
+
+#[test]
+fn a_timing_line_carries_only_the_span_and_elapsed_ms() {
+    let (_dir, lines, _) = logs(|| {
+        log_elapsed(SPAN_PASS2, std::time::Instant::now());
+    });
+    let line = lines
+        .iter()
+        .find(|l| l["fields"]["span"] == "pass2")
+        .expect("the timing line");
+    assert_eq!(line["level"], "INFO");
+    assert!(
+        line["fields"]["elapsed_ms"]
+            .as_f64()
+            .is_some_and(|ms| ms >= 0.0)
+    );
+    let keys: Vec<_> = line["fields"].as_object().expect("fields").keys().collect();
+    assert_eq!(keys.len(), 3, "{keys:?}");
+}

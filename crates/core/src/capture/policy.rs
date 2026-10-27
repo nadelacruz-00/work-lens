@@ -696,6 +696,7 @@ async fn tick<H: CaptureHost>(
         }
     };
     let expected_window = target.window_id;
+    let started = std::time::Instant::now();
     let shot = match capturer.capture(target).await {
         Ok(image) => {
             blocking
@@ -707,6 +708,9 @@ async fn tick<H: CaptureHost>(
         }
         Err(e) => Err(e),
     };
+    if shot.is_ok() {
+        crate::telemetry::log_elapsed(crate::telemetry::SPAN_CAPTURE, started);
+    }
     let Some(state) = shared.upgrade() else {
         tracing::debug!("frame dropped: the session ended during the capture");
         return false;
