@@ -92,4 +92,32 @@ describe("LiveWorkspace", () => {
     expect(container.querySelector("[data-mode]")).toBeNull();
     expect(screen.getByRole("button", { name: "Start recording" })).toBeInTheDocument();
   });
+
+  it("first overview failing still renders the workspace with the offline card", async () => {
+    mockWidth(1440);
+    bridge.handle("get_status", () => sessionView());
+    bridge.handle("get_day_overview", () => Promise.reject({ code: "store", message: "x" }));
+    bridge.handle("get_feed", () => ({ rows: [], hasEarlier: false, cursor: null }));
+    bridge.handle("get_failed_batches", () => []);
+    const { container } = render(
+      <NavProvider>
+        <NoticeHost>
+          <LiveWorkspace />
+        </NoticeHost>
+      </NavProvider>,
+    );
+    await flush();
+    expect(container.querySelector("[data-mode]")).toHaveAttribute("data-mode", "recording");
+    expect(screen.getByRole("button", { name: "Add task" })).toBeEnabled();
+  });
+
+  it("a subscribe that never settles does not hold the first load", async () => {
+    mockWidth(1440);
+    const bridgeModule = await import("../ipc/bridge");
+    const impl = vi.mocked(bridgeModule.subscribe).getMockImplementation();
+    vi.mocked(bridgeModule.subscribe).mockImplementation(((event: string, h: never) =>
+      event === "summary" ? new Promise(() => {}) : impl?.(event, h)) as never);
+    const { container } = await mount();
+    expect(container.querySelector("[data-mode]")).not.toBeNull();
+  });
 });

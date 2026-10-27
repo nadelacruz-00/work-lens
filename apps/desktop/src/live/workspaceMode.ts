@@ -24,16 +24,20 @@ export function useDayOverview(rev: number | null): DayOverview | null {
         .then((o) => {
           if (active) setOverview(o);
         })
-        .catch(() => undefined);
+        // A failed load must not hide the workspace: the first one falls back to "no draft".
+        .catch(() => {
+          if (active) setOverview((cur) => cur ?? { today: "", hasDraft: false, yesterday: null });
+        });
     };
-    // Subscribe first, so an event during the first load is not missed.
+    // Registered at once and the first load starts without waiting for it; a
+    // `summary` landing mid-load triggers another load.
     subscribe("summary", load)
       .then((un) => {
         if (active) unlisten = un;
         else un();
       })
-      .catch(() => undefined)
-      .finally(load);
+      .catch(() => undefined);
+    load();
     return () => {
       active = false;
       unlisten?.();
