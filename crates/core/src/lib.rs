@@ -22,6 +22,8 @@ pub mod session;
 pub mod settings;
 pub mod store;
 pub mod tasks;
+#[cfg(test)]
+mod test_logs;
 pub mod time;
 
 /// Boxed `Send` future returned by async trait methods.
