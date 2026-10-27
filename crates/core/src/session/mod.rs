@@ -324,6 +324,10 @@ pub struct SessionDeps {
     pub blocking: Arc<dyn BlockingExecutor>,
     pub capture: CaptureConfig,
     pub frames: FrameConfig,
+    /// The after-the-fact hidden apps at open (S6 passes the last list it
+    /// stored, so a hidden browser's events are dropped from launch on,
+    /// before the extension's list arrives).
+    pub hidden_apps: Vec<String>,
 }
 
 impl SessionDeps {
@@ -344,6 +348,7 @@ impl SessionDeps {
             blocking: Arc::new(TokioBlocking),
             capture: CaptureConfig::default(),
             frames: FrameConfig::default(),
+            hidden_apps: Vec::new(),
         }
     }
 }
@@ -517,7 +522,13 @@ impl Session {
             last_focus: None,
             pending: None,
             current_row: None,
-            hidden_apps: BTreeSet::new(),
+            hidden_apps: deps
+                .hidden_apps
+                .iter()
+                .map(|a| a.trim())
+                .filter(|a| !a.is_empty())
+                .map(str::to_owned)
+                .collect(),
             capture_paused: BTreeSet::new(),
             stopping: None,
             next_token: 0,

@@ -11,7 +11,7 @@
 //!   `version`; `settings_gate` (async) serialises `save_settings` (read →
 //!   store → replace), taken before the session mutex.
 //! * Every std mutex (`status`, `helper`, `last_focus`, `stop`,
-//!   `started_at`, `cli`) is held only for a copy in or out, never across an await,
+//!   `started_at`, `cli`, `sticky_hidden`) is held only for a copy in or out, never across an await,
 //!   and never while another of them is taken.
 //! * Stop & Summarize runs on its own task; the `stop` slot is occupied
 //!   from the command until that task has its outcome, and while it is the
@@ -196,6 +196,9 @@ pub struct AppCore {
     /// The `worklens` CLI the browser helper runs through
     /// (`helper::cli_path` at launch).
     cli: Mutex<PathBuf>,
+    /// Classes picked this session whose write to the extension's hidden
+    /// apps failed: kept hidden in core whatever the extension's list says.
+    sticky_hidden: Mutex<BTreeSet<String>>,
 }
 
 /// Degraded unless the platform reports focus and capture.
@@ -239,6 +242,9 @@ impl AppCore {
             sender.clone(),
             frame_keys.clone(),
         );
+        // The last hidden-apps list, so a hidden browser's events are
+        // dropped from launch on (the extension's list replaces it once read).
+        deps.hidden_apps = crate::commands::privacy::cached_hidden_apps(&parts.store);
         deps.capture = CaptureConfig::default()
             .with_period_ms(u64::from(settings.get().capture_period_s) * 1000);
         let session = Session::open(parts.store, deps).map_err(|e| {
@@ -305,6 +311,7 @@ impl AppCore {
             tray_generation: AtomicU64::new(0),
             disk_watch: OnceLock::new(),
             cli: Mutex::new(crate::helper::cli_path()),
+            sticky_hidden: Mutex::default(),
         });
         Ok((core, recovery))
     }
@@ -637,6 +644,19 @@ impl AppCore {
     /// The installed clipboard (`None` before launch installed one).
     pub fn clipboard(&self) -> Option<Arc<dyn Clipboard>> {
         self.clipboard.get().cloned()
+    }
+
+    /// See `sticky_hidden`.
+    pub(crate) fn sticky_hidden(&self) -> Vec<String> {
+        lock(&self.sticky_hidden).iter().cloned().collect()
+    }
+
+    pub(crate) fn stick_hidden(&self, class: &str) {
+        lock(&self.sticky_hidden).insert(class.to_owned());
+    }
+
+    pub(crate) fn unstick_hidden(&self, class: &str) {
+        lock(&self.sticky_hidden).remove(class);
     }
 
     /// The `worklens` CLI for the browser helper commands.

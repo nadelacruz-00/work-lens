@@ -17,7 +17,7 @@ beforeEach(() => {
 });
 afterEach(() => bridge.reset());
 
-async function mount(helper: HelperStatus | null, pairing: PairingState, onHelper = vi.fn()) {
+async function mount(helper: HelperStatus | null | undefined, pairing: PairingState, onHelper = vi.fn()) {
   render(
     <NoticeHost>
       <HelperStrip helper={helper} pairing={pairing} onHelper={onHelper} />
@@ -94,5 +94,20 @@ describe("HelperStrip", () => {
   it("shows the pending-profile badge", async () => {
     await mount(helperStatus(), pairingState({ connectedBrowsers: ["firefox"], pending: [profile(), profile({ id: 2 })] }));
     expect(screen.getByRole("img", { name: "2 pending" })).toBeInTheDocument();
+  });
+
+  it("is neutral while the helper status loads", async () => {
+    await mount(undefined, pairingState());
+    expect(screen.getByText("Checking the browser helper\u2026")).toBeInTheDocument();
+    expect(screen.queryByRole("button")).toBeNull();
+  });
+
+  it("an outdated browser offers Update helper", async () => {
+    bridge.handle("install_browser_helper", () => helperStatus());
+    await mount(helperStatus(["installed", "outdated"]), pairingState({ connectedBrowsers: ["firefox"] }));
+    expect(screen.getByText("Helper connected \u00b7 firefox")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Update helper" }));
+    await flush();
+    expect(bridge.calls.filter((c) => c.cmd === "install_browser_helper")).toHaveLength(1);
   });
 });

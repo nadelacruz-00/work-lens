@@ -275,12 +275,14 @@ export const copy = {
   privacy: {
     helper: {
       title: "Browser helper",
+      checking: "Checking the browser helper\u2026",
       notInstalled: "Browser helper not installed",
       notConnected: "Helper not connected",
       connected: "Helper connected \u00b7 {browsers}",
       pairingFailed: "Pairing failed",
       pairingFailedHelp: "Open the WorkLens extension's options and choose Reset pairing",
       install: "Install helper",
+      update: "Update helper",
     },
     profiles: {
       title: "Browser profiles",

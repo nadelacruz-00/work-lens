@@ -148,6 +148,11 @@ pub struct FakePlatform {
     ext_settings: Mutex<ExtensionSettings>,
     settings_patches: Mutex<Vec<ExtensionSettingsPatch>>,
     settings_error: Mutex<Option<CaptureError>>,
+    /// Whether a pick adds its class to `hidden_apps` (the extension skips
+    /// it when disabled mid-pick).
+    pick_writes_list: AtomicBool,
+    /// While set, `set_extension_settings` fails (reads still answer).
+    writes_fail: AtomicBool,
 }
 
 impl Default for FakePlatform {
@@ -184,6 +189,8 @@ impl FakePlatform {
             }),
             settings_patches: Mutex::default(),
             settings_error: Mutex::new(None),
+            pick_writes_list: AtomicBool::new(true),
+            writes_fail: AtomicBool::new(false),
         }
     }
 
@@ -242,6 +249,15 @@ impl FakePlatform {
     pub fn set_settings_error(&self, e: Option<CaptureError>) {
         *lock(&self.settings_error) = e;
     }
+    /// Whether a successful pick adds its class to the hidden apps.
+    pub fn set_pick_writes_list(&self, writes: bool) {
+        self.pick_writes_list.store(writes, Ordering::SeqCst);
+    }
+    /// While true, `set_extension_settings` fails with a backend error (the
+    /// patch is still recorded, never applied).
+    pub fn set_settings_writes_fail(&self, fail: bool) {
+        self.writes_fail.store(fail, Ordering::SeqCst);
+    }
     pub fn relink_count(&self) -> usize {
         self.relinks.load(Ordering::SeqCst)
     }
@@ -282,7 +298,10 @@ impl Platform for FakePlatform {
     fn pick_window<'a>(&'a self) -> BoxFuture<'a, Result<String, CaptureError>> {
         let next = lock(&self.picks).pop_front();
         // Like the extension: a picked class joins its hidden-apps list.
-        if let Some(Ok(class)) = &next {
+        if let Some(Ok(class)) = next
+            .as_ref()
+            .filter(|_| self.pick_writes_list.load(Ordering::SeqCst))
+        {
             let mut cur = lock(&self.ext_settings);
             if !cur.hidden_apps.contains(class) {
                 cur.hidden_apps.push(class.clone());
@@ -328,7 +347,11 @@ impl Platform for FakePlatform {
         patch: &'a ExtensionSettingsPatch,
     ) -> BoxFuture<'a, Result<(), CaptureError>> {
         lock(&self.settings_patches).push(patch.clone());
-        let result = match lock(&self.settings_error).clone() {
+        let write_error = self
+            .writes_fail
+            .load(Ordering::SeqCst)
+            .then(|| CaptureError::Backend("fake: write refused".into()));
+        let result = match lock(&self.settings_error).clone().or(write_error) {
             Some(e) => Err(e),
             None if patch
                 .idle_threshold_minutes

@@ -232,6 +232,13 @@ async fn get_privacy(core: Core<'_>) -> Result<privacy::PrivacyView, CommandErro
 }
 
 #[tauri::command]
+async fn get_helper_status(
+    core: Core<'_>,
+) -> Result<Option<crate::helper::HelperStatus>, CommandError> {
+    privacy::get_helper_status(&core).await
+}
+
+#[tauri::command]
 async fn approve_profile(core: Core<'_>, id: i64) -> Result<PairingState, CommandError> {
     privacy::approve_profile(&core, id).await
 }
@@ -259,7 +266,10 @@ async fn pick_window_to_hide(core: Core<'_>) -> Result<Option<String>, CommandEr
 }
 
 #[tauri::command]
-async fn unhide_app(core: Core<'_>, wm_class: String) -> Result<Vec<String>, CommandError> {
+async fn unhide_app(
+    core: Core<'_>,
+    wm_class: String,
+) -> Result<Vec<privacy::HiddenAppView>, CommandError> {
     privacy::unhide_app(&core, wm_class).await
 }
 
@@ -325,6 +335,7 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         summary_progress,
         assign_title,
         get_privacy,
+        get_helper_status,
         approve_profile,
         ignore_profile,
         revoke_profile,

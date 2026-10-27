@@ -128,6 +128,13 @@ describe("RulesEditor", () => {
     expect(pattern()).toHaveValue("");
   });
 
+  it("a long pattern's Delete label is cut to 60 characters", async () => {
+    const long = "x".repeat(300);
+    await mount([{ ...rule, pattern: long }]);
+    const del = screen.getByRole("button", { name: `Delete rule ${"x".repeat(60)}\u2026` });
+    expect(del).toBeInTheDocument();
+  });
+
   it("with no projects yet the form asks for a new one", async () => {
     await mount([], []);
     expect(screen.getByLabelText("Project")).toHaveValue("new");

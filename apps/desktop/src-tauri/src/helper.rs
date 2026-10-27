@@ -91,7 +91,7 @@ async fn run(cli: &Path, args: &[&str]) -> Result<Vec<u8>, CommandError> {
     // open for writing in a process forked meanwhile: ETXTBSY, retried.
     for _ in 0..5 {
         match &child {
-            Err(e) if e.raw_os_error() == Some(26) && cfg!(target_os = "linux") => {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 child = spawn();
             }

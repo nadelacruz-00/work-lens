@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { SurfaceCard } from "../components/primitives/SurfaceCard";
 import { copy } from "../copy";
-import { getPrivacy } from "../ipc/commands";
+import { getHelperStatus, getPrivacy } from "../ipc/commands";
 import type { HelperStatus, PairingState, PrivacyView } from "../ipc/types";
 import { useNav } from "../layout/nav";
 import { useCommand } from "../notices/NoticeHost";
@@ -44,12 +44,20 @@ export function Privacy() {
 
   const load = useCallback(() => {
     void command(getPrivacy()).then((v) => {
-      if (!v) return;
-      setView(v);
-      setHelper(v.helper);
+      if (v) setView(v);
     });
   }, [command]);
   useEffect(load, [load]);
+  // On its own, once: a slow or hung CLI never holds the other sections.
+  useEffect(() => {
+    let active = true;
+    void command(getHelperStatus()).then((h) => {
+      if (active) setHelper(h === undefined ? null : h);
+    });
+    return () => {
+      active = false;
+    };
+  }, [command]);
 
   const loaded = view !== null;
   useEffect(() => {
@@ -65,7 +73,7 @@ export function Privacy() {
     <div className="flex min-w-0 max-w-[960px] flex-col gap-4">
       {heading}
       <Section id="privacy-helper">
-        <HelperStrip helper={helper ?? null} pairing={pairing} onHelper={setHelper} />
+        <HelperStrip helper={helper} pairing={pairing} onHelper={setHelper} />
       </Section>
       <Section id="privacy-profiles" title={copy.privacy.profiles.title}>
         <PairingList pairing={pairing} onPairing={setActed} />

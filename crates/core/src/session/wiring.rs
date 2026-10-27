@@ -345,6 +345,8 @@ impl SessionState {
         // tab titles and URLs too (an open one ends now), and its later
         // events are dropped while it is hidden (`family_hidden`).
         if let Some(family) = browser_family(app_id) {
+            // A family event buffered before the hide authorises nothing.
+            self.gate.forget_family(family);
             let browser_ids = self.rows_to_hide(day, |source, _, browser| {
                 source == "browser" && browser.and_then(browser_family) == Some(family)
             })?;

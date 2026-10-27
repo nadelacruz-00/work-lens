@@ -27,7 +27,6 @@ export const helperStatus = (states: HelperStatus["browsers"][number]["state"][]
 });
 
 export const privacyView = (over: Partial<PrivacyView> = {}): PrivacyView => ({
-  helper: helperStatus(),
   pairing: pairingState({ connectedBrowsers: ["firefox"] }),
   hiddenApps: [],
   rules: [],

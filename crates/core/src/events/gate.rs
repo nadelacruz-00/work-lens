@@ -527,6 +527,14 @@ impl Gate {
         self.previous.retain(|p| p.profile != key);
     }
 
+    /// An app of browser `family` was hidden: drop the family's buffered
+    /// events, so none can authorise a later focus of another window class
+    /// of that family. The current decision and the revocable previous set
+    /// are left alone.
+    pub fn forget_family(&mut self, family: BrowserFamily) {
+        self.recent.retain(|r| r.family != Some(family));
+    }
+
     /// The session wrote `event_id` as the shell row of the current focus.
     /// Needed so the row can be revoked after focus has moved on.
     pub fn on_row_written(&mut self, event_id: i64) {

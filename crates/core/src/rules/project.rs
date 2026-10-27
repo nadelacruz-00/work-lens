@@ -130,6 +130,20 @@ fn starts_with_flags(p: &str) -> bool {
             .all(|c| matches!(c, 'i' | 'm' | 's' | 'u' | 'U' | 'x' | 'R' | '-'))
 }
 
+/// The reason line of a regex error: the crate's message repeats the
+/// pattern and a caret above an `error: ...` line; only that reason is kept
+/// (the last non-empty line, without the `error: ` prefix).
+fn regex_reason(message: &str) -> String {
+    let last = message
+        .lines()
+        .map(str::trim)
+        .rfind(|l| !l.is_empty())
+        .unwrap_or("");
+    last.strip_prefix("error:")
+        .map_or(last, str::trim)
+        .to_owned()
+}
+
 impl Rule {
     pub fn compile(
         pattern: &str,
@@ -154,7 +168,7 @@ impl Rule {
                 let re = RegexBuilder::new(&src)
                     .size_limit(REGEX_SIZE_LIMIT)
                     .build()
-                    .map_err(|e| RuleError::InvalidRegex(e.to_string()))?;
+                    .map_err(|e| RuleError::InvalidRegex(regex_reason(&e.to_string())))?;
                 Matcher::Regex(re)
             }
         };
@@ -322,7 +336,8 @@ pub fn delete_rule(store: &Store, id: i64) -> Result<bool, StoreError> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuleTarget<'a> {
     Existing(i64),
-    /// A project to create; a name that exists (any case) is that project.
+    /// A project to create; a name that exists (any case) is that project,
+    /// un-archived if it was archived.
     New(&'a str),
 }
 
@@ -367,7 +382,12 @@ pub fn add_rule(
             id
         }
         RuleTarget::New(name) => match crate::projects::create(store, name) {
-            Ok(id) | Err(crate::projects::ProjectError::Duplicate(id)) => id,
+            Ok(id) => id,
+            // An archived project of that name is offered again.
+            Err(crate::projects::ProjectError::Duplicate(id)) => {
+                crate::projects::unarchive(store, id)?;
+                id
+            }
             Err(e) => return Err(e.into()),
         },
     };
@@ -518,6 +538,49 @@ mod tests {
         };
         assert!(msg.contains("unclosed group"), "{msg}");
         assert!(e.to_string().contains("unclosed group"));
+    }
+
+    #[test]
+    fn invalid_regex_message_is_only_its_error_line() {
+        let e = Rule::compile("(secret-client", RuleKind::Title, RuleMode::Regex).unwrap_err();
+        let RuleError::InvalidRegex(msg) = &e else {
+            panic!("wrong error: {e:?}");
+        };
+        assert_eq!(msg, "unclosed group");
+        let e = Rule::compile(r"(\w{100}){100}", RuleKind::Title, RuleMode::Regex).unwrap_err();
+        let RuleError::InvalidRegex(msg) = &e else {
+            panic!("wrong error: {e:?}");
+        };
+        assert!(!msg.contains('\n') && !msg.contains("\\w"), "{msg}");
+        assert!(!msg.is_empty());
+    }
+
+    #[test]
+    fn a_new_project_naming_an_archived_one_unarchives_it() {
+        let s = Store::open_in_memory().unwrap();
+        let id = crate::projects::create(&s, "Client A").unwrap();
+        s.conn()
+            .execute("UPDATE projects SET archived = 1 WHERE id = ?1", [id])
+            .unwrap();
+        assert!(crate::projects::list(&s).unwrap().is_empty());
+        let row = add_rule(
+            &s,
+            "a",
+            RuleKind::Title,
+            RuleMode::Substring,
+            RuleTarget::New("client a"),
+        )
+        .unwrap();
+        assert_eq!(row.project_id, id);
+        assert_eq!(
+            crate::projects::list(&s)
+                .unwrap()
+                .iter()
+                .map(|p| p.id)
+                .collect::<Vec<_>>(),
+            vec![id],
+            "selectable again"
+        );
     }
 
     #[test]

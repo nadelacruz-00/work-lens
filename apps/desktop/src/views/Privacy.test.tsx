@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NavProvider, useNav } from "../layout/nav";
 import { NoticeHost } from "../notices/NoticeHost";
 import { installBridgeMock, type BridgeMock } from "../test/bridge-mock";
-import { pairingState, privacyView, profile } from "../test/privacy-fixture";
+import { helperStatus, pairingState, privacyView, profile } from "../test/privacy-fixture";
 import { mockWidth } from "../test/session-fixture";
 import { Privacy } from "./Privacy";
 
@@ -18,6 +18,7 @@ beforeEach(() => {
   bridge = installBridgeMock();
   bridge.handle("get_notices", () => ({ seq: 0, active: [] }));
   bridge.handle("get_privacy", () => privacyView());
+  bridge.handle("get_helper_status", () => helperStatus());
   bridge.handle("get_pairing_state", () => pairingState({ connectedBrowsers: ["firefox"] }));
 });
 afterEach(() => bridge.reset());
@@ -74,5 +75,21 @@ describe("Privacy", () => {
     act(() => bridge.emit("pairing", pairingState({ version: 5, pending: [profile()], connectedBrowsers: ["firefox"] })));
     await flush();
     expect(screen.getByText("Work")).toBeInTheDocument();
+  });
+
+  it("a slow helper status never holds the other sections, and reloads don't re-run it", async () => {
+    let answer: (v: unknown) => void = () => {};
+    bridge.handle("get_helper_status", () => new Promise((r) => (answer = r)));
+    bridge.handle("pick_window_to_hide", () => "Code");
+    await mount();
+    expect(screen.getByText("Checking the browser helper\u2026")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Hidden apps" })).toBeInTheDocument();
+    act(() => screen.getByRole("button", { name: "Choose window to hide" }).click());
+    await flush();
+    await flush();
+    expect(bridge.calls.filter((c) => c.cmd === "get_privacy")).toHaveLength(2);
+    expect(bridge.calls.filter((c) => c.cmd === "get_helper_status")).toHaveLength(1);
+    await act(async () => answer(helperStatus()));
+    expect(screen.getByText("Helper connected \u00b7 firefox")).toBeInTheDocument();
   });
 });

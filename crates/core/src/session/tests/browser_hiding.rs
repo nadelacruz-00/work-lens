@@ -204,3 +204,23 @@ async fn set_hidden_apps_restores_the_family_rule_without_touching_rows() {
         Some(BrowserOutcome::Stored { .. })
     ));
 }
+
+#[tokio::test]
+async fn hiding_a_browser_forgets_its_familys_gate_events() {
+    let h = recording_two_browsers().await;
+    // A Firefox work tab reported just before the hide...
+    assert!(matches!(
+        send(&h, "firefox", FIREFOX_TOKEN, "Docs").await,
+        Some(BrowserOutcome::Stored { .. })
+    ));
+    h.session.hide_app("firefox", &day()).await.unwrap();
+    // ...must not authorise another Firefox-family window class.
+    h.focus(win("firefox-esr", "Docs — Mozilla Firefox", 4, h.now()))
+        .await;
+    h.advance(1_000).await;
+    let row = h.shell_rows().await.pop().expect("the firefox-esr row");
+    assert!(row.hidden, "{row:?}");
+    assert_eq!(row.hidden_reason.as_deref(), Some("no_work_signal"));
+    assert_eq!(h.capturer.calls(), 0);
+    h.assert_privacy().await;
+}

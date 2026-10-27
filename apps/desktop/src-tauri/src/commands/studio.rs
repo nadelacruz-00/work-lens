@@ -74,7 +74,8 @@ pub struct DraftView {
     pub done: Vec<ItemView>,
     pub in_progress: Vec<ItemView>,
     pub up_next: Vec<ItemView>,
-    /// Every project, by id.
+    /// The projects a title can be assigned to (not archived, by name);
+    /// rendered drafts name archived ones too (`projects::all`).
     pub projects: Vec<ProjectView>,
 }
 
@@ -287,8 +288,9 @@ pub async fn get_studio(core: &AppCore) -> Result<StudioView, CommandError> {
     let (draft, yesterday, spans) = core
         .session
         .with_store(|s| -> Result<_, StoreError> {
-            let projects = projects::all(s)?;
-            let draft = drafts::latest_draft(s, today.day)?.map(|d| draft_view(&d, &projects));
+            // Assign targets: archived projects are not offered.
+            let targets = projects::list(s)?;
+            let draft = drafts::latest_draft(s, today.day)?.map(|d| draft_view(&d, &targets));
             let yesterday = drafts::effective_yesterday_ref(s, today.day)?;
             let spans = sessions::day_sessions(s, &today)?;
             Ok((draft, yesterday, spans))
@@ -1336,6 +1338,31 @@ mod tests {
                 id: p,
                 name: "Client A".into()
             }]
+        );
+    }
+
+    #[tokio::test]
+    async fn draft_projects_offer_only_unarchived_ones() {
+        let t = TestCore::build();
+        let b = add_project(&t, "Project B").await;
+        let a = add_project(&t, "Client A").await;
+        t.core
+            .session
+            .with_store(|s| {
+                s.test_conn()
+                    .execute("UPDATE projects SET archived = 1 WHERE id = ?1", [b])
+                    .expect("archived")
+            })
+            .await;
+        add_draft(&t, today(&t), &sample(), T0).await;
+        let studio = get_studio(&t.core).await.expect("studio");
+        assert_eq!(
+            studio.draft.expect("draft").projects,
+            vec![ProjectView {
+                id: a,
+                name: "Client A".into()
+            }],
+            "an archived project is no assign target"
         );
     }
 

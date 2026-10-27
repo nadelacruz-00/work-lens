@@ -17,7 +17,9 @@ beforeEach(() => {
 });
 afterEach(() => bridge.reset());
 
-async function mount(apps: string[] | null, onChanged = vi.fn()) {
+const app = (wmClass: string, label: string) => ({ wmClass, label });
+
+async function mount(apps: { wmClass: string; label: string }[] | null, onChanged = vi.fn()) {
   const out = render(
     <NoticeHost>
       <HiddenApps apps={apps} onChanged={onChanged} />
@@ -35,13 +37,13 @@ describe("HiddenApps", () => {
     expect(screen.getByText(NOTE)).toBeInTheDocument();
     empty.unmount();
 
-    bridge.handle("unhide_app", () => ["org.gnome.Nautilus"]);
-    const listed = await mount(["org.gnome.Nautilus", "code"]);
+    bridge.handle("unhide_app", () => [app("org.gnome.Nautilus", "Nautilus")]);
+    const listed = await mount([app("org.gnome.Nautilus", "Nautilus"), app("code", "Code")]);
     const items = screen.getAllByRole("listitem");
-    expect(items.map((li) => li.textContent)).toEqual(["org.gnome.NautilusUnhide", "codeUnhide"]);
+    expect(items.map((li) => li.textContent)).toEqual(["NautilusUnhide", "CodeUnhide"]);
     expect(screen.queryByText("Nothing hidden yet")).toBeNull();
     expect(screen.getByRole("button", { name: "Choose window to hide" })).toBeInTheDocument();
-    fireEvent.click(within(items[1]!).getByRole("button", { name: "Unhide code" }));
+    fireEvent.click(within(items[1]!).getByRole("button", { name: "Unhide Code" }));
     await flush();
     expect(calls("unhide_app")).toEqual([{ cmd: "unhide_app", args: { wmClass: "code" } }]);
     expect(listed.onChanged).toHaveBeenCalled();

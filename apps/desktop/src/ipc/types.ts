@@ -296,12 +296,18 @@ export interface RuleRowView {
 
 export type ProjectChoice = { existing: number } | { new: string };
 
+export interface HiddenAppView {
+  /** What Unhide sends back. */
+  wmClass: string;
+  /** The app's display label (as the picker's toast names it). */
+  label: string;
+}
+
+/** Everything but the helper status (`getHelperStatus`, read on its own). */
 export interface PrivacyView {
-  /** null when the CLI is missing or didn't answer. */
-  helper: HelperStatus | null;
   pairing: PairingState;
-  /** The extension's hidden apps (window classes); null when the extension is unavailable. */
-  hiddenApps: string[] | null;
+  /** The hidden apps; null when the GNOME extension is unavailable. */
+  hiddenApps: HiddenAppView[] | null;
   rules: RuleRowView[];
   /** The projects a rule can point at. */
   projects: ProjectRef[];

@@ -10,6 +10,8 @@ use worklens_core::reports::feed::app_label;
 use worklens_core::rules::project::{
     self, AddRuleError, RuleError, RuleKind, RuleMode, RuleRow, RuleTarget,
 };
+use worklens_core::settings;
+use worklens_core::store::Store;
 use worklens_platform::{CaptureError, ExtensionSettingsPatch};
 
 use crate::core::AppCore;
@@ -23,16 +25,16 @@ pub const MAX_NEVER_INCLUDE: usize = 50;
 /// ...of at most this many characters each.
 pub const MAX_NEVER_INCLUDE_CHARS: usize = 200;
 
-/// The whole Privacy view.
+/// The Privacy view but the helper status, which is read on its own
+/// ([`get_helper_status`]) so a slow CLI never holds the rest up.
 #[derive(Serialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct PrivacyView {
-    /// `None` when the CLI is missing or did not answer.
-    pub helper: Option<HelperStatus>,
     pub pairing: PairingState,
-    /// The extension's hidden apps (`wm_class` values); `None` when the
-    /// GNOME extension is unavailable.
-    pub hidden_apps: Option<Vec<String>>,
+    /// The hidden apps (the extension's list, plus any class whose pick the
+    /// extension failed to store this session); `None` when the GNOME
+    /// extension is unavailable.
+    pub hidden_apps: Option<Vec<HiddenAppView>>,
     pub rules: Vec<RuleRowView>,
     /// The projects a rule can point at (archived ones left out).
     pub projects: Vec<ProjectRefView>,
@@ -50,6 +52,23 @@ pub struct RuleRowView {
     pub mode: &'static str,
     pub project_id: i64,
     pub project: String,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct HiddenAppView {
+    pub wm_class: String,
+    /// `reports::feed::app_label`, as the picker's toast names it.
+    pub label: String,
+}
+
+fn hidden_views(list: &[String]) -> Vec<HiddenAppView> {
+    list.iter()
+        .map(|w| HiddenAppView {
+            wm_class: w.clone(),
+            label: app_label(w),
+        })
+        .collect()
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -122,15 +141,53 @@ fn platform_error(context: &'static str, e: &CaptureError) -> CommandError {
     CommandError::new("platform")
 }
 
+/// The settings key of the last hidden-apps list core used (JSON array):
+/// loaded at launch so a hidden browser stays hidden before the extension's
+/// list arrives.
+pub const HIDDEN_APPS_KEY: &str = "hidden_apps_cache";
+
+/// The cached list (empty when none or unreadable).
+pub(crate) fn cached_hidden_apps(store: &Store) -> Vec<String> {
+    match settings::get_text(store, HIDDEN_APPS_KEY) {
+        Ok(Some(json)) => serde_json::from_str(&json).unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "cached hidden apps unreadable");
+            Vec::new()
+        }),
+        Ok(None) => Vec::new(),
+        Err(e) => {
+            tracing::warn!(error = %e, "cached hidden apps not read");
+            Vec::new()
+        }
+    }
+}
+
+/// Hands `base` plus the classes whose pick the extension did not store
+/// (`AppCore::sticky_hidden`) to the session and caches that list; returns it.
+async fn apply_hidden_apps(core: &AppCore, base: Vec<String>) -> Vec<String> {
+    let mut list = base;
+    for class in core.sticky_hidden() {
+        if !list.contains(&class) {
+            list.push(class);
+        }
+    }
+    core.session.set_hidden_apps(list.clone()).await;
+    let json = serde_json::to_string(&list).unwrap_or_else(|_| "[]".into());
+    if let Err(e) = core
+        .session
+        .with_store(|s| settings::set_text(s, HIDDEN_APPS_KEY, &json))
+        .await
+    {
+        tracing::warn!(error = %e, "hidden apps not cached");
+    }
+    list
+}
+
 /// Reads the extension's hidden apps and hands them to the session (the
 /// browser-family rule survives restarts); `None` when the extension is
 /// unavailable. Also run after each `Link(Paired)`.
 pub(crate) async fn sync_hidden_apps(core: &AppCore) -> Option<Vec<String>> {
     match core.platform.extension_settings().await {
-        Ok(s) => {
-            core.session.set_hidden_apps(s.hidden_apps.clone()).await;
-            Some(s.hidden_apps)
-        }
+        Ok(s) => Some(apply_hidden_apps(core, s.hidden_apps).await),
         Err(e) => {
             tracing::debug!(error = %e, "extension settings unavailable");
             None
@@ -138,13 +195,14 @@ pub(crate) async fn sync_hidden_apps(core: &AppCore) -> Option<Vec<String>> {
     }
 }
 
+/// The browser helper's status; `None` when the CLI is missing, fails or
+/// times out.
+pub async fn get_helper_status(core: &AppCore) -> Result<Option<HelperStatus>, CommandError> {
+    Ok(helper::helper_status(&core.cli_path()).await.ok())
+}
+
 pub async fn get_privacy(core: &AppCore) -> Result<PrivacyView, CommandError> {
-    let cli = core.cli_path();
-    let (helper, hidden_apps) = futures_util::future::join(
-        async { helper::helper_status(&cli).await.ok() },
-        sync_hidden_apps(core),
-    )
-    .await;
+    let hidden_apps = sync_hidden_apps(core).await;
     let pairing = core.emit_pairing().await?;
     let (rules, projects) = core
         .session
@@ -165,9 +223,8 @@ pub async fn get_privacy(core: &AppCore) -> Result<PrivacyView, CommandError> {
         })
         .await?;
     Ok(PrivacyView {
-        helper,
         pairing,
-        hidden_apps,
+        hidden_apps: hidden_apps.as_deref().map(hidden_views),
         rules,
         projects,
         never_include: core.settings.get().never_include,
@@ -215,7 +272,11 @@ impl Drop for Picking<'_> {
 /// The Shell's window picker: "Pick a window on screen…" while it runs;
 /// the picked app is hidden after the fact for the local today (and the
 /// current recording) and its label returned. No pick (Timeout, Escape)
-/// is `None`. The extension adds the class to its own hidden-apps list.
+/// is `None`. The extension adds the class to its own hidden-apps list
+/// during the pick, but skips it when disabled mid-pick: the app checks the
+/// list and writes the class itself. When that fails the pick is a
+/// `platform` error (no "hidden" toast) and core keeps the class hidden for
+/// the session.
 pub async fn pick_window_to_hide(core: &AppCore) -> Result<Option<String>, CommandError> {
     let picked = {
         core.notices.set(Condition::Picking, NoticePayload::None);
@@ -233,12 +294,50 @@ pub async fn pick_window_to_hide(core: &AppCore) -> Result<Option<String>, Comma
     let today = core.zone.today(core.clock.now_ms());
     let rows = core.session.hide_app(&class, &today).await?;
     tracing::info!(rows, "app hidden from the picker");
-    Ok(Some(app_label(&class)))
+    match ensure_listed(core, &class).await {
+        Ok(list) => {
+            apply_hidden_apps(core, list).await;
+            Ok(Some(app_label(&class)))
+        }
+        Err(e) => {
+            core.stick_hidden(&class);
+            let cached = core.session.with_store(cached_hidden_apps).await;
+            apply_hidden_apps(core, cached).await;
+            Err(e)
+        }
+    }
+}
+
+/// The extension's hidden apps with `class` in them (written when the
+/// pick did not store it).
+async fn ensure_listed(core: &AppCore, class: &str) -> Result<Vec<String>, CommandError> {
+    let mut list = core
+        .platform
+        .extension_settings()
+        .await
+        .map_err(|e| platform_error("read hidden apps", &e))?
+        .hidden_apps;
+    if list.iter().any(|a| a == class) {
+        return Ok(list);
+    }
+    list.push(class.to_owned());
+    core.platform
+        .set_extension_settings(&ExtensionSettingsPatch {
+            hidden_apps: Some(list.clone()),
+            idle_threshold_minutes: None,
+        })
+        .await
+        .map_err(|e| platform_error("write hidden apps", &e))?;
+    tracing::info!("picked app written to the extension's hidden apps");
+    Ok(list)
 }
 
 /// Takes `wm_class` off the extension's hidden apps, then off the
-/// session's; the extension's list as written.
-pub async fn unhide_app(core: &AppCore, wm_class: String) -> Result<Vec<String>, CommandError> {
+/// session's (and the cache); the hidden apps as they are now.
+pub async fn unhide_app(
+    core: &AppCore,
+    wm_class: String,
+) -> Result<Vec<HiddenAppView>, CommandError> {
     let current = core
         .platform
         .extension_settings()
@@ -257,8 +356,10 @@ pub async fn unhide_app(core: &AppCore, wm_class: String) -> Result<Vec<String>,
         .await
         .map_err(|e| platform_error("write hidden apps", &e))?;
     core.session.unhide_app(&wm_class).await?;
+    core.unstick_hidden(&wm_class);
+    let list = apply_hidden_apps(core, list).await;
     tracing::info!("app unhidden");
-    Ok(list)
+    Ok(hidden_views(&list))
 }
 
 fn add_rule_error(e: AddRuleError) -> CommandError {
@@ -443,11 +544,22 @@ mod tests {
             .collect()
     }
 
+    fn app(wm_class: &str, label: &str) -> HiddenAppView {
+        HiddenAppView {
+            wm_class: wm_class.into(),
+            label: label.into(),
+        }
+    }
+
     #[tokio::test]
     async fn missing_cli_gives_null_helper() {
         let t = TestCore::build();
+        assert_eq!(
+            get_helper_status(&t.core).await.expect("status"),
+            None,
+            "TestCore's CLI does not exist"
+        );
         let view = get_privacy(&t.core).await.expect("view");
-        assert_eq!(view.helper, None, "TestCore's CLI does not exist");
         assert_eq!(view.hidden_apps, Some(Vec::new()));
         assert!(view.rules.is_empty() && view.projects.is_empty());
 
@@ -459,7 +571,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn get_privacy_reads_the_helper_rules_and_never_include() {
+    async fn get_privacy_reads_rules_and_never_include_without_the_cli() {
         let t = TestCore::build();
         let dir = tempfile::tempdir().expect("dir");
         t.core
@@ -481,14 +593,14 @@ mod tests {
             idle_threshold_minutes: 5,
         });
         let view = get_privacy(&t.core).await.expect("view");
-        assert_eq!(
-            view.helper.map(|h| h.browsers.len()),
-            Some(2),
-            "the stub's status"
+        assert!(
+            crate::helper::stub::calls(dir.path()).is_empty(),
+            "a hung CLI can't hold the view up"
         );
         assert_eq!(
             view.hidden_apps,
-            Some(vec!["org.gnome.Nautilus".to_string()])
+            Some(vec![app("org.gnome.Nautilus", "Nautilus")]),
+            "labelled like the picker's toast"
         );
         assert_eq!(view.rules.len(), 1);
         assert_eq!(
@@ -502,6 +614,111 @@ mod tests {
         );
         assert_eq!(view.projects.len(), 1);
         assert_eq!(view.never_include, ["Example Corp salaries"]);
+
+        let status = get_helper_status(&t.core).await.expect("status");
+        assert_eq!(
+            status.map(|h| h.browsers.len()),
+            Some(2),
+            "the stub's status"
+        );
+        assert_eq!(
+            crate::helper::stub::calls(dir.path()),
+            ["browser-helper status --json"]
+        );
+    }
+
+    #[tokio::test]
+    async fn pick_adds_the_class_the_extension_skipped() {
+        let t = TestCore::build();
+        start_session(&t.core).await.expect("start");
+        t.platform.set_extension_settings_now(ExtensionSettings {
+            hidden_apps: vec!["org.gnome.Nautilus".into()],
+            idle_threshold_minutes: 5,
+        });
+        // Disabled mid-pick: the extension reports the class but writes nothing.
+        t.platform.set_pick_writes_list(false);
+        t.platform.push_pick(Ok("code".into()));
+        assert_eq!(
+            pick_window_to_hide(&t.core)
+                .await
+                .expect("picked")
+                .as_deref(),
+            Some("Code")
+        );
+        assert_eq!(
+            t.platform.extension_settings_now().hidden_apps,
+            ["org.gnome.Nautilus", "code"],
+            "the app writes it"
+        );
+        // A later sync keeps it hidden.
+        get_privacy(&t.core).await.expect("view");
+        focus(&t, "code", "a.rs").await;
+        assert_eq!(last_shell(&t).await, (true, None));
+    }
+
+    #[tokio::test]
+    async fn pick_whose_extension_write_fails_errors_and_keeps_core_hidden() {
+        let t = TestCore::build();
+        start_session(&t.core).await.expect("start");
+        t.platform.set_pick_writes_list(false);
+        t.platform.set_settings_writes_fail(true);
+        t.platform.push_pick(Ok("code".into()));
+        let err = pick_window_to_hide(&t.core).await.expect_err("not stored");
+        assert_eq!(err.code, "platform", "no success toast");
+        assert!(!t.core.notices.is_active(Condition::Picking));
+        assert!(t.platform.extension_settings_now().hidden_apps.is_empty());
+
+        // The extension's list (without the class) syncs back: core keeps
+        // it hidden for the session.
+        t.platform.set_settings_writes_fail(false);
+        let view = get_privacy(&t.core).await.expect("view");
+        assert_eq!(view.hidden_apps, Some(vec![app("code", "Code")]));
+        crate::pumps::tests::feed(&t, vec![PlatformEvent::Link(LinkStatus::Paired)]).await;
+        focus(&t, "code", "a.rs").await;
+        assert_eq!(last_shell(&t).await, (true, None), "still hidden");
+    }
+
+    #[tokio::test]
+    async fn a_cached_hidden_list_applies_before_any_link() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("worklens.db");
+        {
+            let t = Rig::over(
+                worklens_core::store::Store::open(&path).expect("store"),
+                std::sync::Arc::new(crate::testing::FakePlatform::new()),
+            )
+            .build();
+            let id = asks(&t, "firefox", TOKEN).await;
+            approve_profile(&t.core, id).await.expect("approved");
+            t.platform.set_extension_settings_now(ExtensionSettings {
+                hidden_apps: vec!["firefox".into()],
+                idle_threshold_minutes: 5,
+            });
+            sync_hidden_apps(&t.core).await.expect("synced");
+            t.core.session.shutdown().await.expect("shutdown");
+        }
+        // A relaunch whose extension has not linked yet (its list is empty).
+        let t = Rig::over(
+            worklens_core::store::Store::open(&path).expect("store"),
+            std::sync::Arc::new(crate::testing::FakePlatform::new()),
+        )
+        .build();
+        start_session(&t.core).await.expect("start");
+        t.core
+            .session
+            .set_helper_connected(true)
+            .await
+            .expect("helper");
+        let out = t
+            .core
+            .session
+            .on_extension(message("firefox", TOKEN, "Secret plan", t.clock.now_ms()))
+            .await
+            .expect("admitted");
+        assert_eq!(
+            out, None,
+            "the cached list hides the browser from launch on"
+        );
     }
 
     #[tokio::test]
@@ -684,7 +901,7 @@ mod tests {
         );
 
         let list = unhide_app(&t.core, "code".into()).await.expect("unhidden");
-        assert_eq!(list, ["org.gnome.Nautilus"]);
+        assert_eq!(list, [app("org.gnome.Nautilus", "Nautilus")]);
         let patches = t.platform.settings_patches();
         assert_eq!(
             patches
@@ -753,10 +970,9 @@ mod tests {
         .await
         .expect_err("invalid");
         assert_eq!(err.code, "validation");
-        assert!(
-            err.message.starts_with("Invalid regex: "),
-            "{}",
-            err.message
+        assert_eq!(
+            err.message, "Invalid regex: unclosed group",
+            "only the reason, never the pattern"
         );
         assert!(err.message.contains("unclosed group"), "{}", err.message);
         let projects = t

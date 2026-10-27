@@ -87,6 +87,14 @@ pub fn create(store: &Store, name: &str) -> Result<i64, ProjectError> {
     Ok(store.conn().last_insert_rowid())
 }
 
+/// Makes project `id` selectable again; whether it was archived.
+pub fn unarchive(store: &Store, id: i64) -> Result<bool, StoreError> {
+    Ok(store.conn().execute(
+        "UPDATE projects SET archived = 0 WHERE id = ?1 AND archived = 1",
+        [id],
+    )? > 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

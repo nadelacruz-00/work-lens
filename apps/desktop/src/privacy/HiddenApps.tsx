@@ -3,6 +3,7 @@ import { PillButton } from "../components/primitives/PillButton";
 import { copy } from "../copy";
 import { fill } from "../format";
 import { pickWindowToHide, unhideApp } from "../ipc/commands";
+import type { HiddenAppView } from "../ipc/types";
 import { useCommand, useToast } from "../notices/NoticeHost";
 
 /**
@@ -10,7 +11,7 @@ import { useCommand, useToast } from "../notices/NoticeHost";
  * forward-only for what is already summarised (the note says so). Without
  * the GNOME extension there is no list to show or change.
  */
-export function HiddenApps({ apps, onChanged }: { apps: string[] | null; onChanged: () => void }) {
+export function HiddenApps({ apps, onChanged }: { apps: HiddenAppView[] | null; onChanged: () => void }) {
   const h = copy.privacy.hidden;
   const command = useCommand();
   const toast = useToast();
@@ -49,16 +50,16 @@ export function HiddenApps({ apps, onChanged }: { apps: string[] | null; onChang
       ) : (
         <ul className="flex min-w-0 flex-col divide-y divide-hairline">
           {apps.map((app) => (
-            <li key={app} className="flex min-w-0 items-center gap-3 py-1">
-              <span className="min-w-0 flex-1 truncate font-mono text-sm text-text" title={app}>
-                {app}
+            <li key={app.wmClass} className="flex min-w-0 items-center gap-3 py-1">
+              <span className="min-w-0 flex-1 truncate text-sm text-text" title={app.wmClass}>
+                {app.label}
               </span>
               <PillButton
                 variant="quiet"
                 className="shrink-0"
-                aria-label={fill(h.unhideLabel, { app })}
+                aria-label={fill(h.unhideLabel, { app: app.label })}
                 disabled={busy}
-                onClick={() => void unhide(app)}
+                onClick={() => void unhide(app.wmClass)}
               >
                 {h.unhide}
               </PillButton>

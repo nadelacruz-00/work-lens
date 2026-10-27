@@ -14,6 +14,7 @@ import type {
   GroupKind,
   HeaderInfo,
   HelperStatus,
+  HiddenAppView,
   ItemView,
   LinkId,
   NoticeSnapshot,
@@ -101,6 +102,8 @@ export const assignTitle = (title: string, projectId: number): Promise<void> =>
 
 // Privacy & Browser Rules.
 export const getPrivacy = (): Promise<PrivacyView> => call<PrivacyView>("get_privacy");
+/** `worklens browser-helper status --json`; null when the CLI is missing or didn't answer. */
+export const getHelperStatus = (): Promise<HelperStatus | null> => call<HelperStatus | null>("get_helper_status");
 /** Rejects with `unsupported_browser` for a browser WorkLens doesn't support. */
 export const approveProfile = (id: number): Promise<PairingState> => call<PairingState>("approve_profile", { id });
 export const ignoreProfile = (id: number): Promise<PairingState> => call<PairingState>("ignore_profile", { id });
@@ -109,8 +112,8 @@ export const revokeProfile = (id: number): Promise<PairingState> => call<Pairing
 export const installBrowserHelper = (): Promise<HelperStatus> => call<HelperStatus>("install_browser_helper");
 /** The Shell's window picker; resolves with the hidden app's label, or null when nothing was picked. */
 export const pickWindowToHide = (): Promise<string | null> => call<string | null>("pick_window_to_hide");
-/** Resolves with the extension's hidden apps as written. */
-export const unhideApp = (wmClass: string): Promise<string[]> => call<string[]>("unhide_app", { wmClass });
+/** Resolves with the hidden apps as they are now. */
+export const unhideApp = (wmClass: string): Promise<HiddenAppView[]> => call<HiddenAppView[]>("unhide_app", { wmClass });
 /** Rejects with a `validation` error carrying the inline copy. */
 export const addRule = (pattern: string, kind: RuleKind, mode: RuleMode, project: ProjectChoice): Promise<RuleRowView> =>
   call<RuleRowView>("add_rule", { pattern, kind, mode, project });

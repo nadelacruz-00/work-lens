@@ -16,6 +16,12 @@ const r = copy.privacy.rules;
 /** Core's copy for a project-name refusal; any other `validation` message belongs to the pattern. */
 const PROJECT_LINES: string[] = [r.errors.nameProject, r.errors.nameTooLong, r.errors.chooseProject];
 
+/** A pattern cut for a button's accessible name (60 characters, then an ellipsis). */
+const short = (pattern: string): string => {
+  const chars = [...pattern];
+  return chars.length > 60 ? `${chars.slice(0, 60).join("")}\u2026` : pattern;
+};
+
 const KIND_LABEL: Record<RuleKind, string> = { url: r.kind.url, title: r.kind.title, app: r.kind.app };
 const MODE_LABEL: Record<RuleRowView["mode"], string> = {
   substring: r.mode.substring,
@@ -105,7 +111,7 @@ export function RulesEditor({
               <PillButton
                 variant="quiet"
                 className="shrink-0"
-                aria-label={fill(r.removeLabel, { pattern: rule.pattern })}
+                aria-label={fill(r.removeLabel, { pattern: short(rule.pattern) })}
                 disabled={busy}
                 onClick={() => void remove(rule.id)}
               >
