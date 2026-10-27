@@ -43,10 +43,13 @@ cd ../..
 Rust, via [rustup](https://rustup.rs) (`rust-toolchain.toml` tracks the stable channel):
 
 ```sh
+PROFILE=debug scripts/prepare-sidecar.sh   # once: the desktop crate's build needs the CLI sidecar
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 ```
+
+The sidecar step is also needed before `cargo clippy --workspace`, `cargo test --workspace` and `tauri dev`; re-run it after changing the CLI.
 
 These run on the default workspace members. The Tauri crate (`apps/desktop/src-tauri`) is not a default member: it links WebKitGTK, so it compiles in CI only until the headers are installed locally. To build it, install:
 
@@ -54,7 +57,7 @@ These run on the default workspace members. The Tauri crate (`apps/desktop/src-t
 sudo apt install build-essential pkg-config file libwebkit2gtk-4.1-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev libgtk-3-dev libssl-dev librsvg2-dev libxdo-dev
 ```
 
-and run `cargo test --workspace` (after the frontend build above).
+and run `cargo test --workspace` (after the frontend build above and `PROFILE=debug scripts/prepare-sidecar.sh`).
 
 To add a name to the fixtures denylist without committing it in clear text, run:
 
