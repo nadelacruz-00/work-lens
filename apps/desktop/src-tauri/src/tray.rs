@@ -18,6 +18,12 @@ use crate::ui::SessionView;
 use crate::window::WindowControl;
 use crate::zone::Zone;
 
+/// The panel labels (mirrored in `src/copy.ts` as `tray`).
+pub const TRAY_RECORDING: &str = "WorkLens · Recording";
+pub const TRAY_PAUSED: &str = "WorkLens · Paused";
+pub const TRAY_PAUSED_UNTIL: &str = "WorkLens · Paused until";
+pub const TRAY_SUMMARISING: &str = "WorkLens · Summarising";
+
 /// The longest the poll waits for `set_tray` (a hung gnome-shell).
 pub const SET_TRAY_TIMEOUT_MS: u64 = 2_000;
 
@@ -28,17 +34,17 @@ pub fn tray_state(view: &SessionView, now_ms: Millis, zone: &Zone) -> TrayState 
         "recording" | "paused" if capped => TrayState::Degraded,
         "recording" => TrayState::Recording {
             label: match view.started_at_ms {
-                Some(at) => format!("WorkLens · Recording {}", elapsed(now_ms - at)),
-                None => "WorkLens · Recording".to_owned(),
+                Some(at) => format!("{TRAY_RECORDING} {}", elapsed(now_ms - at)),
+                None => TRAY_RECORDING.to_owned(),
             },
         },
         "summarizing" => TrayState::Recording {
-            label: "WorkLens · Summarising".to_owned(),
+            label: TRAY_SUMMARISING.to_owned(),
         },
         "paused" => TrayState::Paused {
             label: match view.paused_until_ms {
-                Some(until) => format!("WorkLens · Paused until {}", zone.hhmm(until)),
-                None => "WorkLens · Paused".to_owned(),
+                Some(until) => format!("{TRAY_PAUSED_UNTIL} {}", zone.hhmm(until)),
+                None => TRAY_PAUSED.to_owned(),
             },
         },
         _ => TrayState::Idle,
@@ -176,6 +182,35 @@ mod tests {
 
     fn recording_label(s: &str) -> TrayState {
         TrayState::Recording { label: s.into() }
+    }
+
+    #[test]
+    fn tray_labels_are_mirrored_in_copy_ts() {
+        let copy_ts = include_str!("../../src/copy.ts");
+        // The constants, and the templates built from them.
+        assert_eq!(
+            [
+                TRAY_RECORDING,
+                TRAY_PAUSED,
+                TRAY_PAUSED_UNTIL,
+                TRAY_SUMMARISING
+            ],
+            [
+                "WorkLens · Recording",
+                "WorkLens · Paused",
+                "WorkLens · Paused until",
+                "WorkLens · Summarising"
+            ]
+        );
+        for label in [
+            "\"WorkLens · Recording\"",
+            "\"WorkLens · Recording {elapsed}\"",
+            "\"WorkLens · Paused\"",
+            "\"WorkLens · Paused until {time}\"",
+            "\"WorkLens · Summarising\"",
+        ] {
+            assert!(copy_ts.contains(label), "copy.ts lacks {label}");
+        }
     }
 
     #[test]

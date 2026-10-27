@@ -12,6 +12,9 @@ export const copy = {
   },
   shell: {
     navLabel: "Views",
+    // The Privacy item's pending-profile count (badge and rail button name).
+    pending: "{count} pending",
+    pendingItem: "{name}, {count} pending",
     version: "WorkLens {version}",
     views: { live: "Live Workspace", privacy: "Privacy", costs: "Costs", calendar: "Calendar" },
     settings: { title: "Settings", close: "Close settings", placeholder: "These settings arrive in the next update." },
@@ -24,6 +27,15 @@ export const copy = {
   },
   session: {
     linking: "Connecting extension…",
+  },
+  // The GNOME panel labels (Rust tray.rs sends them; mirrored here). `{elapsed}`
+  // is whole minutes ("0m", "2h 14m"), `{time}` is HH:MM.
+  tray: {
+    recording: "WorkLens · Recording",
+    recordingFor: "WorkLens · Recording {elapsed}",
+    paused: "WorkLens · Paused",
+    pausedUntil: "WorkLens · Paused until {time}",
+    summarising: "WorkLens · Summarising",
   },
   // The titlebar header (Header.tsx, StatusPill.tsx, CostPill.tsx).
   header: {

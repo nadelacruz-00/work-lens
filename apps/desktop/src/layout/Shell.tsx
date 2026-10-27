@@ -107,7 +107,13 @@ export function Shell({ header }: { header?: ReactNode }) {
               <button
                 key={id}
                 type="button"
-                aria-label={id === "privacy" && pending > 0 ? `${name}, ${pending} pending` : rail ? name : undefined}
+                aria-label={
+                  id === "privacy" && pending > 0
+                    ? copy.shell.pendingItem.replace("{name}", name).replace("{count}", String(pending))
+                    : rail
+                      ? name
+                      : undefined
+                }
                 title={rail ? name : undefined}
                 aria-current={active ? "page" : undefined}
                 onClick={() => nav.go(id)}
