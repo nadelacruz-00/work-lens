@@ -18,3 +18,8 @@ export function subscribe<T>(event: string, handler: (payload: T) => void): Prom
 export function pickMarkdownPath(defaultPath: string, filterName: string): Promise<string | null> {
   return save({ defaultPath, filters: [{ name: filterName, extensions: ["md"] }] });
 }
+
+/** The native save dialog for a zip file; resolves with the chosen path, or null when cancelled. */
+export function pickZipPath(defaultPath: string, filterName: string): Promise<string | null> {
+  return save({ defaultPath, filters: [{ name: filterName, extensions: ["zip"] }] });
+}

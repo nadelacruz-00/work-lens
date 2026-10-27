@@ -6165,6 +6165,7 @@ dependencies = [
  "worklens-core",
  "worklens-platform",
  "worklens-platform-linux-gnome",
+ "zip",
 ]
 
 [[package]]

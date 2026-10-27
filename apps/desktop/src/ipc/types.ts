@@ -442,3 +442,51 @@ export interface CalendarView {
   overwork: OverworkView | null;
   projects: ProjectMinutesView[];
 }
+
+/** core `CountersSnapshot` (snake_case keys, as Rust names them). */
+export interface CountersSnapshot {
+  frames_captured: number;
+  frames_skipped: number;
+  frames_deduped: number;
+  frames_spilled: number;
+  frames_purged: number;
+  batches_ok: number;
+  batches_failed: number;
+  batches_permanent: number;
+  gate_allowed: number;
+  gate_denied: number;
+  gate_timeout: number;
+  helper_connects: number;
+  extension_relinks: number;
+  keystore_pauses: number;
+}
+
+/** One of the last warn/error events, redacted when it was recorded. */
+export interface ErrorRecord {
+  /** RFC 3339 UTC. */
+  ts: string;
+  code: string;
+  message: string;
+  error: string | null;
+}
+
+export interface ComponentsView {
+  extension: "connected" | "missing" | "not_paired" | "too_old" | "unsupported";
+  /** The interface this build speaks; null off GNOME. */
+  extensionInterface: number | null;
+  /** What a too-old extension reported. */
+  extensionFound: number | null;
+  helper: "connected" | "outdated" | "not_connected" | "no_listener";
+  helperBrowsers: string[];
+  keystore: "ok" | "locked";
+  disk: "ok" | "full";
+  schema: number;
+}
+
+/** Settings > Diagnostics in one read; errors newest first, at most 20. */
+export interface DiagnosticsView {
+  appVersion: string;
+  counters: CountersSnapshot;
+  errors: ErrorRecord[];
+  components: ComponentsView;
+}

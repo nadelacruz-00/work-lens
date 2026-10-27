@@ -14,6 +14,7 @@ use crate::ui::{
 
 pub mod calendar;
 pub mod day;
+pub mod diagnostics;
 pub mod feed;
 pub mod notices;
 pub mod privacy;
@@ -372,6 +373,16 @@ async fn set_capture_settings(
     settings::set_capture_settings(&core, v).await
 }
 
+#[tauri::command]
+async fn get_diagnostics(core: Core<'_>) -> Result<diagnostics::DiagnosticsView, CommandError> {
+    diagnostics::get_diagnostics(&core).await
+}
+
+#[tauri::command]
+async fn export_diagnostics(core: Core<'_>, path: std::path::PathBuf) -> Result<(), CommandError> {
+    diagnostics::export_diagnostics(&core, path, worklens_core::telemetry::default_log_dir()).await
+}
+
 /// Every command the webview may invoke (later tasks append).
 pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
     tauri::generate_handler![
@@ -430,6 +441,8 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         set_models,
         get_capture_settings,
         set_capture_settings,
+        get_diagnostics,
+        export_diagnostics,
         open_link,
         quit_app,
     ]
