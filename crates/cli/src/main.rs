@@ -2,6 +2,8 @@ use clap::Parser;
 
 mod eod;
 mod import_v1;
+#[cfg(target_os = "linux")]
+mod probe;
 mod synth_fixture;
 
 /// WorkLens command-line tools.
@@ -26,6 +28,9 @@ enum Command {
     Eod(eod::Eod),
     /// Write a deterministic synthetic fixture day (seeded; no real data).
     SynthFixture(synth_fixture::SynthFixture),
+    /// Manual live checks of a platform backend (GNOME, Linux only).
+    #[cfg(target_os = "linux")]
+    Probe(probe::Probe),
 }
 
 fn main() {
@@ -53,6 +58,13 @@ fn main() {
         }
         Some(Command::SynthFixture(args)) => {
             if let Err(f) = synth_fixture::run(args) {
+                eprintln!("worklens: {}", f.message);
+                std::process::exit(f.code);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        Some(Command::Probe(args)) => {
+            if let Err(f) = probe::run(args) {
                 eprintln!("worklens: {}", f.message);
                 std::process::exit(f.code);
             }

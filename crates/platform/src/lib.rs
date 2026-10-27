@@ -6,10 +6,16 @@
 
 pub mod keystore;
 pub mod null;
+pub mod types;
 
-pub use keystore::{Keystore, KeystoreError, SecretItem, ensure_frame_key};
 #[cfg(any(test, feature = "test-util"))]
-pub use keystore::{MemoryKeystore, UnavailableKeystore};
+pub use keystore::MemoryKeystore;
+pub use keystore::{Keystore, KeystoreError, SecretItem, UnavailableKeystore, ensure_frame_key};
+pub use types::{
+    BoxStream, CaptureError, CaptureRequest, CapturedFrame, FocusEvent, HiddenReason, LinkStatus,
+    PlatformEvent, SessionSignal, TrayAction, TrayState,
+};
+use worklens_core::BoxFuture;
 
 /// What the current platform backend can do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -20,4 +26,33 @@ pub struct Capabilities {
     pub capture: bool,
     /// Interactive "choose a window to hide" picker.
     pub picker: bool,
+}
+
+/// An OS backend: events, capture, keystore, tray.
+pub trait Platform: Send + Sync {
+    /// Focus and session events, plus helper liveness and link status
+    /// (`ExtensionGone`, `ExtensionBack`, `Link`). A backend without a
+    /// helper never sends the last three.
+    ///
+    /// Single consumer: the first call returns the stream; every later call
+    /// returns a stream that ends immediately.
+    fn events(&self) -> BoxStream<'static, PlatformEvent>;
+    /// Captures the focused window.
+    fn capture_focused<'a>(
+        &'a self,
+        req: CaptureRequest,
+    ) -> BoxFuture<'a, Result<CapturedFrame, CaptureError>>;
+    /// Lets the user pick a window; returns its `wm_class`.
+    fn pick_window<'a>(&'a self) -> BoxFuture<'a, Result<String, CaptureError>>;
+    /// The OS keystore.
+    fn keystore(&self) -> &dyn Keystore;
+    /// What this backend can do.
+    fn capabilities(&self) -> Capabilities;
+    /// Updates the tray.
+    fn set_tray<'a>(&'a self, state: &'a TrayState) -> BoxFuture<'a, ()>;
+    /// Actions the user picked from the tray.
+    ///
+    /// Single consumer: the first call returns the stream; every later call
+    /// returns a stream that ends immediately.
+    fn tray_actions(&self) -> BoxStream<'static, TrayAction>;
 }

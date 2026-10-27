@@ -25,3 +25,7 @@ fixtures/private/*
 
 # Claude Code project settings stay local
 .claude/
+
+# GNOME Shell extension build output (pack.sh)
+extensions/gnome-shell/dist/
+extensions/gnome-shell/schemas/gschemas.compiled

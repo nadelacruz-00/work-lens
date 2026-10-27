@@ -5324,11 +5324,14 @@ name = "worklens-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "futures-core",
  "rusqlite",
  "serde_json",
  "tempfile",
  "tokio",
  "worklens-core",
+ "worklens-platform",
+ "worklens-platform-linux-gnome",
 ]
 
 [[package]]
@@ -5370,6 +5373,7 @@ dependencies = [
 name = "worklens-platform"
 version = "0.1.0"
 dependencies = [
+ "futures-core",
  "getrandom 0.4.3",
  "thiserror 2.0.21",
  "tokio",
@@ -5380,10 +5384,20 @@ dependencies = [
 name = "worklens-platform-linux-gnome"
 version = "0.1.0"
 dependencies = [
+ "enumflags2",
+ "futures-core",
+ "getrandom 0.4.3",
+ "libc",
  "oo7",
+ "serde",
+ "serde_json",
+ "tempfile",
  "tokio",
+ "tracing",
  "worklens-core",
  "worklens-platform",
+ "worklens-platform-linux-gnome",
+ "zbus",
 ]
 
 [[package]]

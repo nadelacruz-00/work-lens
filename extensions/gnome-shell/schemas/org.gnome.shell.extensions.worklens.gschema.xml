@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.worklens" path="/org/gnome/shell/extensions/worklens/">
+    <key name="hidden-apps" type="as">
+      <default>[]</default>
+      <summary>Hidden apps</summary>
+      <description>Window classes that are never captured and whose focus is reported as hidden. WorkLens itself is always hidden.</description>
+    </key>
+    <key name="idle-threshold-minutes" type="u">
+      <range min="1" max="30"/>
+      <default>5</default>
+      <summary>Idle threshold</summary>
+      <description>Minutes without input before the Idle signal is emitted.</description>
+    </key>
+  </schema>
+</schemalist>

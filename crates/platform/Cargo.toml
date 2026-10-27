@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 worklens-core.workspace = true
+futures-core.workspace = true
 getrandom = "0.4"
 thiserror.workspace = true
 

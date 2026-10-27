@@ -25,6 +25,7 @@ pub struct ImportV1 {
 }
 
 /// A failure with the process exit code to use.
+#[derive(Debug)]
 pub struct Failure {
     pub code: i32,
     pub message: String,
