@@ -1,6 +1,22 @@
 //! Memory-first frame lifecycle (spec "Frame lifecycle", FRAME and BATCH
 //! state machines, 4c, 4d).
 //!
+//! ```text
+//! FRAME:  captured(mem) --batch sent--> uploaded --> deleted
+//!               |                          ^
+//!               +--failure/cap/exit--> spilled(encrypted) --retry--+
+//!                                         |--24 h / Discard--> purged
+//!   invalid: spilled -> captured (a spilled frame is never reloaded into the
+//!            memory cap; a retry decrypts the blob straight into an upload)
+//!
+//! BATCH:  open --6 frames | 10 min--> sending --ok--> done
+//!                                       |--retry<=3--+ (back to sending)
+//!                                       +--3 fails | offline | cap--> failed
+//!                                              --retry trigger--> sending
+//!                       refusal/empty after 3 --> failed_permanent
+//!                       (user action: Retry / Discard / fallback model)
+//! ```
+//!
 //! [`FrameStore`] receives the frames the capture policy keeps (through
 //! [`FrameParts`], its [`FrameSink`]) and owns them until they are uploaded,
 //! spilled or lost:

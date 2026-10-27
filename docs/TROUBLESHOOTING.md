@@ -1,0 +1,188 @@
+# Troubleshooting
+
+Each entry below is headed by the exact words WorkLens shows (placeholders such as `{need}` stand for the value filled in at run time). A test (`apps/desktop/src/troubleshooting.test.ts`) fails if a notice in `apps/desktop/src/copy.ts` has no heading here, so search this page for the text you saw.
+
+Every entry says what probably happened, what WorkLens already did on its own, what you can do, and which line of `worklens doctor` confirms it. Run `worklens doctor` first when in doubt: it prints one line per check (`extension`, `pair-file`, `keystore`, `browser-host`, `ipc-socket`, `database`), each marked ok, warn or fail, and exits non-zero only if a check fails. It only reads: it never pairs, never connects to the socket and does not change anything, so a passing `pair-file` means the file looks right, not that the extension accepted it. `worklens doctor --offline` reports a missing extension, keystore or helper as a warning instead of a failure (useful on a build machine with no desktop session). Where no line applies, the entry says so.
+
+The diagnostics bundle (logs, redacted settings, versions and the doctor output) is the thing to attach when reporting a problem.
+
+Logs are JSON, one file a day, in `~/.local/share/worklens/logs/worklens-YYYY-MM-DD.json` (the last 7 days are kept). They hold ids, error codes and counters, never frame contents, tokens, API keys, URL query strings or the titles of hidden windows.
+
+## Status bar notices
+
+### Pick a window on screen…
+
+Cause: you asked WorkLens to choose a window and the system picker is open. This is a hand-off, not a fault.
+Already done: capture waits for your choice.
+You can: pick a window, or close the picker to cancel.
+Doctor: no line.
+
+### Keystore locked; capture paused
+
+Cause: the desktop keyring is locked or not running, so WorkLens cannot read the key that encrypts waiting frames and your API key.
+Already done: capture paused. WorkLens never writes frames unencrypted, and tries the keyring again every 30 seconds.
+You can: unlock the login keyring (log in again, or open Passwords and Keys and unlock it), then press Retry.
+Doctor: `keystore`.
+
+### Disk full; capture paused
+
+Cause: the disk holding `~/.local/share/worklens` has no room left.
+Already done: capture stopped; up to 1,000 events stay in memory and a write is retried every 60 seconds.
+You can: free space, then press Retry. Nothing recorded so far is lost while WorkLens keeps running.
+Doctor: no line; check free space with `df -h ~`.
+
+### Extension not running
+
+Cause: the WorkLens GNOME extension stopped, was disabled, or gnome-shell restarted.
+Already done: the open event was closed, and WorkLens waits for the extension to come back and pairs with it again by itself.
+You can: enable the extension in the Extensions app. After a first install or an update on Wayland, log out and back in: GNOME loads new extension code only at login.
+Doctor: `extension`.
+
+### Pairing failed; reinstall extension
+
+Cause: the extension and the app could not agree on the pairing token three times in a row, usually because the pair file is missing or unreadable, or the extension is an old copy.
+Already done: the pair file was rewritten if it was missing and `Pair` was sent again.
+You can: press Re-pair; if it persists, reinstall the extension zip from Settings and log out and back in.
+Doctor: `pair-file`, then `extension`.
+
+### Update the WorkLens extension (need interface {need})
+
+Cause: the installed extension speaks an older interface than this app needs.
+Already done: capture disabled rather than guessing at an old protocol.
+You can: download the current zip from the setup checklist, install it, and log out and back in.
+Doctor: `extension` (prints the interface version it found).
+
+### Update the WorkLens extension
+
+Cause: as above, but the extension did not report which interface it speaks.
+Already done: capture disabled.
+You can: reinstall the extension as above.
+Doctor: `extension`.
+
+### Degraded: no window hook. Install the WorkLens extension
+
+Cause: the extension is not installed. On GNOME Wayland nothing else can tell WorkLens which window has focus, so recording cannot start.
+Already done: nothing is captured.
+You can: install the extension from the setup checklist and log out and back in.
+Doctor: `extension`.
+
+### Browser helper outdated
+
+Cause: the native-messaging helper that links your work browser profile to WorkLens is older than the app.
+Already done: browser windows stay hidden until it is replaced (they are not captured).
+You can: open Settings, Browser helper, and install the helper again.
+Doctor: `browser-host`.
+
+### Browser listener not running; browser windows stay hidden
+
+Cause: the app's local socket for the browser helper is not accepting connections, so no browser window can be proven to belong to a work profile.
+Already done: every browser window is treated as hidden. The helper keeps buffered messages (at most 1,000, dropping the oldest) and reconnects every 5 seconds. A stale socket left by a crash is removed and rebound at launch.
+You can: quit and restart WorkLens; check the Privacy view for "helper connected".
+Doctor: `ipc-socket`, then `browser-host`.
+
+### API key missing · capture paused
+
+Cause: no OpenRouter key is saved.
+Already done: capture paused, because frames could not be summarised.
+You can: open Settings and add a key.
+Doctor: no line (the offline run does not call the network).
+
+### API key rejected · capture paused
+
+Cause: OpenRouter answered 401: the key was revoked, mistyped or expired.
+Already done: retries stopped at once and uploads paused; waiting frames stay encrypted.
+You can: open Settings and replace the key.
+Doctor: no line.
+
+### OpenRouter credits exhausted · capture paused
+
+Cause: OpenRouter answered 402: the account is out of credit.
+Already done: retries stopped and uploads paused; frames wait encrypted.
+You can: use Open OpenRouter to add credit; capture resumes on the next successful call.
+Doctor: no line.
+
+### Spending cap reached · recording paused
+
+Cause: your OpenRouter spend reached the cap you set in Costs.
+Already done: recording paused so the bill cannot grow.
+You can: Raise cap (opens Costs), or leave it paused.
+Doctor: no line.
+
+### 1 frame waiting encrypted
+
+Cause: a frame could not be summarised yet (offline, rate-limited, cap reached or a failed batch) and was set aside.
+Already done: it is kept encrypted for 24 hours and retried.
+You can: press Retry, or reconnect to the network. After 24 hours, or on Discard, it is purged.
+Doctor: no line.
+
+### {count} frames waiting encrypted
+
+Cause and handling: the same as for one frame, for several.
+Doctor: no line.
+
+### Capture cap reached
+
+Cause: the event or session hit its limit on stored frames.
+Already done: no more frames for that event or session; events keep being recorded.
+You can: nothing needed; stop and summarise as usual.
+Doctor: no line.
+
+### Frames from {from}–{to} were lost; your events were kept
+
+Cause: WorkLens or the machine stopped while frames were held only in memory.
+Already done: on the next launch the open rows were closed at the last known activity, and the events kept.
+You can: Dismiss. The report is still built from the events.
+Doctor: no line.
+
+### Frames from {from} lost (encryption error)
+
+Cause: frames could not be encrypted or decrypted (key unavailable or changed).
+Already done: they were dropped, never written in plain form, and the error logged with its code.
+You can: Dismiss. If it repeats, check the keystore line of `worklens doctor`.
+Doctor: `keystore`.
+
+## Dialogs shown at launch
+
+### WorkLens is already running.
+
+Cause: a second copy was started.
+Already done: the second copy exited.
+You can: look for the first one in the panel menu.
+Doctor: no line.
+
+### Update WorkLens or restore worklens.db.bak-{supported}
+
+Cause: the database was written by a newer WorkLens than this one.
+Already done: WorkLens refused to open it and left it untouched.
+You can: update WorkLens, or copy the named backup over `worklens.db`.
+Doctor: `database`.
+
+### Upgrade failed; database restored
+
+Cause: a schema upgrade failed part-way.
+Already done: the backup taken before the upgrade was put back, so you are on your previous data.
+You can: restart; if it repeats, attach the log when reporting it.
+Doctor: `database`.
+
+### WorkLens couldn't start: {reason}
+
+Cause: something else prevented launch (the reason is shown).
+Already done: the app exited without changing your data.
+You can: run `worklens doctor` and read the failing line.
+Doctor: any.
+
+## Other messages
+
+### Batch {ordinal} couldn't be summarised
+
+Cause: the model refused, returned nothing usable, or failed after retries.
+Already done: the frames were kept encrypted for 24 hours.
+You can: Retry, Use fallback model, or Discard (which cannot be undone).
+Doctor: no line.
+
+### Couldn't reach the clipboard; copy from here
+
+Cause: no clipboard manager is available to the app.
+Already done: the report text is shown in a dialog instead.
+You can: select the text and copy it yourself.
+Doctor: no line.

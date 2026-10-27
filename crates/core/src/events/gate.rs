@@ -1,5 +1,13 @@
 //! The fresh-event browser gate (spec D9, async ordering 4a).
 //!
+//! ```text
+//! BROWSER GATE (per focused browser window):
+//!   unknown --fresh work focus event, title match--> allowed
+//!   allowed --blur | focus of another profile-------> denied
+//!   unknown --500 ms with no matching fresh event---> denied
+//!   (fresh = event ts >= shell ts - SKEW_MS; older events are never consulted)
+//! ```
+//!
 //! Browsers share one app id across profiles and titles collide across
 //! profiles, so a focused browser window is denied until proven work: the gate
 //! allows it only when an approved work profile's **focus** event with

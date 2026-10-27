@@ -9,6 +9,15 @@
 //! token. Signals are unicast to us by the extension; only signals from the
 //! verified owner are accepted. Subscriptions exist before the first `Pair`,
 //! because the extension re-announces lock/idle/focus right after it.
+//!
+//! ```text
+//! PAIRING:  unpaired --Pair ok--> bound(unique name)
+//!                bound --connection drop | NameOwnerChanged--> unpaired
+//!   invalid: a second caller binding while bound gets AccessDenied;
+//!            only a newer valid Pair replaces the binding.
+//!   (the app re-pairs by itself after a drop; 3 failed attempts raise the
+//!   "pairing failed" notice)
+//! ```
 
 use std::collections::VecDeque;
 use std::future::Future;

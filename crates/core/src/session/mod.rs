@@ -8,11 +8,14 @@
 //! # State machine
 //!
 //! ```text
-//!  idle ──start──► recording ──pause──► paused ──resume / timer──► recording
-//!   ▲                 │   ▲  lock/idle/sleep: same state, away reason kept
-//!   │                 │   └───────────────────────────────────────┘
-//!   │      stop_and_summarize (from recording or paused)
-//!   └── summarizing ◄─┘   (back to idle when pass 2 is done or failed)
+//! SESSION:  idle --Start--> recording --Pause--> paused --Resume/timer--> recording
+//!             ^                 |  ^                 |
+//!             |                 |  +--Locked/Idle/Sleep-- (auto-paused: same state,
+//!             |                 |                         reason recorded)
+//!             +--Stop&Summarize-+  (recording or paused -> summarizing,
+//!                                   back to idle when pass 2 is done or failed)
+//!   invalid: Pause from idle, Stop from idle, Start while summarizing
+//!            (disabled in the UI, rejected by core with an Err and logged)
 //! ```
 //!
 //! Any other command is rejected with [`SessionError::InvalidTransition`]
