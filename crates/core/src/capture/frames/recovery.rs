@@ -8,6 +8,7 @@ use chrono::FixedOffset;
 use super::envelope::{self, FrameAad};
 use super::{FrameNotice, FrameStore, LossReason, PENDING_SINCE_KEY, build_outgoing};
 use crate::store::{Store, StoreError};
+use crate::telemetry::counters;
 use crate::time::Millis;
 
 /// Which failed batches [`FrameStore::retry_spilled`] sends again.
@@ -107,6 +108,7 @@ impl FrameStore {
                         "UPDATE frames SET state = 'purged', bytes_encrypted = NULL WHERE id = ?1",
                         [id],
                     )?;
+                    counters().frames_purged.inc();
                     continue;
                 }
                 let aad = FrameAad {
@@ -129,6 +131,7 @@ impl FrameStore {
                     }
                 }
             }
+            counters().frames_purged.add(unreadable as u64);
             if unreadable > 0 {
                 self.notices.push(FrameNotice::FramesLost {
                     batch_id,
@@ -187,6 +190,7 @@ impl FrameStore {
                AND NOT EXISTS (SELECT 1 FROM batches WHERE id = ?1 AND state = 'sending')",
             [batch_id],
         )?;
+        counters().frames_purged.add(n as u64);
         tracing::info!(
             batch_id,
             frames = n,
@@ -204,6 +208,7 @@ impl FrameStore {
              WHERE state = 'spilled' AND spilled_at <= ?1",
             [cutoff],
         )?;
+        counters().frames_purged.add(n as u64);
         if n > 0 {
             tracing::info!(frames = n, "spilled frames purged after 24 h");
         }
@@ -216,6 +221,7 @@ impl FrameStore {
             "UPDATE frames SET state = 'purged', bytes_encrypted = NULL WHERE state = 'spilled'",
             [],
         )?;
+        counters().frames_purged.add(n as u64);
         tracing::info!(frames = n, "spilled frames discarded");
         Ok(n)
     }
@@ -277,6 +283,7 @@ impl FrameStore {
             self.fail_batch(store, open.id, "frames discarded: app hidden")?;
         }
         self.sync_pending_since(store)?;
+        counters().frames_purged.add(discarded as u64);
         tracing::info!(frames = discarded, "frames of hidden events discarded");
         Ok(discarded)
     }

@@ -641,6 +641,28 @@ async fn discard_purges_every_spilled_frame_now() {
 }
 
 #[tokio::test]
+async fn counters_follow_spills_failures_and_discards() {
+    // Counters are process-wide and other tests run alongside: only growth
+    // is asserted.
+    let before = crate::telemetry::counters().snapshot();
+    let sender = FakeSender::new();
+    sender.push(Err(BatchFailure::Failed(LlmError::Timeout)));
+    sender.push(Err(BatchFailure::Permanent(LlmError::Refusal)));
+    let h = harness_with(FrameConfig::default(), sender, Some(key())).await;
+    h.accept(12).await;
+    {
+        let mut guard = h.lock().await;
+        let State { store, frames } = &mut *guard;
+        assert_eq!(frames.discard_batch(store, 1).unwrap(), 6);
+    }
+    let after = crate::telemetry::counters().snapshot();
+    assert!(after.frames_spilled >= before.frames_spilled + 12);
+    assert!(after.batches_failed > before.batches_failed);
+    assert!(after.batches_permanent > before.batches_permanent);
+    assert!(after.frames_purged >= before.frames_purged + 6);
+}
+
+#[tokio::test]
 async fn discard_batch_purges_only_that_batches_spilled_frames() {
     let sender = FakeSender::new();
     sender.push(Err(BatchFailure::Failed(LlmError::Timeout)));

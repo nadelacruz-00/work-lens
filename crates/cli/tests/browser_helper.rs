@@ -73,6 +73,7 @@ fn the_installed_wrapper_accepts_each_browsers_extra_arguments() {
             .args(args)
             .stdin(std::process::Stdio::null())
             .env_remove("XDG_RUNTIME_DIR")
+            .env("XDG_DATA_HOME", home.path())
             .output()
             .unwrap();
         assert!(

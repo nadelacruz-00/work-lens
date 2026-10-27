@@ -23,6 +23,7 @@ pub mod session;
 pub mod settings;
 pub mod store;
 pub mod tasks;
+pub mod telemetry;
 #[cfg(test)]
 mod test_logs;
 pub mod time;

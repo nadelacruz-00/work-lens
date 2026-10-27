@@ -12,6 +12,7 @@ use worklens_core::rules::project::{
 };
 use worklens_core::settings;
 use worklens_core::store::Store;
+use worklens_core::telemetry::{AuditEvent, audit};
 use worklens_platform::{CaptureError, ExtensionSettingsPatch};
 
 use crate::core::AppCore;
@@ -239,6 +240,7 @@ pub async fn approve_profile(core: &AppCore, id: i64) -> Result<PairingState, Co
     let changed = core.session.approve_profile(id).await?;
     tracing::info!(profile_id = id, changed, "browser profile approved");
     if changed {
+        audit(&AuditEvent::ApproveProfile { profile_id: id });
         core.request_resync();
     }
     core.emit_pairing().await
@@ -253,6 +255,9 @@ pub async fn ignore_profile(core: &AppCore, id: i64) -> Result<PairingState, Com
 pub async fn revoke_profile(core: &AppCore, id: i64) -> Result<PairingState, CommandError> {
     let changed = core.session.revoke_profile(id).await?;
     tracing::info!(profile_id = id, changed, "browser profile revoked");
+    if changed {
+        audit(&AuditEvent::RevokeProfile { profile_id: id });
+    }
     core.emit_pairing().await
 }
 
@@ -294,6 +299,9 @@ pub async fn pick_window_to_hide(core: &AppCore) -> Result<Option<String>, Comma
     let today = core.zone.today(core.clock.now_ms());
     let rows = core.session.hide_app(&class, &today).await?;
     tracing::info!(rows, "app hidden from the picker");
+    audit(&AuditEvent::HideApp {
+        app_id: class.clone(),
+    });
     match ensure_listed(core, &class).await {
         Ok(list) => {
             apply_hidden_apps(core, list).await;
@@ -359,6 +367,7 @@ pub async fn unhide_app(
     core.unstick_hidden(&wm_class);
     let list = apply_hidden_apps(core, list).await;
     tracing::info!("app unhidden");
+    audit(&AuditEvent::UnhideApp { app_id: wm_class });
     Ok(hidden_views(&list))
 }
 

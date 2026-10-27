@@ -75,6 +75,7 @@ use std::sync::Arc;
 use super::browser::{BrowserEvent, BrowserKind};
 use super::{HiddenReason, MAX_TITLE_BYTES, OWN_APP_ID, ShellFocus};
 use crate::rules::browser_title::{BrowserFamily, browser_family, is_browser, tab_title_matches};
+use crate::telemetry::counters;
 use crate::time::{Clock, Millis};
 
 /// Clock-skew allowance: an event may be this much older than the focus.
@@ -284,6 +285,11 @@ impl Gate {
                     until_ms: shell.ts_ms.saturating_add(WAIT_MS),
                 }
             };
+            match state {
+                State::Allowed { .. } => counters().gate_allowed.inc(),
+                State::Denied(_) | State::NoFocus => counters().gate_denied.inc(),
+                State::Pending { .. } => {}
+            }
             self.remember_previous();
             self.current = Some(Current {
                 shell: shell.clone(),
@@ -309,14 +315,18 @@ impl Gate {
             return c.state.decision();
         };
         let next = if let Some(by) = self.find_match(&c.shell, until_ms) {
+            counters().gate_allowed.inc();
             State::Allowed {
                 by: Some(by),
                 periodic: true,
                 captured: false,
             }
         } else if helper_connected == Some(false) {
+            counters().gate_denied.inc();
             State::Denied(HiddenReason::HelperOffline)
         } else if helper_connected.is_some() && now >= until_ms {
+            counters().gate_denied.inc();
+            counters().gate_timeout.inc();
             State::Denied(HiddenReason::NoWorkSignal)
         } else {
             return GateDecision::Wait { until_ms };
@@ -453,6 +463,7 @@ impl Gate {
                 captured,
             } if ev.kind == BrowserKind::Blur && p == profile && ev.ts_ms >= since => {
                 let next = if !captured {
+                    counters().gate_denied.inc();
                     State::Denied(HiddenReason::NoWorkSignal)
                 } else if periodic {
                     State::Allowed {
@@ -506,7 +517,10 @@ impl Gate {
                 by: Some(_),
                 captured: false,
                 ..
-            } => c.state = State::Denied(HiddenReason::HelperOffline),
+            } => {
+                counters().gate_denied.inc();
+                c.state = State::Denied(HiddenReason::HelperOffline);
+            }
             State::Allowed {
                 by: Some(_),
                 periodic,

@@ -21,6 +21,8 @@ sha2.workspace = true
 thiserror.workspace = true
 tokio = { version = "1", features = ["time", "sync", "rt", "macros"], optional = true }
 tracing = "0.1.44"
+tracing-appender = "0.2.5"
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["json", "fmt", "registry", "std"] }
 zeroize.workspace = true
 
 [dev-dependencies]
@@ -30,7 +32,6 @@ worklens-core = { path = ".", features = ["tokio", "test-util"] }
 insta = { version = "1.49.0", features = ["json", "yaml"] }
 tempfile.workspace = true
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread"] }
-tracing-subscriber = { version = "0.3.23", features = ["json", "fmt"] }
 wiremock = "0.6.5"
 
 [lints.rust]

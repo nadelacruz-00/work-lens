@@ -5,6 +5,7 @@
 use serde::{Deserialize, Serialize};
 use worklens_core::llm::LlmClient;
 use worklens_core::llm::error::LlmError;
+use worklens_core::telemetry::{AuditEvent, audit};
 use worklens_platform::{CaptureError, ExtensionSettingsPatch, SecretItem};
 
 use crate::core::AppCore;
@@ -87,6 +88,7 @@ pub async fn set_api_key(core: &AppCore, key: String) -> Result<OpenRouterView, 
         tracing::warn!(code = e.code, "key_verified not reset");
     }
     tracing::info!("api key saved");
+    audit(&AuditEvent::ChangeApiKey);
     Ok(openrouter_view(core))
 }
 
@@ -130,10 +132,11 @@ pub async fn set_models(
         .map(str::to_owned)
         .collect();
     core.save_settings(|s| {
-        s.model = model;
+        s.model = model.clone();
         s.fallback_models = fallbacks;
     })
     .await?;
+    audit(&AuditEvent::ChangeModel { model });
     Ok(openrouter_view(core))
 }
 

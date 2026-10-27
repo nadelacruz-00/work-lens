@@ -25,6 +25,13 @@ pub mod zone;
 /// (`ExitRequested`, `Exit`) through `window::on_run_event`, so the session
 /// is shut down before the process ends.
 pub fn run() {
+    // Logs go to the data dir's log folder for the life of the process; a
+    // folder that cannot be written leaves the app running without a file.
+    let _logs = worklens_core::telemetry::default_log_dir().and_then(|dir| {
+        worklens_core::telemetry::init_logging(&dir, worklens_core::telemetry::KEEP_DAYS)
+            .map_err(|e| eprintln!("worklens: logging disabled: {e}"))
+            .ok()
+    });
     let built = tauri::Builder::default()
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_dialog::init())

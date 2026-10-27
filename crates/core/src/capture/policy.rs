@@ -113,6 +113,7 @@ use crate::BoxFuture;
 use crate::events::ShellFocus;
 use crate::events::gate::{Gate, GateDecision};
 use crate::llm::Sleeper;
+use crate::telemetry::counters;
 use crate::time::Millis;
 
 /// Delay from an allowed focus to its first capture.
@@ -424,6 +425,9 @@ impl CapturePolicy {
     /// Pauses capture for `reason` (logged at info).
     pub fn pause(&mut self, reason: PauseReason) {
         if self.paused.insert(reason) {
+            if reason == PauseReason::KeystoreLocked {
+                counters().keystore_pauses.inc();
+            }
             self.pause_epoch += 1;
             tracing::info!(reason = reason.as_str(), "capture paused");
         }
@@ -531,16 +535,19 @@ impl CapturePolicy {
         }
         if paused {
             tracing::debug!(event_id, "frame dropped: capture paused since it began");
+            counters().frames_skipped.inc();
             return true;
         }
         let (image, dhash) = match shot {
             Ok(shot) => shot,
             Err(CaptureError::NotFocused) => {
                 tracing::debug!(event_id, "capture skipped: focus moved on");
+                counters().frames_skipped.inc();
                 return true;
             }
             Err(e) => {
-                tracing::warn!(event_id, error = %e, "capture failed");
+                tracing::warn!(event_id, error = %e, code = "capture_failed", "capture failed");
+                counters().frames_skipped.inc();
                 sink.capture_error(event_id, &e);
                 return true;
             }
@@ -555,6 +562,7 @@ impl CapturePolicy {
                 captured = ?image.window_id,
                 "frame dropped: not the window the gate approved"
             );
+            counters().frames_skipped.inc();
             return true;
         }
         // The current focus was captured: from now on a blur from its
@@ -564,8 +572,10 @@ impl CapturePolicy {
             && !has_changed(previous, dhash, self.config.dedup_threshold)
         {
             tracing::debug!(event_id, "unchanged frame dropped");
+            counters().frames_deduped.inc();
             return true;
         }
+        counters().frames_captured.inc();
         open.frames += 1;
         open.last_hash = Some(dhash);
         self.session_frames += 1;
@@ -674,7 +684,10 @@ async fn tick<H: CaptureHost>(
                 pause_epoch,
                 target,
             } => (pause_epoch, target),
-            Begin::Skip => return true,
+            Begin::Skip => {
+                counters().frames_skipped.inc();
+                return true;
+            }
             Begin::Stop => return false,
         }
     };

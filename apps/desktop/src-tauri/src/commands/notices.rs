@@ -3,6 +3,7 @@
 
 use serde::Deserialize;
 use worklens_core::capture::frames::RetryScope;
+use worklens_core::telemetry::{AuditEvent, audit};
 
 use crate::core::AppCore;
 use crate::error::CommandError;
@@ -56,6 +57,10 @@ pub async fn notice_action(core: &AppCore, id: Condition) -> Result<(), CommandE
 pub async fn discard_spilled(core: &AppCore) -> Result<usize, CommandError> {
     core.sender.clear_fallback();
     let n = core.session.discard_spilled().await?;
+    audit(&AuditEvent::DiscardFrames {
+        batch_id: None,
+        count: n,
+    });
     sync_frames_waiting(core).await;
     Ok(n)
 }

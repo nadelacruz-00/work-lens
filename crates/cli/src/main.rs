@@ -81,6 +81,11 @@ fn main() {
         }
         #[cfg(unix)]
         Some(Command::BrowserHost(args)) => {
+            // Stdout is the native-messaging channel: logs go to the file only.
+            let _logs = worklens_core::telemetry::default_log_dir().and_then(|dir| {
+                worklens_core::telemetry::init_logging(&dir, worklens_core::telemetry::KEEP_DAYS)
+                    .ok()
+            });
             if let Err(f) = browser_host::run(args) {
                 eprintln!("worklens: {}", f.message);
                 std::process::exit(f.code);

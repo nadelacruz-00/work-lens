@@ -126,6 +126,7 @@ use crate::llm::{
 };
 use crate::store::{Store, StoreError};
 use crate::tasks::{replace_session_tasks_in, session_tasks, session_tasks_in};
+use crate::telemetry::counters;
 use crate::time::{Clock, Millis};
 
 /// A batch is sent once it holds this many frames ...
@@ -912,6 +913,7 @@ impl FrameStore {
             match self.store_success(store, batch_id, attempts, outcome.entries) {
                 // The frames' bytes are dropped here.
                 Ok(()) => {
+                    counters().batches_ok.inc();
                     self.disk_full_noted = false;
                     drop(frames);
                 }
@@ -931,8 +933,14 @@ impl FrameStore {
             // empty, rejected, EmptyFrame per R5) -> failed_permanent. Every
             // failure spills; spilled bytes are kept 24 h either way.
             let (state, error) = match failure {
-                BatchFailure::Permanent(e) => ("failed_permanent", e),
-                BatchFailure::Failed(e) => ("failed", e),
+                BatchFailure::Permanent(e) => {
+                    counters().batches_permanent.inc();
+                    ("failed_permanent", e)
+                }
+                BatchFailure::Failed(e) => {
+                    counters().batches_failed.inc();
+                    ("failed", e)
+                }
                 BatchFailure::Stopped(e) => {
                     self.notices.push(FrameNotice::SummarisingStopped {
                         batch_id,
@@ -943,6 +951,7 @@ impl FrameStore {
                         self.stopped = true;
                         self.stop_signal = true;
                     }
+                    counters().batches_failed.inc();
                     ("failed", e)
                 }
             };
@@ -1093,6 +1102,10 @@ impl FrameStore {
         let dropped_no_key = purge(&no_key)?;
         let dropped_not_sealed = purge(&not_sealed)?;
         tx.commit()?;
+        counters().frames_spilled.add(spilled as u64);
+        counters()
+            .frames_purged
+            .add((dropped_discarded + dropped_no_key + dropped_not_sealed) as u64);
         if dropped_discarded > 0 {
             tracing::info!(
                 batch_id,
