@@ -1,28 +1,45 @@
-import { useRef } from "react";
+import { useRef, useState } from "react";
 import { copy } from "../copy";
+import { useNav } from "../layout/nav";
 import { Feed } from "../live/Feed";
 import { OfflineTaskCard } from "../live/OfflineTaskCard";
 import { SessionCard } from "../live/SessionCard";
 import { useDayOverview, workspaceMode } from "../live/workspaceMode";
-import { useNav } from "../layout/nav";
-import { StudioRail } from "../studio/StudioRail";
 import { useSessionView } from "../state/session";
+import { StudioRail } from "../studio/StudioRail";
 
 /**
  * Recording: session 320 px | feed | studio rail 280 px, the offline task
  * card under the session card. Reviewing: studio | session card, the
  * timeline strip under them. Stacked (below 1100 px): one column in rank
- * order.
+ * order. Until the day overview arrives only the session card shows, so the
+ * wrong mode never flashes.
  */
 export function LiveWorkspace() {
   const session = useSessionView();
   const { mode: layout } = useNav();
   const overview = useDayOverview(session?.rev ?? null);
   const taskRef = useRef<HTMLInputElement>(null);
-  const mode = session ? workspaceMode(session, overview?.hasDraft ?? false) : "recording";
+  const [feedRefresh, setFeedRefresh] = useState(0);
+  const heading = <h1 className="sr-only">{copy.shell.views.live}</h1>;
+
+  if (!session || !overview) {
+    return (
+      <div className="flex max-w-[320px] flex-col gap-4">
+        {heading}
+        <SessionCard />
+      </div>
+    );
+  }
+
+  const mode = workspaceMode(session, overview.hasDraft);
   const stacked = layout === "stacked";
-  const rail = (
-    <StudioRail mode={mode} yesterday={overview?.yesterday ?? null} onAddTask={() => taskRef.current?.focus()} />
+  const rail = <StudioRail mode={mode} yesterday={overview.yesterday} onAddTask={() => taskRef.current?.focus()} />;
+  const left = (
+    <div className="flex flex-col gap-4">
+      <SessionCard />
+      <OfflineTaskCard titleRef={taskRef} onAdded={() => setFeedRefresh((n) => n + 1)} />
+    </div>
   );
   const grid = stacked
     ? "grid-cols-1"
@@ -32,29 +49,23 @@ export function LiveWorkspace() {
 
   return (
     <div className="flex flex-col gap-4">
-      <h1 className="sr-only">{copy.shell.views.live}</h1>
+      {heading}
       <div data-layout={layout} data-mode={mode} className={`grid items-start gap-6 ${grid}`}>
-      {mode === "recording" ? (
-        <>
-          <div className="flex flex-col gap-4">
-            <SessionCard />
-            <OfflineTaskCard titleRef={taskRef} />
-          </div>
-          <Feed />
-          {rail}
-        </>
-      ) : (
-        <>
-          {rail}
-          <div className="flex flex-col gap-4">
-            <SessionCard />
-            <OfflineTaskCard titleRef={taskRef} />
-          </div>
-          <div className={stacked ? "" : "col-span-2"}>
-            <Feed reviewing />
-          </div>
-        </>
-      )}
+        {mode === "recording" ? (
+          <>
+            {left}
+            <Feed refresh={feedRefresh} />
+            {rail}
+          </>
+        ) : (
+          <>
+            {rail}
+            {left}
+            <div className={stacked ? "" : "col-span-2"}>
+              <Feed reviewing refresh={feedRefresh} />
+            </div>
+          </>
+        )}
       </div>
     </div>
   );

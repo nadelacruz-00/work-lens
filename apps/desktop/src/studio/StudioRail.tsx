@@ -4,7 +4,7 @@ import { fill, hhmm } from "../format";
 import { startSession } from "../ipc/commands";
 import type { YesterdayLine } from "../ipc/types";
 import type { WorkspaceMode } from "../live/workspaceMode";
-import { useCommand } from "../notices/NoticeHost";
+import { useInFlight } from "../live/useInFlight";
 import { useSessionView } from "../state/session";
 
 /**
@@ -21,7 +21,7 @@ export function StudioRail({
   onAddTask?: () => void;
 }) {
   const session = useSessionView();
-  const command = useCommand();
+  const { busy, run } = useInFlight(session);
   const r = copy.live.rail;
   const idle = session?.phase === "idle";
   return (
@@ -32,7 +32,7 @@ export function StudioRail({
           <h2 className="font-serif text-xl font-semibold text-text">{r.emptyTitle}</h2>
           <p className="text-sm text-text">{r.emptyBody}</p>
           <div className="flex flex-wrap gap-2">
-            <PillButton variant="primary" disabled={session.degraded} onClick={() => void command(startSession()).catch(() => undefined)}>
+            <PillButton variant="primary" disabled={busy || session.degraded} onClick={() => run(startSession)}>
               {copy.live.session.start}
             </PillButton>
             <PillButton variant="secondary" onClick={onAddTask}>

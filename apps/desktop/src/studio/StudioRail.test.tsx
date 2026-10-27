@@ -49,4 +49,14 @@ describe("StudioRail", () => {
     expect(screen.getByText("Draft appears when you stop")).toBeInTheDocument();
     expect(screen.queryByText("Nothing recorded yet today")).toBeNull();
   });
+
+  it("double-click Start in the rail sends one start_session", async () => {
+    bridge.handle("start_session", () => sessionView({ rev: 2, phase: "recording" }));
+    await mount(<StudioRail mode="recording" />);
+    const start = screen.getByRole("button", { name: "Start recording" });
+    fireEvent.click(start);
+    fireEvent.click(start);
+    await flush();
+    expect(bridge.calls.filter((c) => c.cmd === "start_session")).toHaveLength(1);
+  });
 });

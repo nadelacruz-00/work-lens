@@ -9,8 +9,15 @@ import { useCommand, useToast } from "../notices/NoticeHost";
 
 type Field = "task" | "minutes";
 
+/** The inline line of each field; core's `validation` copy is these same strings. */
+const LINES: Record<Field, string> = {
+  task: copy.live.offline.nameRequired,
+  minutes: copy.live.offline.minutesRange,
+};
+const fieldOf = (message: string): Field => (message === LINES.task ? "task" : "minutes");
+
 /** Adds a task done away from the computer, placed today starting now. Errors show inline, never in a modal. */
-export function OfflineTaskCard({ titleRef }: { titleRef?: Ref<HTMLInputElement> }) {
+export function OfflineTaskCard({ titleRef, onAdded }: { titleRef?: Ref<HTMLInputElement>; onAdded?: () => void }) {
   const command = useCommand();
   const toast = useToast();
   const [task, setTask] = useState("");
@@ -22,9 +29,9 @@ export function OfflineTaskCard({ titleRef }: { titleRef?: Ref<HTMLInputElement>
     if (busy) return;
     const name = task.trim();
     const n = minutes.trim();
-    if (name === "") return setError({ field: "task", text: copy.live.offline.nameRequired });
+    if (name === "") return setError({ field: "task", text: LINES.task });
     const count = /^\d+$/.test(n) ? Number(n) : Number.NaN;
-    if (!(count >= 1 && count <= 1440)) return setError({ field: "minutes", text: copy.live.offline.minutesRange });
+    if (!(count >= 1 && count <= 1440)) return setError({ field: "minutes", text: LINES.minutes });
     setError(null);
     setBusy(true);
     try {
@@ -33,10 +40,11 @@ export function OfflineTaskCard({ titleRef }: { titleRef?: Ref<HTMLInputElement>
         toast.push(copy.live.offline.added);
         setTask("");
         setMinutes("");
+        onAdded?.();
       }
     } catch (e) {
       const text = (e as Partial<CommandError> | null)?.message ?? copy.commandErrors.validation;
-      setError({ field: text === copy.live.offline.nameRequired ? "task" : "minutes", text });
+      setError({ field: fieldOf(text), text });
     } finally {
       setBusy(false);
     }
@@ -55,7 +63,10 @@ export function OfflineTaskCard({ titleRef }: { titleRef?: Ref<HTMLInputElement>
         <TextField
           label={copy.live.offline.task}
           value={task}
-          onChange={setTask}
+          onChange={(v) => {
+            setTask(v);
+            setError((e) => (e?.field === "task" ? null : e));
+          }}
           maxLength={200}
           ref={titleRef}
           error={error?.field === "task" ? error.text : undefined}
@@ -63,7 +74,10 @@ export function OfflineTaskCard({ titleRef }: { titleRef?: Ref<HTMLInputElement>
         <TextField
           label={copy.live.offline.minutes}
           value={minutes}
-          onChange={setMinutes}
+          onChange={(v) => {
+            setMinutes(v);
+            setError((e) => (e?.field === "minutes" ? null : e));
+          }}
           inputMode="numeric"
           error={error?.field === "minutes" ? error.text : undefined}
         />

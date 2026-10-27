@@ -1,46 +1,12 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { PillButton } from "../components/primitives/PillButton";
 import { SurfaceCard } from "../components/primitives/SurfaceCard";
 import { copy } from "../copy";
 import { fill, formatDuration, hhmm } from "../format";
 import { useNow } from "../hooks/useNow";
 import { pauseSession, resumeSession, startSession, stopAndSummarize } from "../ipc/commands";
-import type { SessionView } from "../ipc/types";
-import { useCommand } from "../notices/NoticeHost";
 import { useSessionView } from "../state/session";
-
-const SAFETY_MS = 3000;
-
-/**
- * A command disables its button from the click until it resolves and the next
- * `session` event (rev at least the command's result) arrives, so a
- * double-click is one call. A failed command frees it at once.
- */
-function useInFlight(session: SessionView | null) {
-  const command = useCommand();
-  const [waitFor, setWaitFor] = useState<number | "pending" | null>(null);
-  const rev = session?.rev ?? 0;
-  useEffect(() => {
-    if (typeof waitFor === "number" && rev >= waitFor) setWaitFor(null);
-  }, [rev, waitFor]);
-  // A lost event must not leave the buttons dead.
-  useEffect(() => {
-    if (typeof waitFor !== "number") return;
-    const t = setTimeout(() => setWaitFor(null), SAFETY_MS);
-    return () => clearTimeout(t);
-  }, [waitFor]);
-  const busyRef = useRef(false);
-  busyRef.current = waitFor !== null;
-  const run = (p: () => Promise<SessionView>) => {
-    if (busyRef.current) return;
-    busyRef.current = true;
-    setWaitFor("pending");
-    command(p())
-      .then((v) => setWaitFor(v ? v.rev : null))
-      .catch(() => setWaitFor(null));
-  };
-  return { busy: waitFor !== null, run };
-}
+import { useInFlight } from "./useInFlight";
 
 /** The session's state and its controls. `setupSlot` and `startNotes` hold the key and browser-helper setup (idle only). */
 export function SessionCard({ setupSlot, startNotes }: { setupSlot?: ReactNode; startNotes?: ReactNode }) {
@@ -50,7 +16,24 @@ export function SessionCard({ setupSlot, startNotes }: { setupSlot?: ReactNode; 
   const [menu, setMenu] = useState(false);
   const phase = session?.phase ?? "idle";
   const s = copy.live.session;
+  const menuId = useId();
+  const trigger = useRef<HTMLButtonElement>(null);
+  const firstItem = useRef<HTMLButtonElement>(null);
+  const disclosure = useRef<HTMLDivElement>(null);
+  const closeMenu = () => {
+    setMenu(false);
+    trigger.current?.focus();
+  };
   useEffect(() => setMenu(false), [phase]);
+  useEffect(() => {
+    if (!menu) return;
+    firstItem.current?.focus();
+    const onDown = (e: MouseEvent) => {
+      if (!disclosure.current?.contains(e.target as Node)) setMenu(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    return () => document.removeEventListener("mousedown", onDown);
+  }, [menu]);
 
   const label =
     phase === "recording"
@@ -93,10 +76,11 @@ export function SessionCard({ setupSlot, startNotes }: { setupSlot?: ReactNode; 
         {(phase === "recording" || phase === "summarizing") && (
           <div className="flex flex-wrap gap-2">
             {stopButton}
-            <div className="relative">
+            <div className="relative" ref={disclosure} onKeyDown={(e) => e.key === "Escape" && closeMenu()}>
               <PillButton
                 variant="secondary"
-                aria-haspopup="menu"
+                ref={trigger}
+                aria-controls={menuId}
                 aria-expanded={menu}
                 disabled={busy || phase === "summarizing"}
                 onClick={() => setMenu((m) => !m)}
@@ -104,29 +88,28 @@ export function SessionCard({ setupSlot, startNotes }: { setupSlot?: ReactNode; 
                 {s.pause} {"▾"}
               </PillButton>
               {menu && (
-                <ul
-                  role="menu"
+                <div
+                  id={menuId}
                   aria-label={s.pauseMenu}
-                  className="absolute left-0 top-full z-10 mt-1 min-w-48 list-none rounded-input border border-hairline bg-surface p-1"
-                  onKeyDown={(e) => e.key === "Escape" && setMenu(false)}
+                  role="group"
+                  className="absolute left-0 top-full z-10 mt-1 flex min-w-48 flex-col rounded-input border border-hairline bg-surface p-1"
                 >
                   {[
                     [s.pause, null],
                     [s.pauseFor15, 15 * 60_000],
                     [s.pauseFor1h, 60 * 60_000],
-                  ].map(([text, ms]) => (
-                    <li key={text as string} role="none">
-                      <button
-                        type="button"
-                        role="menuitem"
-                        className="wl-focus w-full rounded-input px-3 py-2 text-left text-sm text-text"
-                        onClick={() => pauseAt(ms === null ? null : Date.now() + (ms as number))}
-                      >
-                        {text}
-                      </button>
-                    </li>
+                  ].map(([text, ms], i) => (
+                    <button
+                      key={text as string}
+                      type="button"
+                      ref={i === 0 ? firstItem : undefined}
+                      className="wl-focus w-full rounded-input px-3 py-2 text-left text-sm text-text"
+                      onClick={() => pauseAt(ms === null ? null : Date.now() + (ms as number))}
+                    >
+                      {text}
+                    </button>
                   ))}
-                </ul>
+                </div>
               )}
             </div>
           </div>

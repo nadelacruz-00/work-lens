@@ -1,4 +1,4 @@
-import { act, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NavProvider } from "../layout/nav";
 import { NoticeHost } from "../notices/NoticeHost";
@@ -62,5 +62,34 @@ describe("LiveWorkspace", () => {
     mockWidth(1440);
     const { container } = await mount(true);
     expect(container.querySelector("[data-layout]")).toHaveAttribute("data-mode", "reviewing");
+  });
+
+  it("add while idle reloads the feed", async () => {
+    mockWidth(1440);
+    bridge.handle("add_manual_task", () => 3);
+    await mount();
+    const feeds = () => bridge.calls.filter((c) => c.cmd === "get_feed").length;
+    const before = feeds();
+    fireEvent.change(screen.getByLabelText("Task"), { target: { value: "Standup" } });
+    fireEvent.change(screen.getByLabelText("Minutes"), { target: { value: "15" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add task" }));
+    await flush();
+    expect(feeds()).toBe(before + 1);
+  });
+
+  it("shows only the session card until the overview arrives", async () => {
+    mockWidth(1440);
+    bridge.handle("get_status", () => sessionView());
+    bridge.handle("get_day_overview", () => new Promise(() => {}));
+    const { container } = render(
+      <NavProvider>
+        <NoticeHost>
+          <LiveWorkspace />
+        </NoticeHost>
+      </NavProvider>,
+    );
+    await flush();
+    expect(container.querySelector("[data-mode]")).toBeNull();
+    expect(screen.getByRole("button", { name: "Start recording" })).toBeInTheDocument();
   });
 });

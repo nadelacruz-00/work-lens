@@ -1,4 +1,4 @@
-import type { ButtonHTMLAttributes } from "react";
+import type { ButtonHTMLAttributes, Ref } from "react";
 
 export type PillVariant = "primary" | "secondary" | "quiet";
 
@@ -13,7 +13,7 @@ export function PillButton({
   className = "",
   type = "button",
   ...rest
-}: { variant: PillVariant } & ButtonHTMLAttributes<HTMLButtonElement>) {
+}: { variant: PillVariant; ref?: Ref<HTMLButtonElement> } & ButtonHTMLAttributes<HTMLButtonElement>) {
   return (
     <button
       type={type}

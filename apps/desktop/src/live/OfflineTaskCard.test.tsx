@@ -9,10 +9,10 @@ vi.mock("../ipc/bridge");
 let bridge: BridgeMock;
 const flush = () => act(async () => {});
 
-async function mount() {
+async function mount(onAdded?: () => void) {
   render(
     <NoticeHost>
-      <OfflineTaskCard />
+      <OfflineTaskCard onAdded={onAdded} />
     </NoticeHost>,
   );
   await flush();
@@ -67,5 +67,33 @@ describe("OfflineTaskCard", () => {
     expect(screen.getByLabelText("Task")).toHaveValue("");
     expect(screen.getByLabelText("Minutes")).toHaveValue("");
     expect(screen.getByLabelText("Task")).toHaveAttribute("maxlength", "200");
+  });
+
+  it("editing a field clears its own inline error only", async () => {
+    await mount();
+    await add();
+    expect(screen.getByText("Give the task a name")).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Minutes"), { target: { value: "5" } });
+    expect(screen.getByText("Give the task a name")).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Task"), { target: { value: "x" } });
+    expect(screen.queryByText("Give the task a name")).toBeNull();
+  });
+
+  it("a core name error lands on the task field", async () => {
+    bridge.handle("add_manual_task", () => Promise.reject({ code: "validation", message: "Give the task a name" }));
+    await mount();
+    fillIn("Standup", "15");
+    await add();
+    expect(screen.getByLabelText("Task")).toHaveAttribute("aria-invalid", "true");
+  });
+
+  it("calls onAdded after a successful add only", async () => {
+    const onAdded = vi.fn();
+    await mount(onAdded);
+    await add();
+    expect(onAdded).not.toHaveBeenCalled();
+    fillIn("Standup", "15");
+    await add();
+    expect(onAdded).toHaveBeenCalledOnce();
   });
 });

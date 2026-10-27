@@ -20,7 +20,16 @@ const REFRESH_MS = 5000;
  * until it is expanded. `fallbackModels` (from the settings) decides whether a
  * failed batch offers "Use fallback model".
  */
-export function Feed({ reviewing = false, fallbackModels = [] }: { reviewing?: boolean; fallbackModels?: string[] }) {
+export function Feed({
+  reviewing = false,
+  fallbackModels = [],
+  refresh = 0,
+}: {
+  reviewing?: boolean;
+  fallbackModels?: string[];
+  /** Bump to reload now: goes back to the newest page. */
+  refresh?: number;
+}) {
   const session = useSessionView();
   const recording = session?.phase === "recording";
   const now = useNow(REFRESH_MS);
@@ -50,6 +59,16 @@ export function Feed({ reviewing = false, fallbackModels = [] }: { reviewing?: b
   loadRef.current = load;
 
   useEffect(load, [load]);
+  const seenRefresh = useRef(refresh);
+  const pagedRef = useRef(false);
+  pagedRef.current = cursors.length > 0;
+  useEffect(() => {
+    if (refresh === seenRefresh.current) return;
+    seenRefresh.current = refresh;
+    // Off the first page, resetting the cursor reloads; on it, reload directly.
+    if (pagedRef.current) setCursors([]);
+    else loadRef.current();
+  }, [refresh]);
   useEffect(() => {
     if (!recording) return;
     const timer = setInterval(() => loadRef.current(), REFRESH_MS);

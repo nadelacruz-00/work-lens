@@ -18,6 +18,7 @@ export function useDayOverview(rev: number | null): DayOverview | null {
   const [overview, setOverview] = useState<DayOverview | null>(null);
   useEffect(() => {
     let active = true;
+    let unlisten: (() => void) | null = null;
     const load = () => {
       getDayOverview()
         .then((o) => {
@@ -25,14 +26,14 @@ export function useDayOverview(rev: number | null): DayOverview | null {
         })
         .catch(() => undefined);
     };
-    load();
-    let unlisten: (() => void) | null = null;
+    // Subscribe first, so an event during the first load is not missed.
     subscribe("summary", load)
       .then((un) => {
         if (active) unlisten = un;
         else un();
       })
-      .catch(() => undefined);
+      .catch(() => undefined)
+      .finally(load);
     return () => {
       active = false;
       unlisten?.();

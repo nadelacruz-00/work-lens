@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NavProvider } from "../layout/nav";
 import { NoticeHost } from "../notices/NoticeHost";
@@ -38,14 +38,13 @@ describe("SessionCard", () => {
     await mount();
     expect(screen.getByText("Not recording")).toBeInTheDocument();
     expect(names()).toEqual(["Start recording"]);
-    bridge.reset();
+  });
 
-    bridge = installBridgeMock();
-    document.body.innerHTML = "";
+  it("recording shows elapsed, Stop and Pause", async () => {
     await mount(sessionView({ phase: "recording", startedAtMs: Date.now() - 125 * 60_000 }));
     expect(screen.getByText("Recording")).toBeInTheDocument();
     expect(screen.getByTestId("elapsed")).toHaveTextContent("2h 5m");
-    expect(names()).toEqual(["Stop & Summarize", "Pause ▾"]);
+    expect(names()).toEqual(["Stop & Summarize", "Pause \u25be"]);
   });
 
   it("paused and summarising show their words and buttons", async () => {
@@ -96,12 +95,12 @@ describe("SessionCard", () => {
     bridge.handle("pause_session", () => sessionView({ rev: 2, phase: "paused" }));
     await mount(sessionView({ phase: "recording", startedAtMs: now }));
     fireEvent.click(screen.getByRole("button", { name: /^Pause/ }));
-    expect(screen.getAllByRole("menuitem").map((i) => i.textContent)).toEqual([
+    expect(within(screen.getByRole("group", { name: "Pause options" })).getAllByRole("button").map((i) => i.textContent)).toEqual([
       "Pause",
       "Pause for 15 minutes",
       "Pause for 1 hour",
     ]);
-    fireEvent.click(screen.getByRole("menuitem", { name: "Pause for 15 minutes" }));
+    fireEvent.click(screen.getByRole("button", { name: "Pause for 15 minutes" }));
     await flush();
     expect(bridge.calls.find((c) => c.cmd === "pause_session")).toEqual({
       cmd: "pause_session",
@@ -115,7 +114,7 @@ describe("SessionCard", () => {
     bridge.handle("pause_session", () => sessionView({ rev: 2, phase: "paused" }));
     await mount(sessionView({ phase: "recording", startedAtMs: now }));
     fireEvent.click(screen.getByRole("button", { name: /^Pause/ }));
-    fireEvent.click(screen.getByRole("menuitem", { name: "Pause for 1 hour" }));
+    fireEvent.click(screen.getByRole("button", { name: "Pause for 1 hour" }));
     await flush();
     expect(bridge.calls.find((c) => c.cmd === "pause_session")?.args).toEqual({ untilMs: now + 3_600_000 });
   });
@@ -129,5 +128,35 @@ describe("SessionCard", () => {
   it("degraded keeps Stop enabled while recording", async () => {
     await mount(sessionView({ degraded: true, phase: "recording", startedAtMs: Date.now() }));
     expect(screen.getByRole("button", { name: "Stop & Summarize" })).toBeEnabled();
+  });
+
+  describe("pause disclosure", () => {
+    const open = async () => {
+      await mount(sessionView({ phase: "recording", startedAtMs: Date.now() }));
+      const trigger = screen.getByRole("button", { name: /^Pause/ });
+      fireEvent.click(trigger);
+      return trigger;
+    };
+
+    it("opens with the first item focused and aria wiring", async () => {
+      const trigger = await open();
+      expect(trigger).toHaveAttribute("aria-expanded", "true");
+      expect(trigger.getAttribute("aria-controls")).toBe(screen.getByRole("group", { name: "Pause options" }).id);
+      expect(screen.getByRole("button", { name: "Pause" })).toHaveFocus();
+    });
+
+    it("Escape closes it and returns focus to the trigger", async () => {
+      const trigger = await open();
+      fireEvent.keyDown(document.activeElement as Element, { key: "Escape" });
+      expect(screen.queryByRole("group", { name: "Pause options" })).toBeNull();
+      expect(trigger).toHaveAttribute("aria-expanded", "false");
+      expect(trigger).toHaveFocus();
+    });
+
+    it("an outside click closes it", async () => {
+      await open();
+      fireEvent.mouseDown(document.body);
+      expect(screen.queryByRole("group", { name: "Pause options" })).toBeNull();
+    });
   });
 });
