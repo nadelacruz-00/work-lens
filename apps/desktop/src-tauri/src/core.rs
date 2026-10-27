@@ -500,6 +500,13 @@ impl AppCore {
         self.quitting.load(Ordering::SeqCst)
     }
 
+    /// `quitting` without the shutdown (a test stands in an exit whose
+    /// shutdown has not reached the session yet).
+    #[cfg(test)]
+    pub(crate) fn mark_quitting(&self) {
+        self.quitting.store(true, Ordering::SeqCst);
+    }
+
     /// Whether [`Self::shutdown_once`] has finished.
     pub fn is_shut_down(&self) -> bool {
         self.shut_down.load(Ordering::SeqCst)

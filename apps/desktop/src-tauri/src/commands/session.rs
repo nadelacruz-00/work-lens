@@ -17,8 +17,20 @@ pub async fn get_status(core: &AppCore) -> Result<SessionView, CommandError> {
     Ok(core.refresh_status().await)
 }
 
+/// Once the app is quitting, Start, Pause, Resume and Stop are refused: a
+/// session opened (or a Stop begun) during the exit's shutdown would be left
+/// open.
+fn refuse_while_quitting(core: &AppCore) -> Result<(), CommandError> {
+    if core.is_quitting() {
+        tracing::info!("session command refused: quitting");
+        return Err(CommandError::new("invalid_transition"));
+    }
+    Ok(())
+}
+
 /// Refused with `degraded` while the platform has no focus events.
 pub async fn start_session(core: &AppCore) -> Result<SessionView, CommandError> {
+    refuse_while_quitting(core)?;
     if !core.platform.capabilities().focus {
         return Err(CommandError::new("degraded"));
     }
@@ -37,6 +49,7 @@ pub async fn pause_session(
     core: &AppCore,
     until_ms: Option<i64>,
 ) -> Result<SessionView, CommandError> {
+    refuse_while_quitting(core)?;
     let result = core.session.pause(until_ms).await;
     let view = core.refresh_status().await;
     result?;
@@ -46,6 +59,7 @@ pub async fn pause_session(
 /// The browser-host resync for every Paused → Recording (this one, a timed
 /// pause's own end) comes from `pumps::watch_phase`, so it happens once.
 pub async fn resume_session(core: &AppCore) -> Result<SessionView, CommandError> {
+    refuse_while_quitting(core)?;
     core.session.resume().await?;
     Ok(core.refresh_status().await)
 }
@@ -74,6 +88,7 @@ fn summary_event(
 /// refreshes the status. `invalid_transition` unless recording or paused
 /// (a second click while a Stop runs included).
 pub async fn stop_and_summarize(core: &Arc<AppCore>) -> Result<SessionView, CommandError> {
+    refuse_while_quitting(core)?;
     let invalid = || CommandError::new("invalid_transition");
     let current = core.refresh_status().await;
     if !matches!(core.cached_phase(), Phase::Recording | Phase::Paused) {
@@ -266,6 +281,33 @@ mod tests {
         quit_app(&t.core, w.as_ref()).await.expect("quit");
         assert_eq!(w.exits(), vec![(0, true)]);
         assert_eq!(get_status(&t.core).await.expect("status").phase, "idle");
+    }
+
+    #[tokio::test]
+    async fn session_commands_are_refused_once_quitting() {
+        // Start, once the exit has begun.
+        let t = TestCore::build();
+        assert!(t.core.shutdown_once().await);
+        let err = start_session(&t.core).await.expect_err("start refused");
+        assert_eq!(err.code, "invalid_transition");
+        assert_eq!(t.core.session.status().await.phase, Phase::Idle);
+        assert_eq!(t.host.resyncs(), 0);
+
+        // Pause, Resume and Stop of a session that was running.
+        let t = TestCore::build();
+        start_session(&t.core).await.expect("start");
+        pause_session(&t.core, None).await.expect("pause");
+        // The exit has begun but its shutdown has not reached the session.
+        t.core.mark_quitting();
+        for err in [
+            resume_session(&t.core).await.expect_err("resume"),
+            pause_session(&t.core, None).await.expect_err("pause"),
+            stop_and_summarize(&t.core).await.expect_err("stop"),
+        ] {
+            assert_eq!(err.code, "invalid_transition");
+        }
+        assert!(t.sink.summaries().is_empty(), "no Stop began");
+        assert_eq!(t.core.session.status().await.phase, Phase::Paused);
     }
 
     #[tokio::test]
