@@ -20,6 +20,7 @@ use std::fmt;
 use std::io::ErrorKind;
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use clap::Args;
 use worklens_core::browser_protocol::socket_path;
@@ -251,8 +252,24 @@ pub async fn check_keystore(keystore: &impl KeystoreProbe, offline: bool) -> Che
 }
 
 pub fn check_browser_host(home: &Path, app_version: &str) -> Check {
+    check_browser_host_within(home, app_version, install::HOST_VERSION_TIMEOUT)
+}
+
+/// [`check_browser_host`] giving the installed host `timeout` to answer
+/// `--version`; a host that does not answer is a `warn`.
+pub fn check_browser_host_within(home: &Path, app_version: &str, timeout: Duration) -> Check {
     let name = "browser-host";
-    let lines = install::status(home, app_version);
+    let (lines, host) = install::status_within(home, app_version, timeout);
+    if host == install::HostVersion::TimedOut {
+        return Check::new(
+            Status::Warn,
+            name,
+            format!(
+                "the installed host did not answer --version within {} s",
+                timeout.as_secs_f32()
+            ),
+        );
+    }
     if lines.is_empty() {
         return Check::new(Status::Warn, name, "no supported browser found");
     }
@@ -562,6 +579,22 @@ mod tests {
     }
 
     #[test]
+    fn a_host_that_never_answers_version_warns_after_the_timeout() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join(".config/chromium")).unwrap();
+        let stub = home.path().join("stub");
+        std::fs::write(&stub, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        install::install(home.path(), &stub, false).unwrap();
+        let started = std::time::Instant::now();
+        let hung =
+            check_browser_host_within(home.path(), "9.9.9", std::time::Duration::from_millis(300));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(hung.status, Status::Warn, "{hung}");
+        assert!(hung.detail.contains("did not answer"), "{hung}");
+    }
+
+    #[test]
     fn ipc_socket_states() {
         let run = tempfile::tempdir().unwrap();
         assert_eq!(check_ipc_socket(None).status, Status::Warn);
@@ -654,6 +687,23 @@ mod more_tests {
         async fn check(&self) -> Result<(), String> {
             Err("down".into())
         }
+    }
+
+    /// The probe's mapping of a missing default keyring, behind the trait.
+    struct NoDefaultKeyring;
+    impl KeystoreProbe for NoDefaultKeyring {
+        async fn check(&self) -> Result<(), String> {
+            worklens_platform_linux_gnome::keystore_probe_outcome(None).map_err(|e| e.to_string())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_missing_default_keyring_fails_online_and_skips_offline() {
+        let online = check_keystore(&NoDefaultKeyring, false).await;
+        assert_eq!(online.status, Status::Fail, "{online:?}");
+        assert!(online.detail.contains("no default keyring"), "{online:?}");
+        let offline = check_keystore(&NoDefaultKeyring, true).await;
+        assert_eq!(offline.status, Status::Ok);
     }
 
     #[tokio::test]

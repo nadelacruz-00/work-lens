@@ -15,7 +15,7 @@ mod sleep;
 pub mod testing;
 
 pub use client::{BusTarget, DEFAULT_RELINK_INTERVAL, GnomeConfig, GnomePlatform, LinkStatus};
-pub use keystore::SecretServiceKeystore;
+pub use keystore::{SecretServiceKeystore, probe_outcome as keystore_probe_outcome};
 pub use pair_file::{
     PairFileState, default_pair_file, default_pair_file_from_env, ensure_pair_file,
     inspect_pair_file,
