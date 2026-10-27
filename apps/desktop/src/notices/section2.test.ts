@@ -11,11 +11,12 @@ describe("Section 2 rows", () => {
     expect(new Set(SECTION2_ROWS.map((r) => r.error)).size).toBe(29);
   });
 
-  it("maps each row to exactly one primitive", () => {
+  it("uses every primitive but modal, and only status rows carry a condition", () => {
+    const used = new Set(SECTION2_ROWS.map((r) => r.primitive));
+    for (const p of PRIMITIVES.filter((x) => x !== "modal")) expect(used.has(p as never), p).toBe(true);
     for (const row of SECTION2_ROWS) {
-      expect(PRIMITIVES.filter((p) => p === row.primitive)).toHaveLength(1);
-      // A condition belongs only to a status row.
-      expect(row.condition !== undefined).toBe(row.primitive === "status");
+      expect(PRIMITIVES, row.error).toContain(row.primitive);
+      expect(row.condition !== undefined, row.error).toBe(row.primitive === "status");
     }
   });
 

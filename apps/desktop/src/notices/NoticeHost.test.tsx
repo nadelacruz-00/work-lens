@@ -111,12 +111,83 @@ describe("NoticeHost", () => {
       fireEvent.click(screen.getByRole("button", { name: "Raise cap" }));
       expect(onGoCosts).toHaveBeenCalledOnce();
     });
+    it("a rejected action never escapes as an unhandled rejection", async () => {
+      bridge.handle("dismiss_notice", () => Promise.reject({ code: "validation", message: "Check this value." }));
+      await show([change(1, "frames_lost", { kind: "framesLost", from: "09:00", to: "09:30", cause: "crash" })]);
+      const proc = (globalThis as unknown as { process: { on(e: string, f: (x: unknown) => void): void; off(e: string, f: (x: unknown) => void): void } }).process;
+      const seen: unknown[] = [];
+      const on = (e: unknown) => seen.push(e);
+      proc.on("unhandledRejection", on);
+      fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+      await flush();
+      await new Promise((r) => setTimeout(r, 10));
+      proc.off("unhandledRejection", on);
+      expect(seen).toEqual([]);
+    });
+
     it("a failing action toasts the message and code", async () => {
       bridge.handle("notice_action", () => Promise.reject({ code: "platform", message: "The desktop didn't answer. Try again." }));
       await show([change(1, "disk_full")]);
       fireEvent.click(screen.getByRole("button", { name: "Retry" }));
       await flush();
       expect(screen.getByText("The desktop didn't answer. Try again. (platform)")).toBeInTheDocument();
+    });
+  });
+
+  describe("startup failures", () => {
+    it("retries the snapshot with backoff and then shows it", async () => {
+      vi.useFakeTimers();
+      let n = 0;
+      bridge.handle("get_notices", () => {
+        if (++n < 3) return Promise.reject({ code: "platform", message: "x" });
+        return snapshotOf(change(1, "disk_full"));
+      });
+      render(<NoticeHost>{null}</NoticeHost>);
+      await flush();
+      expect(screen.getByRole("status")).toBeEmptyDOMElement();
+      await act(async () => void (await vi.advanceTimersByTimeAsync(5000)));
+      expect(n).toBe(3);
+      expect(screen.getByRole("status")).toHaveTextContent("Disk full; capture paused");
+    });
+
+    it("toasts the catch-all copy after the last attempt fails", async () => {
+      vi.useFakeTimers();
+      let n = 0;
+      bridge.handle("get_notices", () => {
+        n++;
+        return Promise.reject({ code: "platform", message: "secret title" });
+      });
+      render(<NoticeHost>{null}</NoticeHost>);
+      await flush();
+      await act(async () => void (await vi.advanceTimersByTimeAsync(1000)));
+      expect(n).toBe(3);
+      expect(screen.getByText("The desktop didn't answer. Try again. (platform)")).toBeInTheDocument();
+      expect(screen.queryByText(/secret title/)).toBeNull();
+    });
+
+    it("retries a failed subscribe too", async () => {
+      vi.useFakeTimers();
+      vi.mocked(subscribe).mockRejectedValueOnce(new Error("no bus"));
+      bridge.handle("get_notices", () => snapshotOf(change(1, "capture_cap")));
+      render(<NoticeHost>{null}</NoticeHost>);
+      await flush();
+      await act(async () => void (await vi.advanceTimersByTimeAsync(5000)));
+      expect(screen.getByRole("status")).toHaveTextContent("Capture cap reached");
+      expect(vi.mocked(subscribe).mock.calls.map((c) => c[0])).toContain("toast");
+    });
+
+    it("unsubscribes a listener that resolves after unmount", async () => {
+      const unlisten = vi.fn();
+      let resolve!: (u: () => void) => void;
+      vi.mocked(subscribe).mockImplementationOnce(() => new Promise((r) => (resolve = r)));
+      bridge.handle("get_notices", () => snapshotOf());
+      const { unmount } = render(<NoticeHost>{null}</NoticeHost>);
+      await flush();
+      unmount();
+      resolve(unlisten);
+      await flush();
+      expect(unlisten).toHaveBeenCalled();
+      expect(vi.mocked(subscribe).mock.calls.map((c) => c[0])).toEqual(["notice"]);
     });
   });
 
@@ -156,6 +227,20 @@ function Wrapper({ children }: { children: ReactNode }) {
 
 describe("useCommand", () => {
   beforeEach(() => bridge.handle("get_notices", () => ({ seq: 0, active: [] })));
+
+  it("uses copy for the code and a generic line for anything else", async () => {
+    const { result } = renderHook(() => useCommand(), { wrapper: Wrapper });
+    await flush();
+    await act(async () => {
+      await result.current(Promise.reject({ code: "io", message: "/home/me/secret.db: denied" }));
+    });
+    expect(screen.getByText("Couldn't read or write a file. (io)")).toBeInTheDocument();
+    await act(async () => {
+      await result.current(Promise.reject(new Error("raw /private/path failure")));
+    });
+    expect(screen.getByText("Something went wrong. Try again. (internal)")).toBeInTheDocument();
+    expect(screen.queryByText(/private/)).toBeNull();
+  });
 
   it("useCommand toasts message and code, ignores invalid_transition, rethrows validation", async () => {
     const { result } = renderHook(() => useCommand(), { wrapper: Wrapper });
@@ -238,6 +323,50 @@ describe("modal", () => {
     expect(onResult).toHaveBeenCalledWith(false);
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(document.activeElement).toBe(opener);
+  });
+
+  it("Esc closes it even when focus is on the body", async () => {
+    const onResult = vi.fn();
+    await open(onResult);
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    await flush();
+    expect(onResult).toHaveBeenCalledWith(false);
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("Tab from the body lands inside the dialog", async () => {
+    await open(() => {});
+    const dialog = screen.getByRole("dialog");
+    // Focus on the body (jsdom reports the body as the active element).
+    const spy = vi.spyOn(document, "activeElement", "get").mockReturnValue(document.body);
+    const ev = new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true });
+    document.body.dispatchEvent(ev);
+    spy.mockRestore();
+    expect(ev.defaultPrevented).toBe(true);
+    expect(dialog).toContainElement(document.activeElement as HTMLElement);
+  });
+
+  it("pulls focus back in when it leaves the dialog", async () => {
+    await open(() => {});
+    (document.activeElement as HTMLElement).blur();
+    await flush();
+    expect(screen.getByRole("dialog")).toContainElement(document.activeElement as HTMLElement);
+  });
+
+  it("clicking the backdrop keeps focus in the dialog", async () => {
+    await open(() => {});
+    fireEvent.mouseDown(screen.getByRole("dialog").parentElement!);
+    expect(screen.getByRole("dialog")).toContainElement(document.activeElement as HTMLElement);
+  });
+
+  it("marks the rest of the app inert while open and restores it on close", async () => {
+    await open(() => {});
+    const app = screen.getByRole("link", { name: "outside" }).closest("[inert]");
+    expect(app).not.toBeNull();
+    expect(app).not.toContainElement(screen.getByRole("dialog"));
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    await flush();
+    expect(document.querySelector("[inert]")).toBeNull();
   });
 
   it("the confirm button resolves true", async () => {

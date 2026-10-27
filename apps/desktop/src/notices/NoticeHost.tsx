@@ -6,18 +6,20 @@ import {
   useMemo,
   useReducer,
   useRef,
-  type KeyboardEvent,
+  type FocusEvent,
   type ReactNode,
 } from "react";
 import { PillButton } from "../components/primitives/PillButton";
 import { copy } from "../copy";
 import { subscribe } from "../ipc/bridge";
 import { dismissNotice, getNotices, noticeAction, openLink } from "../ipc/commands";
-import type { CommandError, ConditionId, LinkId, NoticeChange } from "../ipc/types";
+import type { CommandError, CommandErrorCode, ConditionId, LinkId, NoticeChange } from "../ipc/types";
 import { conditionView, type ConditionAction } from "./conditions";
 import { initialNoticeState, noticeReducer, topCondition, type ModalRequest } from "./reducer";
 
 const TOAST_MS = 4000;
+const SNAPSHOT_ATTEMPTS = 3;
+const SNAPSHOT_BACKOFF_MS = 250;
 
 interface Notices {
   toast(text: string): void;
@@ -41,6 +43,14 @@ export function useModal(): { confirm(request: Omit<ModalRequest, "id">): Promis
   return useMemo(() => ({ confirm }), [confirm]);
 }
 
+/** "{message} ({code})" from copy, never from the raw error text. */
+function failureText(e: unknown): string {
+  const code = (e as Partial<CommandError> | null)?.code;
+  const known = code !== undefined && Object.hasOwn(copy.commandErrors, code);
+  const key: CommandErrorCode = known ? code : "internal";
+  return `${copy.commandErrors[key]} (${key})`;
+}
+
 /**
  * Section 2's catch-all: a rejected command toasts "{message} ({code})".
  * `invalid_transition` is ignored (the UI already disables it); `validation`
@@ -53,11 +63,10 @@ export function useCommand(): <T>(p: Promise<T>) => Promise<T | undefined> {
       try {
         return await p;
       } catch (e) {
-        const err = (e ?? {}) as Partial<CommandError>;
-        if (err.code === "invalid_transition") return undefined;
-        if (err.code === "validation") throw e;
-        const code = err.code ?? "internal";
-        toast(`${err.message ?? copy.commandErrors.internal} (${code})`);
+        const code = (e as Partial<CommandError> | null)?.code;
+        if (code === "invalid_transition") return undefined;
+        if (code === "validation") throw e;
+        toast(failureText(e));
         return undefined;
       }
     },
@@ -103,28 +112,41 @@ export function NoticeHost(props: {
   }, []);
 
   // Subscribe first, then ask for the snapshot (R16); the reducer converges.
+  // A failed step is retried with a short backoff; the last failure toasts.
   useEffect(() => {
     let active = true;
-    const unlisten: (() => void)[] = [];
-    void (async () => {
+    const unlisten = new Map<string, () => void>();
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    const listen = async <T,>(event: string, handler: (p: T) => void) => {
+      if (unlisten.has(event)) return;
+      const un = await subscribe<T>(event, handler);
+      if (active) unlisten.set(event, un);
+      else un();
+    };
+    const attempt = async (n: number) => {
       try {
-        const un1 = await subscribe<NoticeChange>("notice", (change) => {
+        await listen<NoticeChange>("notice", (change) => {
           if (active) dispatch({ type: "notice", change });
         });
-        const un2 = await subscribe<string>("toast", (text) => {
+        if (!active) return;
+        await listen<string>("toast", (text) => {
           if (active) toast(text);
         });
-        unlisten.push(un1, un2);
         if (!active) return;
         const snapshot = await getNotices();
         if (active) dispatch({ type: "snapshot", snapshot });
-      } catch {
-        // The next event brings the state.
+      } catch (e) {
+        if (!active) return;
+        if (n >= SNAPSHOT_ATTEMPTS) toast(failureText(e));
+        else retry = setTimeout(() => void attempt(n + 1), SNAPSHOT_BACKOFF_MS * n);
       }
-    })();
+    };
+    void attempt(1);
     return () => {
       active = false;
-      for (const un of unlisten) un();
+      clearTimeout(retry);
+      for (const un of unlisten.values()) un();
+      unlisten.clear();
     };
   }, [toast]);
 
@@ -146,12 +168,14 @@ export function NoticeHost(props: {
 
   return (
     <NoticeContext.Provider value={ctx}>
-      <div role="status" aria-live="polite">
-        {top && view && (
-          <StatusBar id={top.id} view={view} onOpenSettings={onOpenSettings} onGoCosts={onGoCosts} />
-        )}
+      <div inert={modal !== undefined}>
+        <div role="status" aria-live="polite">
+          {top && view && (
+            <StatusBar id={top.id} view={view} onOpenSettings={onOpenSettings} onGoCosts={onGoCosts} />
+          )}
+        </div>
+        {children}
       </div>
-      {children}
       <div
         role="region"
         aria-label={copy.notices.regionLabel}
@@ -180,16 +204,18 @@ function StatusBar(props: {
 }) {
   const { id, view, onOpenSettings, onGoCosts } = props;
   const command = useCommand();
+  // `validation` is rethrown for inline display; the bar has no field, so drop it.
+  const quiet = (p: Promise<unknown>) => void command(p).catch(() => undefined);
   const tone = view.tone === "coral" ? "border-coral bg-coral-surface" : "border-marigold bg-marigold-surface";
 
   const run = (action: ConditionAction) => {
     switch (action.run) {
       case "notice_action":
-        return void command(noticeAction(id));
+        return quiet(noticeAction(id));
       case "dismiss":
-        return void command(dismissNotice(id));
+        return quiet(dismissNotice(id));
       case "open_link":
-        return void command(openLink(action.target as LinkId));
+        return quiet(openLink(action.target as LinkId));
       case "open_settings":
         return onOpenSettings?.(action.target ?? "");
       case "go_costs":
@@ -224,35 +250,55 @@ function ModalView(props: { request: ModalRequest; onClose: (id: number, result:
     return () => opener?.focus();
   }, []);
 
-  const onKeyDown = (e: KeyboardEvent) => {
-    if (e.key === "Escape") {
-      e.stopPropagation();
-      onClose(request.id, false);
-      return;
-    }
-    if (e.key !== "Tab") return;
-    const items = [...(dialog.current?.querySelectorAll<HTMLElement>(FOCUSABLE) ?? [])];
-    const first = items[0];
-    const last = items[items.length - 1];
-    if (!first || !last) return;
-    const at = document.activeElement;
-    if (e.shiftKey && (at === first || !dialog.current?.contains(at))) {
-      e.preventDefault();
-      last.focus();
-    } else if (!e.shiftKey && (at === last || !dialog.current?.contains(at))) {
-      e.preventDefault();
-      first.focus();
-    }
+  // Document-level so Esc and Tab work wherever focus is (e.g. on the body).
+  const onClose_ = useRef(onClose);
+  onClose_.current = onClose;
+  useEffect(() => {
+    const onKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose_.current(request.id, false);
+        return;
+      }
+      if (e.key !== "Tab") return;
+      const items = [...(dialog.current?.querySelectorAll<HTMLElement>(FOCUSABLE) ?? [])];
+      const first = items[0];
+      const last = items[items.length - 1];
+      if (!first || !last) return;
+      const at = document.activeElement;
+      const inside = dialog.current?.contains(at) ?? false;
+      if (e.shiftKey && (at === first || !inside)) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && (at === last || !inside)) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [request.id]);
+
+  const pullFocusBack = (e: FocusEvent) => {
+    if (!dialog.current?.contains(e.relatedTarget as Node | null)) cancel.current?.focus();
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-text/30">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-text/30"
+      onMouseDown={(e) => {
+        // A click on the backdrop must not move focus out of the dialog.
+        e.preventDefault();
+        cancel.current?.focus();
+      }}
+    >
       <div
         ref={dialog}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
-        onKeyDown={onKeyDown}
+        onBlur={pullFocusBack}
+        onMouseDown={(e) => e.stopPropagation()}
         className="wl-fade w-[min(28rem,calc(100vw-2rem))] rounded-surface border border-hairline bg-surface p-5 shadow-float"
       >
         <h2 id={titleId} className="font-serif text-xl text-text">
@@ -270,8 +316,8 @@ function ModalView(props: { request: ModalRequest; onClose: (id: number, result:
           </button>
           <button
             type="button"
-            className={`wl-focus h-10 rounded-full border border-transparent px-5 text-sm font-semibold text-text ${
-              request.tone === "coral" ? "bg-coral-surface border-coral" : "bg-accent"
+            className={`wl-focus h-10 rounded-full border px-5 text-sm font-semibold text-text ${
+              request.tone === "coral" ? "border-coral bg-coral-surface" : "border-transparent bg-accent"
             }`}
             onClick={() => onClose(request.id, true)}
           >

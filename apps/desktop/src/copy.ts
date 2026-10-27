@@ -24,6 +24,7 @@ export const copy = {
         gone: "Extension not running",
         not_paired: "Pairing failed; reinstall extension",
         too_old: "Update the WorkLens extension (need interface {need})",
+        too_old_unknown: "Update the WorkLens extension",
         unsupported: "Degraded: no window hook. Install the WorkLens extension",
       },
       helper_outdated: "Browser helper outdated",

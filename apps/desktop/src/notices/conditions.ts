@@ -26,6 +26,7 @@ function textOf(id: ConditionId, payload: NoticePayload): string {
   switch (id) {
     case "extension":
       if (payload.kind !== "extension") return c.extension.gone;
+      if (payload.state === "too_old" && payload.need === null) return c.extension.too_old_unknown;
       return fill(c.extension[payload.state], { need: payload.need });
     case "api_key":
       return payload.kind === "apiKey" && payload.state === "rejected" ? c.api_key.rejected : c.api_key.missing;

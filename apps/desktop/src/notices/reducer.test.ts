@@ -77,6 +77,14 @@ describe("noticeReducer", () => {
     expect(noticeReducer(base, snap(5, [])).active.disk_full).toBeUndefined();
   });
 
+  it("a stale set arriving after a snapshot that omitted the condition is ignored", () => {
+    // The snapshot (seq 5) is authoritative: it did not list disk_full, so a set stamped 4 is older news.
+    const s = run(snap(5, []), set(4, "disk_full"));
+    expect(s.active.disk_full).toBeUndefined();
+    // A set newer than the snapshot still applies.
+    expect(noticeReducer(s, set(6, "disk_full")).active.disk_full).toEqual(none);
+  });
+
   it("subscribe→snapshot→event and subscribe→event→snapshot converge", () => {
     const snapshot = snap(5, [entry(2, "keystore_locked"), entry(5, "frames_waiting", PAYLOADS[8]![1])]);
     const events = [

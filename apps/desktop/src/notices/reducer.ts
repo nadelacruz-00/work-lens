@@ -46,16 +46,15 @@ export function noticeReducer(state: NoticeState, action: NoticeAction): NoticeS
       const { snapshot } = action;
       let next = state;
       for (const entry of snapshot.active) next = applyEntry(next, entry);
-      // A condition the snapshot omits is cleared only if the snapshot is newer
-      // than the last thing we heard about it (a later clear or set wins).
+      // The snapshot is authoritative as of its seq: every condition it omits
+      // is inactive then, so it is cleared if older and anything stamped at or
+      // before it (a stale set) is ignored from now on.
       const listed = new Set(snapshot.active.map((e) => e.id));
       for (const id of CONDITION_ORDER) {
-        if (next.active[id] === undefined || listed.has(id)) continue;
-        if (snapshot.seq > (next.seq[id] ?? 0)) {
-          const active = { ...next.active };
-          delete active[id];
-          next = { ...next, seq: { ...next.seq, [id]: snapshot.seq }, active };
-        }
+        if (listed.has(id) || snapshot.seq <= (next.seq[id] ?? 0)) continue;
+        const active = { ...next.active };
+        delete active[id];
+        next = { ...next, seq: { ...next.seq, [id]: snapshot.seq }, active };
       }
       return next;
     }
