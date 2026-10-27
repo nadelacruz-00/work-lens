@@ -238,8 +238,8 @@ impl Session {
                 &mut calls,
             ) => Some(result),
         };
-        if result.is_some() {
-            crate::telemetry::log_elapsed(crate::telemetry::SPAN_PASS2, started);
+        if let Some(r) = &result {
+            crate::telemetry::log_elapsed_ok(crate::telemetry::SPAN_PASS2, started, r.is_ok());
         }
         let st = self.shared.lock().await;
         let store = &st.storage.store;

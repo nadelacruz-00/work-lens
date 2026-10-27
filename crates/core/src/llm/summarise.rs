@@ -274,7 +274,7 @@ pub async fn summarise_batch(
     let started = std::time::Instant::now();
     let mut calls = Vec::new();
     let result = run_attempts(client, clock, sleeper, input, policy, &mut calls).await;
-    crate::telemetry::log_elapsed(crate::telemetry::SPAN_BATCH_SEND, started);
+    crate::telemetry::log_elapsed_ok(crate::telemetry::SPAN_BATCH_SEND, started, result.is_ok());
     SummariseReport { result, calls }
 }
 
