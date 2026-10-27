@@ -44,6 +44,8 @@ pub async fn start_session(core: &AppCore) -> Result<SessionView, CommandError> 
     let _in_flight = core.begin_start();
     let at = core.clock.now_ms();
     core.session.start().await?;
+    // A fallback armed for a batch of an earlier recording ends with it.
+    core.sender.clear_fallback();
     core.notices.clear(Condition::CaptureCap);
     core.note_started(at);
     core.request_resync();
@@ -186,6 +188,14 @@ mod tests {
         assert_eq!(err.code, "degraded");
         assert_eq!(get_status(&t.core).await.expect("status").phase, "idle");
         assert_eq!(t.host.resyncs(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_new_session_disarms_a_batch_fallback() {
+        let t = TestCore::build();
+        t.core.sender.use_fallback_for(7);
+        start_session(&t.core).await.expect("start");
+        assert!(!t.core.sender.fallback_armed());
     }
 
     #[tokio::test]

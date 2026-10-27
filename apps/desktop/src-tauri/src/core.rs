@@ -177,6 +177,10 @@ pub struct AppCore {
     pairing_gate: tokio::sync::Mutex<u64>,
     /// Held across read → store → replace in `save_settings`.
     settings_gate: tokio::sync::Mutex<()>,
+    /// Held across a whole `costs::check_spend_cap` (read spend and cap →
+    /// pause or resume), so a poll that read the old cap cannot apply it
+    /// after a Raise cap's own check.
+    pub(crate) spend_cap_gate: tokio::sync::Mutex<()>,
     quitting: AtomicBool,
     /// Start commands in flight (see [`Self::begin_start`]).
     starting: AtomicUsize,
@@ -302,6 +306,7 @@ impl AppCore {
             clipboard: OnceLock::new(),
             pairing_gate: tokio::sync::Mutex::new(0),
             settings_gate: tokio::sync::Mutex::new(()),
+            spend_cap_gate: tokio::sync::Mutex::new(()),
             quitting: AtomicBool::new(false),
             starting: AtomicUsize::new(0),
             shut_down: AtomicBool::new(false),

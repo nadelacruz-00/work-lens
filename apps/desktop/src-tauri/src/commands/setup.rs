@@ -18,6 +18,9 @@ pub struct SetupState {
     pub key_verified: bool,
     /// "connected" | "missing" | "not_paired" | "too_old" | "unsupported"
     pub extension: &'static str,
+    /// The extension interface the app needs, while `extension` is
+    /// `too_old` and the extension reported it (the notice's `need`).
+    pub extension_need: Option<u32>,
     /// `None` when the CLI was not asked, is missing, fails or times out.
     pub helper: Option<HelperStatus>,
     pub browsers: Vec<SetupBrowser>,
@@ -37,16 +40,17 @@ pub struct SetupBrowser {
     pub requested: bool,
 }
 
-/// The extension notice as the checklist names it: no notice is connected.
-fn extension_state(core: &AppCore) -> &'static str {
+/// The extension notice as the checklist names it (no notice is
+/// connected), with the needed interface while it is too old.
+fn extension_state(core: &AppCore) -> (&'static str, Option<u32>) {
     match core.notices.payload(Condition::Extension) {
-        Some(NoticePayload::Extension { state, .. }) => match state {
-            "gone" => "missing",
-            "not_paired" => "not_paired",
-            "too_old" => "too_old",
-            _ => "unsupported",
+        Some(NoticePayload::Extension { state, need, .. }) => match state {
+            "gone" => ("missing", None),
+            "not_paired" => ("not_paired", None),
+            "too_old" => ("too_old", need),
+            _ => ("unsupported", None),
         },
-        _ => "connected",
+        _ => ("connected", None),
     }
 }
 
@@ -85,10 +89,12 @@ pub async fn get_setup(core: &AppCore, include_helper: bool) -> Result<SetupStat
             }
         })
         .collect();
+    let (extension, extension_need) = extension_state(core);
     Ok(SetupState {
         has_key: key.has_key,
         key_verified: key.key_verified,
-        extension: extension_state(core),
+        extension,
+        extension_need,
         helper,
         browsers,
         approved_count: approved.len(),
@@ -215,5 +221,32 @@ mod tests {
             get_setup(&t.core, false).await.expect("s").extension,
             "not_paired"
         );
+        assert_eq!(
+            get_setup(&t.core, false).await.expect("s").extension_need,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn setup_carries_the_needed_interface_when_too_old() {
+        let t = TestCore::build();
+        t.core.notices.set(
+            Condition::Extension,
+            NoticePayload::Extension {
+                state: "too_old",
+                need: Some(3),
+                found: Some(2),
+            },
+        );
+        let s = get_setup(&t.core, false).await.expect("s");
+        assert_eq!((s.extension, s.extension_need), ("too_old", Some(3)));
+        let json = serde_json::to_value(&s).expect("json");
+        assert_eq!(json["extensionNeed"], 3);
+        // Unknown need: null, and the plain line.
+        t.core
+            .notices
+            .set(Condition::Extension, NoticePayload::extension("too_old"));
+        let s = get_setup(&t.core, false).await.expect("s");
+        assert_eq!((s.extension, s.extension_need), ("too_old", None));
     }
 }

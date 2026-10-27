@@ -51,8 +51,10 @@ pub async fn notice_action(core: &AppCore, id: Condition) -> Result<(), CommandE
     Ok(())
 }
 
-/// Discards the spilled frames; the batches dropped.
+/// Discards the spilled frames; the batches dropped. A batch's armed
+/// fallback goes with them.
 pub async fn discard_spilled(core: &AppCore) -> Result<usize, CommandError> {
+    core.sender.clear_fallback();
     let n = core.session.discard_spilled().await?;
     sync_frames_waiting(core).await;
     Ok(n)
@@ -249,6 +251,14 @@ mod tests {
         assert_eq!(discard_spilled(&t.core).await.expect("discard"), 1);
         assert!(!t.core.notices.is_active(Condition::FramesWaiting));
         assert_eq!(discard_spilled(&t.core).await.expect("again"), 0);
+    }
+
+    #[tokio::test]
+    async fn discard_spilled_disarms_a_batch_fallback() {
+        let t = TestCore::build();
+        t.core.sender.use_fallback_for(7);
+        discard_spilled(&t.core).await.expect("discard");
+        assert!(!t.core.sender.fallback_armed());
     }
 
     #[test]

@@ -722,6 +722,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_corrupt_hidden_list_cache_starts_with_an_empty_list() {
+        for bad in ["{not json", "[1, 2]", "\"firefox\"", "null"] {
+            let store = worklens_core::store::Store::open_in_memory().expect("store");
+            settings::set_text(&store, HIDDEN_APPS_KEY, bad).expect("cache");
+            assert_eq!(cached_hidden_apps(&store), Vec::<String>::new(), "{bad}");
+            // Launch proceeds over it and nothing is hidden.
+            let t = Rig::over(
+                store,
+                std::sync::Arc::new(crate::testing::FakePlatform::new()),
+            )
+            .build();
+            let id = asks(&t, "firefox", TOKEN).await;
+            approve_profile(&t.core, id).await.expect("approved");
+            start_session(&t.core).await.expect("start");
+            t.core
+                .session
+                .set_helper_connected(true)
+                .await
+                .expect("helper");
+            let out = t
+                .core
+                .session
+                .on_extension(message("firefox", TOKEN, "Docs", t.clock.now_ms()))
+                .await
+                .expect("admitted");
+            assert!(out.is_some(), "{bad}: nothing hidden");
+        }
+    }
+
+    #[tokio::test]
     async fn approve_unsupported_maps_to_unsupported_browser() {
         let t = TestCore::build();
         let id = asks(&t, "midori", TOKEN).await;

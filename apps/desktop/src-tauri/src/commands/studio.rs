@@ -221,13 +221,18 @@ fn percent(part: i64, total: i64) -> i64 {
 }
 
 /// The day's pass-2 input of a draft (no Yesterday's Ref; nothing is sent).
+/// An open row counts up to now, as the Calendar counts it, so during a
+/// recording Personal shows the time so far. It covers every session of the
+/// day: a Merge Day selection shapes only what Regenerate sends, never
+/// Personal (or its Copy and Export).
 fn personal_input(
     core: &AppCore,
     store: &Store,
     d: &StoredDraft,
 ) -> Result<Pass2Input, StoreError> {
     let range = core.zone.day(d.day);
-    pass2::build_input_for(store, &range, None, Vec::new(), None)
+    let now = core.clock.now_ms();
+    pass2::build_input_for_at(store, &range, None, Vec::new(), None, Some(now))
 }
 
 /// The draft rendered for `view` in each of `formats`.
@@ -444,6 +449,14 @@ pub async fn regenerate(
     let task_core = core.clone();
     tokio::spawn(async move {
         let core = task_core;
+        // Frees the slot and finishes the done watch however the task ends,
+        // a panic included, so the next Regenerate is never refused or left
+        // waiting behind a dead one.
+        let _slot = RegenSlotGuard {
+            core: core.clone(),
+            id,
+            done: Some(done),
+        };
         let mut deps = core.pass2_deps(day, cancel).await;
         deps.sessions = sessions;
         // A Start between the idle check and core's own check is a
@@ -464,9 +477,25 @@ pub async fn regenerate(
         tracing::info!(outcome = event.outcome, error = ?event.error, "regenerate finished");
         core.ui.emit(UiEvent::Summary(event));
         crate::pumps::cap_check(&core).await;
-        done.finish();
     });
     Ok(())
+}
+
+/// Owned by a Regenerate's task: on drop it frees run `id`'s slot (again,
+/// harmlessly, after a normal end) and finishes its done watch.
+struct RegenSlotGuard {
+    core: Arc<AppCore>,
+    id: u64,
+    done: Option<crate::core::RegenDone>,
+}
+
+impl Drop for RegenSlotGuard {
+    fn drop(&mut self) {
+        self.core.end_regenerate(self.id);
+        if let Some(done) = self.done.take() {
+            done.finish();
+        }
+    }
 }
 
 /// Cancels the running Regenerate (nothing to do when none runs).
@@ -1238,6 +1267,54 @@ mod tests {
         assert!(eventually(|| !t.core.regenerating()).await);
     }
 
+    /// An LLM whose every call panics (a bug deep in a regenerate's task).
+    struct PanicLlm;
+
+    impl worklens_core::llm::LlmClient for PanicLlm {
+        fn complete<'a>(
+            &'a self,
+            _req: &'a worklens_core::llm::types::LlmRequest,
+        ) -> futures_util::future::BoxFuture<
+            'a,
+            Result<LlmCompletion, worklens_core::llm::error::LlmError>,
+        > {
+            Box::pin(async { panic!("the model call panicked") })
+        }
+        fn key_info<'a>(
+            &'a self,
+        ) -> futures_util::future::BoxFuture<
+            'a,
+            Result<worklens_core::llm::KeyInfo, worklens_core::llm::error::LlmError>,
+        > {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_panicked_regenerate_frees_its_slot() {
+        let t = TestCore::build();
+        let day = t.core.zone.today(T0);
+        t.core
+            .session
+            .add_manual_task("Reviewed Project B", 30, &day, T0)
+            .await
+            .expect("manual task");
+        t.core.llm.set(Some(Arc::new(PanicLlm)));
+        regenerate(&t.core, None).await.expect("regenerate");
+        assert!(
+            eventually(|| !t.core.regenerating()).await,
+            "the slot is freed"
+        );
+        // Another Regenerate is not blocked behind the dead one.
+        let never = Arc::new(NeverLlm::default());
+        t.core.llm.set(Some(never.clone()));
+        tokio::time::timeout(std::time::Duration::from_secs(5), regenerate(&t.core, None))
+            .await
+            .expect("not blocked")
+            .expect("regenerate");
+        assert!(eventually(|| never.requests() == 1).await);
+    }
+
     #[tokio::test]
     async fn summary_progress_only_while_summarizing() {
         let t = TestCore::build();
@@ -1340,6 +1417,32 @@ mod tests {
                 name: "Client A".into()
             }]
         );
+    }
+
+    #[tokio::test]
+    async fn personal_view_counts_the_open_row_up_to_now() {
+        let t = TestCore::build();
+        let now = worklens_core::time::Clock::now_ms(&t.clock);
+        let clock = Arc::new(t.clock.clone());
+        t.core
+            .session
+            .with_store(move |s| {
+                let mut log = worklens_core::events::EventLog::new(clock);
+                let focus = worklens_core::events::ShellFocus {
+                    wm_class: Some("code".into()),
+                    title: Some("Doc".into()),
+                    window_id: Some(1),
+                    hidden: false,
+                    hidden_reason: None,
+                    ts_ms: now - 30 * 60_000,
+                };
+                log.on_shell_focus(s, &focus).expect("focus"); // still open
+            })
+            .await;
+        let id = add_draft(&t, t.core.zone.today(now).day, &sample(), now).await;
+        let v = get_personal(&t.core, id).await.expect("personal");
+        // As the Calendar counts it: the recording so far, not an empty row.
+        assert_eq!(v.work_minutes, 30);
     }
 
     #[tokio::test]

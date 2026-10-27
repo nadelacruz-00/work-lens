@@ -76,8 +76,11 @@ fn next_month(d: NaiveDate) -> NaiveDate {
 /// The only place capture is paused and resumed for the spending cap: the
 /// local month's spend at or over the cap pauses it (`spending_cap` pause
 /// and notice); below the cap lifts both. Runs every minute from the poll,
-/// after each summary and after the cap is saved.
+/// after each summary and after the cap is saved. One check at a time
+/// (`spend_cap_gate`): the cap is read under the gate, so the check that
+/// follows a Raise cap always applies the new cap last.
 pub async fn check_spend_cap(core: &AppCore) -> Result<(), CommandError> {
+    let _gate = core.spend_cap_gate.lock().await;
     let today = core.zone.today(core.clock.now_ms()).day;
     let (from, to) = span(
         core,
@@ -160,22 +163,25 @@ pub async fn get_costs(core: &AppCore, range: ChartRange) -> Result<CostsView, C
     let from = bounds.first().map_or(m_from, |b| b.0);
     let to = bounds.last().map_or(m_to, |b| b.1);
 
-    let (month, totals, rows) = core
+    let (month, usage, totals, rows) = core
         .session
         .with_store(|s| -> Result<_, StoreError> {
+            // Dollars as the cap counts them; requests and tokens as the
+            // table lists them (no `key_info` checks).
             let month = cost::total(s, m_from, m_to)?;
+            let usage = cost::report_total(s, m_from, m_to)?;
             let totals = bounds
                 .iter()
                 .map(|(a, b)| cost::total(s, *a, *b).map(|t| t.usd))
                 .collect::<Result<Vec<_>, _>>()?;
-            Ok((month, totals, cost::cost_rows(s, from, to)?))
+            Ok((month, usage, totals, cost::cost_rows(s, from, to)?))
         })
         .await?;
     Ok(CostsView {
         month_usd: month.usd,
         cap_usd: core.settings.get().spend_cap_usd,
-        month_tokens: month.tokens,
-        month_calls: month.calls,
+        month_tokens: usage.tokens,
+        month_calls: usage.calls,
         unknown_cost_calls: month.unknown_cost_calls,
         bars: slots
             .into_iter()
@@ -291,6 +297,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn spend_cap_checks_run_one_at_a_time() {
+        let t = TestCore::build();
+        let now = t.clock.now_ms();
+        spend(&t, 20.0, now - 1_000, false).await;
+        // A check in progress (here: the gate held) holds back the next one.
+        let gate = t.core.spend_cap_gate.lock().await;
+        let core = t.core.clone();
+        let mut next = tokio::spawn(async move { check_spend_cap(&core).await });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut next)
+                .await
+                .is_err(),
+            "the second check waited"
+        );
+        assert!(!held(&t).await.contains(&PauseReason::SpendingCap));
+        drop(gate);
+        next.await.expect("join").expect("check");
+        assert!(held(&t).await.contains(&PauseReason::SpendingCap));
+    }
+
+    #[tokio::test]
     async fn bars_cover_week_month_and_year() {
         // Thursday 15 April 2027: April has 30 days.
         let thu = Utc
@@ -334,5 +361,33 @@ mod tests {
         let month = get_costs(&t.core, ChartRange::Month).await.expect("costs");
         assert!((month.month_usd - 7.5).abs() < 1e-9);
         assert_eq!(month.month_calls, 4);
+    }
+
+    #[tokio::test]
+    async fn the_view_counts_leave_out_key_info_but_the_cap_keeps_it() {
+        let t = TestCore::build();
+        let now = t.clock.now_ms();
+        spend(&t, 1.0, now - 2_000, false).await;
+        let key_info = LlmCallRecord {
+            kind: CallKind::KeyInfo,
+            batch_id: None,
+            draft_id: None,
+            model: "m".into(),
+            prompt_tokens: 7,
+            completion_tokens: 3,
+            cost_usd: Some(14.0),
+            status: "ok",
+            created_at: now - 1_000,
+        };
+        t.core
+            .session
+            .with_store(|s| record_calls(s, &[key_info]))
+            .await
+            .expect("record call");
+        let v = get_costs(&t.core, ChartRange::Month).await.expect("costs");
+        assert_eq!((v.month_calls, v.month_tokens), (1, 110));
+        assert!((v.month_usd - 15.0).abs() < 1e-9, "the cap total");
+        check_spend_cap(&t.core).await.expect("check");
+        assert!(held(&t).await.contains(&PauseReason::SpendingCap));
     }
 }
