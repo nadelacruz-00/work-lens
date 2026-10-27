@@ -9,6 +9,11 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 # externalBin must name exactly binaries/worklens (the CLI binary name that helper.rs resolves beside current_exe).
 grep -q '"externalBin": *\[ *"binaries/worklens" *\]' "$conf" || fail "tauri.conf.json externalBin is not [\"binaries/worklens\"]"
 
+if ! command -v rustc >/dev/null 2>&1; then
+    echo "test-sidecar-config: rustc not found on PATH; install the Rust toolchain first" >&2
+    exit 1
+fi
+
 # Triple detection: explicit override wins, host default matches rustc.
 [ "$(WORKLENS_TARGET=aarch64-unknown-linux-gnu "$root/scripts/prepare-sidecar.sh" --print-triple)" = aarch64-unknown-linux-gnu ] || fail "override not honoured"
 host="$(rustc -vV | sed -n 's/^host: //p')"

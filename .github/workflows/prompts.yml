@@ -1,13 +1,15 @@
 name: prompts
 
 # Prompt changes must keep their insta snapshots reviewed. This runs only the
-# offline snapshot tests (never the live-llm feature, which stays opt-in).
+# offline snapshot tests for the llm prompts and the pass-2 prompt in eod (never the live-llm feature, which stays opt-in).
 on:
   pull_request:
     paths:
       - 'crates/core/src/llm/prompts/**'
       - 'crates/core/src/llm/snapshots/**'
       - 'crates/core/src/llm/*prompt*.rs'
+      - 'crates/core/src/eod/pass2.rs'
+      - 'crates/core/src/eod/snapshots/**'
       - '.github/workflows/prompts.yml'
 
 permissions:
@@ -33,4 +35,4 @@ jobs:
       - uses: Swatinem/rust-cache@v2.9.3
 
       - name: Snapshot tests (no live model, no snapshot updates)
-        run: cargo test -p worklens-core --lib 'llm::'
+        run: cargo test -p worklens-core --lib -- 'llm::' 'eod::pass2::'

@@ -35,4 +35,3 @@ extensions/browser/dist/
 
 # Sidecar binaries copied by scripts/prepare-sidecar.sh
 apps/desktop/src-tauri/binaries/*
-!apps/desktop/src-tauri/binaries/.gitkeep

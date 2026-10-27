@@ -7,6 +7,8 @@
 #   scripts/prepare-sidecar.sh --print-triple [t]  print the triple and exit
 #
 # Triple: argument, else $WORKLENS_TARGET, else the rustc host.
+# Profile: $PROFILE=release (default) or debug. The output name and location
+# are the same for both; only the build cost differs.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -34,10 +36,17 @@ ext=""
 case "$triple" in *windows*) ext=".exe" ;; esac
 
 cd "$root"
-cargo build --release --locked -p worklens-cli --target "$triple"
+profile="${PROFILE:-release}"
+case "$profile" in
+    release) profile_flag="--release" ;;
+    debug) profile_flag="" ;;
+    *) echo "prepare-sidecar: PROFILE must be release or debug, got '$profile'" >&2; exit 1 ;;
+esac
+# shellcheck disable=SC2086
+cargo build $profile_flag --locked -p worklens-cli --target "$triple"
 
 target_dir="${CARGO_TARGET_DIR:-$root/target}"
-src="$target_dir/$triple/release/worklens$ext"
+src="$target_dir/$triple/$profile/worklens$ext"
 dest_dir="$root/apps/desktop/src-tauri/binaries"
 dest="$dest_dir/worklens-$triple$ext"
 

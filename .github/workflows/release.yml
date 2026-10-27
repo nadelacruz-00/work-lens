@@ -33,6 +33,7 @@ jobs:
         run: |
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "WorkLens $TAG" --notes "Draft. Review the artifacts, then publish."
           id="$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate -q ".[] | select(.tag_name == \"$TAG\" and .draft) | .id" | head -n1)"
+          test -n "$id"
           echo "release_id=$id" >> "$GITHUB_OUTPUT"
 
   bundle:
@@ -42,6 +43,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     permissions:
       contents: write
+    env:
+      # linuxdeploy's bundled strip fails on newer binutils.
+      NO_STRIP: "true"
     strategy:
       fail-fast: false
       matrix:
@@ -176,7 +180,7 @@ jobs:
         run: |
           chmod +x bundles/*.AppImage
           (cd bundles && ./*.AppImage --appimage-extract >/dev/null)
-          sidecar="$(find bundles/squashfs-root -type f -name worklens | head -n1)"
+          sidecar="$(find bundles/squashfs-root -type f -path '*/usr/bin/worklens' | head -n1)"
           test -n "$sidecar"
           "$sidecar" --version
           status=0

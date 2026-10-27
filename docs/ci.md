@@ -50,10 +50,10 @@ Workflow: `.github/workflows/release.yml`, triggered by a `v*` tag. It never pub
 - `extensions`: runs `extensions/gnome-shell/pack.sh` and `extensions/browser/pack.sh` and uploads the GNOME zip, the Chromium zip and the Firefox xpi.
 - `smoke` (per arch): extracts the AppImage, runs the bundled `worklens --version` and starts the app under `xvfb-run`; installs the .deb in an `ubuntu:24.04` container and runs `worklens doctor --offline`.
 
-Tauri's build script requires `binaries/worklens-<host-triple>` to exist, so run `scripts/prepare-sidecar.sh` once before any local `cargo clippy --workspace` or `cargo test --workspace` (CI does this in the `test` job). `scripts/test-sidecar-config.sh` checks the `externalBin` wiring and triple detection.
+Tauri's build script requires `binaries/worklens-<host-triple>` to exist, so run `scripts/prepare-sidecar.sh` once before any local `cargo clippy --workspace` or `cargo test --workspace` (CI does this in the `test` job, with `PROFILE=debug`; `release.yml` builds the release profile). `scripts/test-sidecar-config.sh` checks the `externalBin` wiring and triple detection.
 
 Actions in `release.yml` are pinned to exact versions (`dtolnay/rust-toolchain` by commit, as it publishes no exact tags). `tauri-apps/tauri-action` is on `action-v1.0.0`, the current release.
 
 ## Prompt snapshots
 
-`.github/workflows/prompts.yml` runs on pull requests touching `crates/core/src/llm/prompts/**` (or the snapshots): `cargo test -p worklens-core --lib llm::` with `INSTA_UPDATE=no`, so an unreviewed snapshot change fails. It never enables `live-llm`; the live eval stays opt-in per CLAUDE.md.
+`.github/workflows/prompts.yml` runs on pull requests touching `crates/core/src/llm/prompts/**`, `crates/core/src/eod/pass2.rs` (which embeds `prompts/pass2.md`) or their snapshots: `cargo test -p worklens-core --lib -- llm:: eod::pass2::` with `INSTA_UPDATE=no`, so an unreviewed snapshot change fails for both the llm and the pass-2 snapshots. It never enables `live-llm`; the live eval stays opt-in per CLAUDE.md.
