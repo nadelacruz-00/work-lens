@@ -168,6 +168,7 @@ async fn on_ipc_event(core: &AppCore, event: worklens_platform::ipc::IpcEvent) {
             core.notices
                 .set(Condition::HelperOutdated, NoticePayload::None);
         }
+        IpcEvent::ShowRequested => tracing::info!("a second launch asked to show the window"),
         IpcEvent::Message { conn, message } => {
             let Some(msg) = extension_message(&message) else {
                 tracing::debug!(conn, "browser message without profile or token dropped");

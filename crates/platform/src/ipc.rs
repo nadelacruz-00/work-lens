@@ -15,6 +15,11 @@
 //! `{"type":"resync"}` to every connected host, which forwards it to its
 //! extension; the extension then re-reports its current tab, freshly dated.
 //!
+//! A second WorkLens launch finds this instance running and asks it to show
+//! its window with [`request_show`]: a connection whose only frame is
+//! exactly `{"type":"show"}` yields [`IpcEvent::ShowRequested`] (no data)
+//! and is answered `{"type":"shown"}`, then closed.
+//!
 //! A connection that sends anything before `hostHello`, a second
 //! `hostHello`, a `hostHello` with another protocol, a malformed frame, no
 //! `hostHello` within 5 s, or a frame whose announced length exceeds
@@ -141,6 +146,9 @@ pub enum IpcEvent {
     Disconnected { conn: ConnId },
     /// A host was refused before connecting; its connection is closed.
     Rejected { reason: RejectReason },
+    /// A second WorkLens launch asked this one to show its window
+    /// ([`request_show`]). It carries nothing; its connection is closed.
+    ShowRequested,
 }
 
 struct ReceiverStream(mpsc::Receiver<IpcEvent>);
@@ -261,6 +269,63 @@ impl Drop for IpcListener {
             let _ = fs::remove_file(&self.path);
         }
     }
+}
+
+/// The first (and only) frame of a show request; it carries no data.
+const SHOW: &[u8] = br#"{"type":"show"}"#;
+/// The listener's answer to [`SHOW`], once the request is queued.
+const SHOWN: &[u8] = br#"{"type":"shown"}"#;
+
+fn framed(body: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(4 + body.len());
+    // A few bytes: always within MAX_FRAME and u32.
+    frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    frame.extend_from_slice(body);
+    frame
+}
+
+/// Asks the WorkLens instance listening in `runtime_dir` to show its
+/// window (a second launch): sends `{"type":"show"}` as the connection's
+/// only frame and waits up to `timeout` for `{"type":"shown"}`. `Ok` once
+/// that instance has queued the request; any error (no instance, a stale
+/// socket, an older build that closes without answering) leaves the caller
+/// to its fallback.
+///
+/// Only a socket in a `worklens` directory that is ours and closed to
+/// others (no symlink, owned like the listener requires, mode 0700) is
+/// used. Blocking; the socket and directory are never changed.
+pub fn request_show(runtime_dir: &Path, timeout: Duration) -> Result<(), IpcError> {
+    use std::io::{Read, Write};
+    let dir = runtime_dir.join("worklens");
+    let meta = fs::symlink_metadata(&dir)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(IpcError::UnsafeDir("not a plain directory".into()));
+    }
+    if meta.uid() != our_uid(runtime_dir)? || meta.permissions().mode() & 0o077 != 0 {
+        return Err(IpcError::UnsafeDir("not private to this user".into()));
+    }
+    let path = socket_path(runtime_dir);
+    if !fs::symlink_metadata(&path)?.file_type().is_socket() {
+        return Err(IpcError::UnsafeDir(
+            "the socket path is not a socket".into(),
+        ));
+    }
+    let mut stream = std::os::unix::net::UnixStream::connect(&path)?;
+    stream.set_write_timeout(Some(timeout))?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.write_all(&framed(SHOW))?;
+    let mut header = [0u8; 4];
+    stream.read_exact(&mut header)?;
+    let len = u32::from_be_bytes(header) as usize;
+    if len != SHOWN.len() {
+        return Err(IpcError::Io(io::Error::other("unexpected answer")));
+    }
+    let mut body = vec![0u8; len];
+    stream.read_exact(&mut body)?;
+    if body != SHOWN {
+        return Err(IpcError::Io(io::Error::other("unexpected answer")));
+    }
+    Ok(())
 }
 
 /// The uid the socket directory must belong to. On Linux the owner of
@@ -421,10 +486,17 @@ async fn connection(conn: Conn) {
         hello_timeout,
         _permit,
     } = conn;
-    let (mut rd, wr) = stream.into_split();
+    let (mut rd, mut wr) = stream.into_split();
     let Ok(Some(body)) = tokio::time::timeout(hello_timeout, read_frame(&mut rd)).await else {
         return;
     };
+    if is_show(&body) {
+        // Same user only: the socket is 0600 in a 0700 directory.
+        if tx.send(IpcEvent::ShowRequested).await.is_ok() {
+            let _ = wr.write_all(&framed(SHOWN)).await;
+        }
+        return;
+    }
     let (host, buffered) = match serde_json::from_slice::<IpcMessage>(&body) {
         Ok(IpcMessage::HostHello {
             host_version,
@@ -509,15 +581,21 @@ async fn resync_writer(mut wr: OwnedWriteHalf, mut resync: watch::Receiver<u64>)
     let Ok(body) = serde_json::to_vec(&AppMessage::Resync) else {
         return;
     };
-    let mut frame = Vec::with_capacity(4 + body.len());
-    // A few bytes: always within MAX_FRAME and u32.
-    frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
-    frame.extend_from_slice(&body);
+    let frame = framed(&body);
     while resync.changed().await.is_ok() {
         if wr.write_all(&frame).await.is_err() {
             return;
         }
     }
+}
+
+/// Exactly `{"type":"show"}`: a show request with any other field is not
+/// one.
+fn is_show(body: &[u8]) -> bool {
+    let Ok(serde_json::Value::Object(o)) = serde_json::from_slice(body) else {
+        return false;
+    };
+    o.len() == 1 && o.get("type").and_then(serde_json::Value::as_str) == Some("show")
 }
 
 /// A JSON object whose `"type"` is a string that is none of ours.
@@ -855,6 +933,108 @@ mod tests {
                 _ => unreachable!(),
             })
         );
+    }
+
+    fn ask_show(dir: &Path) -> tokio::task::JoinHandle<Result<(), IpcError>> {
+        let dir = dir.to_owned();
+        tokio::task::spawn_blocking(move || request_show(&dir, T))
+    }
+
+    #[tokio::test]
+    async fn a_show_request_is_acknowledged_and_reported_without_data() {
+        let rt = tempfile::tempdir().unwrap();
+        let l = IpcListener::bind(rt.path()).unwrap();
+        let mut inc = l.incoming();
+        ask_show(rt.path())
+            .await
+            .unwrap()
+            .expect("the running instance took it");
+        assert_eq!(event(&mut inc).await, IpcEvent::ShowRequested);
+        // The listener goes on serving hosts.
+        let mut c = connect(rt.path()).await;
+        c.write_all(&frame(&hello("firefox"))).await.unwrap();
+        assert!(matches!(event(&mut inc).await, IpcEvent::Connected { .. }));
+        ask_show(rt.path()).await.unwrap().expect("again");
+        assert_eq!(event(&mut inc).await, IpcEvent::ShowRequested);
+    }
+
+    #[tokio::test]
+    async fn a_show_carrying_data_or_after_hello_is_not_a_show() {
+        let rt = tempfile::tempdir().unwrap();
+        let l = IpcListener::bind(rt.path()).unwrap();
+        let mut inc = l.incoming();
+        let mut evil = connect(rt.path()).await;
+        evil.write_all(&raw_frame(br#"{"type":"show","window":"x"}"#))
+            .await
+            .unwrap();
+        assert!(closed(&mut evil).await, "a show with data is closed");
+        let mut host = connect(rt.path()).await;
+        host.write_all(&frame(&hello("firefox"))).await.unwrap();
+        host.write_all(&raw_frame(br#"{"type":"show"}"#))
+            .await
+            .unwrap();
+        host.write_all(&frame(&blur("W", 1))).await.unwrap();
+        assert!(matches!(event(&mut inc).await, IpcEvent::Connected { .. }));
+        assert!(
+            matches!(event(&mut inc).await, IpcEvent::Message { .. }),
+            "a show after hello is an unknown type, ignored"
+        );
+        assert_eq!(read_app(&mut host).await, None, "no acknowledgement");
+    }
+
+    #[tokio::test]
+    async fn a_show_request_fails_without_a_listening_instance() {
+        // No directory at all.
+        let rt = tempfile::tempdir().unwrap();
+        assert!(ask_show(rt.path()).await.unwrap().is_err());
+        // A stale socket nobody accepts on: refused, and left in place for
+        // the next bind to replace.
+        let dir = rt.path().join("worklens");
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        drop(std::os::unix::net::UnixListener::bind(socket_path(rt.path())).unwrap());
+        assert!(ask_show(rt.path()).await.unwrap().is_err());
+        assert!(socket_path(rt.path()).exists());
+        // An instance that closes without acknowledging (an older build).
+        std::fs::remove_file(socket_path(rt.path())).unwrap();
+        let old = std::os::unix::net::UnixListener::bind(socket_path(rt.path())).unwrap();
+        let closer = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = old.accept() {
+                let mut first = [0u8; 4];
+                let _ = std::io::Read::read_exact(&mut s, &mut first);
+            }
+        });
+        let err = ask_show(rt.path()).await.unwrap().expect_err("no ack");
+        assert!(matches!(err, IpcError::Io(_)), "{err:?}");
+        // Unblocks the accept should the request never have connected.
+        drop(std::os::unix::net::UnixStream::connect(socket_path(
+            rt.path(),
+        )));
+        closer.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_show_request_refuses_an_unsafe_directory() {
+        let rt = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let _l = IpcListener::bind(elsewhere.path()).unwrap();
+        // A symlink to a directory with a live socket.
+        symlink(
+            elsewhere.path().join("worklens"),
+            rt.path().join("worklens"),
+        )
+        .unwrap();
+        let err = ask_show(rt.path()).await.unwrap().expect_err("symlink");
+        assert!(matches!(err, IpcError::UnsafeDir(_)), "{err:?}");
+        // A directory others can enter.
+        let open = tempfile::tempdir().unwrap();
+        let _l2 = IpcListener::bind(open.path()).unwrap();
+        std::fs::set_permissions(
+            open.path().join("worklens"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        let err = ask_show(open.path()).await.unwrap().expect_err("0755");
+        assert!(matches!(err, IpcError::UnsafeDir(_)), "{err:?}");
     }
 
     /// A bad connection is closed and a good one still delivers afterwards.

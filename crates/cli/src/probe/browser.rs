@@ -206,6 +206,8 @@ pub async fn collect(
                         let _ = writeln!(notes, "worklens: host disconnected");
                         continue;
                     }
+                    // A second desktop launch; the probe has no window.
+                    Some(IpcEvent::ShowRequested) => continue,
                     Some(IpcEvent::Rejected { .. }) => {
                         let _ = writeln!(
                             notes,
