@@ -30,6 +30,7 @@ export type ConditionId =
   | "disk_full"
   | "extension"
   | "helper_outdated"
+  | "browser_link"
   | "api_key"
   | "credits_exhausted"
   | "spending_cap"

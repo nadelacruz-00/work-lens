@@ -8,6 +8,7 @@ export const CONDITION_ORDER: ConditionId[] = [
   "disk_full",
   "extension",
   "helper_outdated",
+  "browser_link",
   "api_key",
   "credits_exhausted",
   "spending_cap",

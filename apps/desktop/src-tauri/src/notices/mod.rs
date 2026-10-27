@@ -23,6 +23,9 @@ pub enum Condition {
     DiskFull,
     Extension,
     HelperOutdated,
+    /// No browser listener (no or an unsafe `XDG_RUNTIME_DIR`, or the bind
+    /// failed): browser windows cannot be authorised.
+    BrowserLink,
     ApiKey,
     CreditsExhausted,
     SpendingCap,

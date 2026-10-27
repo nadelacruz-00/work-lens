@@ -121,6 +121,8 @@ pub struct AppCore {
     pub zone: crate::zone::Zone,
     pub host_link: Option<Arc<dyn HostLink>>,
     pub(crate) sleeper: Arc<dyn Sleeper>,
+    /// Capture's frame key source (the session holds the same one).
+    pub(crate) frame_keys: Arc<KeystoreFrameKeys>,
     status: Mutex<StatusCache>,
     status_gate: tokio::sync::Mutex<()>,
     started_at: Mutex<Option<Millis>>,
@@ -180,6 +182,8 @@ impl AppCore {
             parts.clock.clone(),
             parts.sleeper.clone(),
         ));
+        // Shared with the keystore probe, which checks the same path.
+        let frame_keys = Arc::new(KeystoreFrameKeys::new(parts.platform.clone()));
         let mut deps = SessionDeps::new(
             parts.clock.clone(),
             parts.sleeper.clone(),
@@ -188,7 +192,7 @@ impl AppCore {
                 settings.clone(),
             )),
             sender.clone(),
-            Arc::new(KeystoreFrameKeys::new(parts.platform.clone())),
+            frame_keys.clone(),
         );
         deps.capture = CaptureConfig::default()
             .with_period_ms(u64::from(settings.get().capture_period_s) * 1000);
@@ -228,6 +232,7 @@ impl AppCore {
             zone: parts.zone,
             host_link: parts.host_link,
             sleeper: parts.sleeper,
+            frame_keys,
             status: Mutex::new(StatusCache {
                 view,
                 phase: Phase::Idle,

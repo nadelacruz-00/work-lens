@@ -30,6 +30,7 @@ const PAYLOADS: [ConditionId, NoticePayload][] = [
   ["disk_full", none],
   ["extension", { kind: "extension", state: "gone", need: null, found: null }],
   ["helper_outdated", none],
+  ["browser_link", none],
   ["api_key", { kind: "apiKey", state: "missing" }],
   ["credits_exhausted", none],
   ["spending_cap", none],
@@ -42,7 +43,7 @@ describe("noticeReducer", () => {
   it("priority picks the higher of two active conditions", () => {
     const s = run(set(1, "frames_waiting", { kind: "framesWaiting", count: 2 }), set(2, "disk_full"));
     expect(topCondition(s)?.id).toBe("disk_full");
-    const s2 = run(set(1, "capture_cap"), set(2, "frames_lost", PAYLOADS[10]![1]), set(3, "spending_cap"));
+    const s2 = run(set(1, "capture_cap"), set(2, "frames_lost", PAYLOADS.find(([id]) => id === "frames_lost")![1]), set(3, "spending_cap"));
     expect(topCondition(s2)?.id).toBe("spending_cap");
     expect(topCondition(initialNoticeState)).toBeNull();
   });
@@ -86,7 +87,7 @@ describe("noticeReducer", () => {
   });
 
   it("subscribe→snapshot→event and subscribe→event→snapshot converge", () => {
-    const snapshot = snap(5, [entry(2, "keystore_locked"), entry(5, "frames_waiting", PAYLOADS[8]![1])]);
+    const snapshot = snap(5, [entry(2, "keystore_locked"), entry(5, "frames_waiting", PAYLOADS.find(([id]) => id === "frames_waiting")![1])]);
     const events = [
       clear(6, "keystore_locked"),
       set(7, "frames_waiting", { kind: "framesWaiting", count: 9 }),

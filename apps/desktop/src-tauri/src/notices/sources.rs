@@ -4,8 +4,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use worklens_core::capture::frames::RetryScope;
+
 use worklens_core::capture::policy::PauseReason;
-use worklens_core::session::{LaunchRecovery, Phase};
+use worklens_core::session::{FrameKeySource, LaunchRecovery, Phase};
 use worklens_platform::{KeystoreError, SecretItem};
 
 use crate::core::AppCore;
@@ -56,12 +57,22 @@ pub async fn sync_status_notices(core: &AppCore) {
     }
 }
 
-/// Reads the frame key now; whether the keystore is available. Locked:
-/// the notice and the pause. Back: the notice clears and capture resumes
+/// Reads the frame key now; whether the keystore is available (it answers
+/// and capture's frame key can be had, read or created). Locked: the notice
+/// and the pause. Back: the notice clears and capture resumes
 /// (the key the locked time could not look for is checked again).
 pub async fn probe_keystore_now(core: &AppCore) -> bool {
-    match core.platform.keystore().get(SecretItem::FrameKey).await {
-        Ok(_) => {
+    let answer = match core.platform.keystore().get(SecretItem::FrameKey).await {
+        // The keyring answers; available only when the frame key capture
+        // uses can be had (read, or created and stored, the same path).
+        Ok(_) => match core.frame_keys.frame_key().await {
+            Some(_) => Ok(()),
+            None => Err(None),
+        },
+        Err(e) => Err(Some(e)),
+    };
+    match answer {
+        Ok(()) => {
             if core.notices.is_active(Condition::KeystoreLocked) {
                 // Resume first, so the bar never says "fine" while capture is off.
                 core.session
@@ -76,8 +87,12 @@ pub async fn probe_keystore_now(core: &AppCore) -> bool {
         // A keyring that errors is as good as locked: shown, and probed
         // again every 30 s instead of being forgotten.
         Err(e) => {
-            if matches!(e, KeystoreError::Backend(_)) {
-                tracing::warn!("keystore backend error; treated as unavailable");
+            match e {
+                Some(KeystoreError::Backend(_)) => {
+                    tracing::warn!("keystore backend error; treated as unavailable");
+                }
+                None => tracing::warn!("frame key unavailable; treated as locked"),
+                Some(_) => {}
             }
             core.session
                 .pause_capture(PauseReason::KeystoreLocked)
@@ -115,15 +130,31 @@ async fn check_api_key(core: &AppCore) {
     }
 }
 
-/// The user saved a key: it reaches the LLM handle, what the missing,
-/// rejected or credits conditions paused resumes and they clear.
+/// The user saved a key: once it reaches the LLM handle, what the missing,
+/// rejected or credits conditions paused resumes and they clear (nothing
+/// changes when no client could be built).
 pub async fn key_saved(core: &AppCore) {
     match client_from_keystore(core.platform.keystore()).await {
-        Ok(Some(client)) => core.llm.set(Some(client)),
+        Ok(Some(client)) => {
+            core.llm.set(Some(client));
+            clear_key_conditions(core).await;
+        }
+        // No client: the conditions and pauses stay as they are.
         Ok(None) => tracing::warn!("key saved but the keystore has none"),
         Err(e) => tracing::warn!(error = %e, "saved key not read"),
     }
-    clear_key_conditions(core).await;
+}
+
+/// Launch: whether the browser listener is bound. Without it browser
+/// windows cannot be authorised (they stay `helper_offline`), which the
+/// `BrowserLink` notice says.
+pub fn browser_listener(core: &AppCore, bound: bool) {
+    if bound {
+        core.notices.clear(Condition::BrowserLink);
+    } else {
+        core.notices
+            .set(Condition::BrowserLink, NoticePayload::None);
+    }
 }
 
 /// Every 30 s while `KeystoreLocked` is active: [`probe_keystore_now`].
@@ -136,14 +167,16 @@ pub async fn run_keystore_probe(core: Arc<AppCore>) {
     }
 }
 
-/// Every [`SPILL_RETRY_INTERVAL`] while `FramesWaiting` is active and no
-/// Stop runs: sends the failed batches again (`failed_permanent` waits for
+/// Every [`SPILL_RETRY_INTERVAL`] while `FramesWaiting` is active, no
+/// Stop runs and there is a key: sends the failed batches again (`failed_permanent` waits for
 /// the user's Retry).
 pub async fn run_spill_retry(core: Arc<AppCore>) {
     while !core.is_quitting() {
         core.sleeper.sleep_ms(millis(SPILL_RETRY_INTERVAL)).await;
+        // Without a key a send only answers 401: nothing to retry.
         if !core.notices.is_active(Condition::FramesWaiting)
             || core.cached_phase() == Phase::Summarizing
+            || !core.llm.has_key()
         {
             continue;
         }
@@ -481,6 +514,91 @@ mod tests {
         assert!(paused(&t).await.is_empty(), "missing and rejected resumed");
         assert!(!t.core.notices.is_active(Condition::ApiKey));
         assert!(!t.core.notices.is_active(Condition::CreditsExhausted));
+    }
+
+    #[tokio::test]
+    async fn key_saved_changes_nothing_until_a_client_is_installed() {
+        let fake = Arc::new(FakePlatform::new());
+        let rig = Rig::with_platform(fake.clone());
+        rig.parts.llm.set(None);
+        let t = rig.launch().await;
+        assert_eq!(paused(&t).await, vec!["key_missing"]);
+        // Nothing stored after all: still missing, still paused.
+        key_saved(&t.core).await;
+        assert!(!t.core.llm.has_key());
+        assert_eq!(paused(&t).await, vec!["key_missing"]);
+        assert_eq!(
+            t.core.notices.payload(Condition::ApiKey),
+            Some(NoticePayload::ApiKey { state: "missing" })
+        );
+        // A keyring that fails to answer: the same.
+        fake.counting_keystore().set_broken(true);
+        key_saved(&t.core).await;
+        assert_eq!(paused(&t).await, vec!["key_missing"]);
+        assert!(t.core.notices.is_active(Condition::ApiKey));
+    }
+
+    #[tokio::test]
+    async fn a_keystore_that_reads_but_cannot_create_the_frame_key_stays_locked() {
+        let fake = Arc::new(FakePlatform::new());
+        fake.counting_keystore()
+            .inner()
+            .set(SecretItem::OpenRouterApiKey, b"sk-test-key")
+            .await
+            .expect("stored");
+        // `get` answers (no frame key yet), but storing a new one fails.
+        fake.counting_keystore().set_refuses_writes(true);
+        let t = Rig::with_platform(fake.clone()).launch().await;
+        assert!(
+            t.core.notices.is_active(Condition::KeystoreLocked),
+            "capture would have no frame key"
+        );
+        assert_eq!(paused(&t).await, vec!["keystore_locked"]);
+        assert!(!probe_keystore_now(&t.core).await, "still no frame key");
+        assert_eq!(paused(&t).await, vec!["keystore_locked"]);
+        fake.counting_keystore().set_refuses_writes(false);
+        assert!(probe_keystore_now(&t.core).await);
+        assert!(!t.core.notices.is_active(Condition::KeystoreLocked));
+        assert!(paused(&t).await.is_empty(), "resumed with a frame key");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn running_without_the_browser_listener_is_a_notice() {
+        let data = tempfile::tempdir().expect("data dir");
+        let storage = crate::startup::open_storage(None, Some(&data.path().join("worklens")))
+            .expect("launch");
+        assert!(storage.listener.is_none());
+        let t = TestCore::build();
+        browser_listener(&t.core, storage.listener.is_some());
+        assert_eq!(
+            t.core.notices.payload(Condition::BrowserLink),
+            Some(NoticePayload::None)
+        );
+        browser_listener(&t.core, true);
+        assert!(!t.core.notices.is_active(Condition::BrowserLink));
+    }
+
+    #[tokio::test]
+    async fn the_spill_retry_waits_for_a_key() {
+        let (t, _dir) = spilled_launch([bad_json(), bad_json()]).await;
+        t.core.llm.set(None);
+        tokio::spawn(run_spill_retry(t.core.clone()));
+        settle().await;
+        t.timer.advance_ms(600_000);
+        settle().await;
+        assert!(
+            t.core.notices.is_active(Condition::FramesWaiting),
+            "nothing was sent: the frames still wait"
+        );
+        assert!(
+            !matches!(
+                t.core.notices.payload(Condition::ApiKey),
+                Some(NoticePayload::ApiKey { state: "rejected" })
+            ),
+            "no 401 from a send without a key"
+        );
+        assert!(paused(&t).await.iter().all(|r| *r != "key_rejected"));
     }
 
     #[tokio::test]

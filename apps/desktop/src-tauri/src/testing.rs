@@ -43,6 +43,7 @@ pub struct CountingKeystore {
     sets: AtomicUsize,
     locked: AtomicBool,
     broken: AtomicBool,
+    refuses_writes: AtomicBool,
     gets: AtomicUsize,
     /// While true, `get` waits (a keyring that never answers).
     held: tokio::sync::watch::Sender<bool>,
@@ -56,6 +57,11 @@ impl CountingKeystore {
     /// `get` calls so far (every answer counts, failed ones too).
     pub fn gets(&self) -> usize {
         self.gets.load(Ordering::SeqCst)
+    }
+    /// While true, `get` answers but `set` fails (a keyring that reads but
+    /// cannot store a new item).
+    pub fn set_refuses_writes(&self, refuses: bool) {
+        self.refuses_writes.store(refuses, Ordering::SeqCst);
     }
     /// Every call answers a backend error (not `Unavailable`) until cleared.
     pub fn set_broken(&self, broken: bool) {
@@ -104,6 +110,9 @@ impl Keystore for CountingKeystore {
     ) -> BoxFuture<'a, Result<(), KeystoreError>> {
         Box::pin(async move {
             self.check()?;
+            if self.refuses_writes.load(Ordering::SeqCst) {
+                return Err(KeystoreError::Backend("fake: write refused".into()));
+            }
             self.sets.fetch_add(1, Ordering::SeqCst);
             self.inner.set(item, value).await
         })

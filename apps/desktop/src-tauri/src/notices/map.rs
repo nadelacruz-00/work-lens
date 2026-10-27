@@ -35,7 +35,7 @@ pub async fn map_frame_notice(core: &AppCore, n: &FrameNotice) {
             );
         }
         FrameNotice::SummarisingStopped { error, .. } => match error {
-            LlmError::Unauthorized => set_rejected(core),
+            LlmError::Unauthorized => set_rejected(core).await,
             LlmError::NoCredits => set_no_credits(core),
             _ => {}
         },
@@ -55,7 +55,29 @@ pub async fn map_frame_notice(core: &AppCore, n: &FrameNotice) {
     }
 }
 
-fn set_rejected(core: &AppCore) {
+/// A 401. Without a key the LLM handle answers 401 without sending
+/// anything: the key is missing, not rejected, so the notice stays
+/// "missing", capture stays paused as `key_missing`, and the `key_rejected`
+/// pause core took for the 401 is lifted (uploads only fail the same way
+/// until a key is saved, and capture is paused anyway).
+async fn set_rejected(core: &AppCore) {
+    if !core.llm.has_key() {
+        core.session.pause_capture(PauseReason::KeyMissing).await;
+        if core
+            .session
+            .status()
+            .await
+            .capture_paused
+            .contains(&PauseReason::KeyRejected)
+        {
+            core.session.resume_capture(PauseReason::KeyRejected).await;
+        }
+        core.notices.set(
+            Condition::ApiKey,
+            NoticePayload::ApiKey { state: "missing" },
+        );
+        return;
+    }
     core.notices.set(
         Condition::ApiKey,
         NoticePayload::ApiKey { state: "rejected" },
@@ -93,7 +115,7 @@ pub async fn raise_disk_full(core: &AppCore) {
 /// sets the condition, a draft proves the key and the credits work.
 pub async fn on_stop_outcome(core: &AppCore, outcome: &Result<SummaryOutcome, SessionError>) {
     match outcome {
-        Ok(SummaryOutcome::Failed(LlmError::Unauthorized)) => set_rejected(core),
+        Ok(SummaryOutcome::Failed(LlmError::Unauthorized)) => set_rejected(core).await,
         Ok(SummaryOutcome::Failed(LlmError::NoCredits)) => set_no_credits(core),
         Ok(SummaryOutcome::Drafted(_)) => clear_key_conditions(core).await,
         _ => {}
@@ -163,6 +185,29 @@ mod tests {
         on_stop_outcome(&t.core, &Ok(SummaryOutcome::Failed(LlmError::Timeout))).await;
         on_stop_outcome(&t.core, &Ok(SummaryOutcome::NothingRecorded)).await;
         assert!(t.core.notices.is_active(Condition::ApiKey), "unchanged");
+    }
+
+    #[tokio::test]
+    async fn a_401_without_a_key_stays_missing_and_adds_no_rejected_pause() {
+        let rig = crate::testing::Rig::new();
+        rig.parts.llm.set(None);
+        let t = rig.launch().await;
+        assert_eq!(paused(&t).await, vec!["key_missing"]);
+        // The handle answers 401 without a key; core pauses `key_rejected`.
+        t.core.session.pause_capture(PauseReason::KeyRejected).await;
+        map_frame_notice(&t.core, &stopped(LlmError::Unauthorized)).await;
+        assert_eq!(
+            t.core.notices.payload(Condition::ApiKey),
+            Some(NoticePayload::ApiKey { state: "missing" })
+        );
+        assert_eq!(paused(&t).await, vec!["key_missing"]);
+        // A Stop failing the same way.
+        on_stop_outcome(&t.core, &Ok(SummaryOutcome::Failed(LlmError::Unauthorized))).await;
+        assert_eq!(
+            t.core.notices.payload(Condition::ApiKey),
+            Some(NoticePayload::ApiKey { state: "missing" })
+        );
+        assert_eq!(paused(&t).await, vec!["key_missing"]);
     }
 
     #[tokio::test]

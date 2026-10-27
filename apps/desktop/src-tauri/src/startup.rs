@@ -324,8 +324,11 @@ async fn launch(app: tauri::AppHandle) -> Result<Arc<AppCore>, StartupFailure> {
     };
     let (core, _recovery) = launch_core(parts, Some(disk)).await?;
     #[cfg(unix)]
-    if let Some(listener) = listener {
-        tauri::async_runtime::spawn(crate::pumps::run_ipc(core.clone(), listener.incoming()));
+    {
+        crate::notices::sources::browser_listener(&core, listener.is_some());
+        if let Some(listener) = listener {
+            tauri::async_runtime::spawn(crate::pumps::run_ipc(core.clone(), listener.incoming()));
+        }
     }
     spawn_tasks(&core, db_dir, &app);
     Ok(core)

@@ -66,6 +66,7 @@ export const copy = {
         unsupported: "Degraded: no window hook. Install the WorkLens extension",
       },
       helper_outdated: "Browser helper outdated",
+      browser_link: "Browser listener not running; browser windows stay hidden",
       api_key: {
         missing: "API key missing \u00b7 capture paused",
         rejected: "API key rejected \u00b7 capture paused",

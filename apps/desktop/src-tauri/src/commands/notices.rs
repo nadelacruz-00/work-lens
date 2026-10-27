@@ -102,12 +102,13 @@ mod tests {
         FakeDisk, FakePlatform, Rig, TestCore, eventually, record_one_frame_and_exit, settle,
     };
 
-    const ALL: [Condition; 11] = [
+    const ALL: [Condition; 12] = [
         Condition::Picking,
         Condition::KeystoreLocked,
         Condition::DiskFull,
         Condition::Extension,
         Condition::HelperOutdated,
+        Condition::BrowserLink,
         Condition::ApiKey,
         Condition::CreditsExhausted,
         Condition::SpendingCap,
@@ -219,6 +220,7 @@ mod tests {
         for id in [
             Condition::Picking,
             Condition::HelperOutdated,
+            Condition::BrowserLink,
             Condition::ApiKey,
             Condition::CreditsExhausted,
             Condition::SpendingCap,
