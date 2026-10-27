@@ -110,6 +110,67 @@ pub struct HeaderInfo {
     pub today: String,
 }
 
+/// One activity-feed row. `app` is the display label; hidden and away rows
+/// carry neither an app nor a title, and no row carries an event URL.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct FeedRowView {
+    /// "captured" | "visible" | "hidden" | "away" | "manual"
+    pub kind: &'static str,
+    pub event_id: i64,
+    pub started_at_ms: i64,
+    pub ended_at_ms: Option<i64>,
+    pub app: Option<String>,
+    pub title: Option<String>,
+    /// The hidden reason id of a hidden row.
+    pub reason: Option<&'static str>,
+    /// Hidden rows folded into this one (1 when none).
+    pub count: u32,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct FeedPageView {
+    pub rows: Vec<FeedRowView>,
+    pub has_earlier: bool,
+}
+
+/// The header's evidence line.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum EvidenceView {
+    Nothing,
+    Waiting,
+    Captured {
+        at_ms: i64,
+        app: Option<String>,
+        profile: Option<String>,
+    },
+    Hidden {
+        reason: &'static str,
+    },
+    Away {
+        since_ms: i64,
+    },
+    /// Capture is paused; the first reason.
+    Paused {
+        reason: &'static str,
+    },
+}
+
+/// A batch that failed for good and still holds frames.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct FailedBatchView {
+    pub batch_id: i64,
+    pub ordinal: u32,
+    pub frames: usize,
+}
+
 /// Emits to every webview of the app.
 pub struct TauriSink(pub tauri::AppHandle);
 

@@ -1,0 +1,26 @@
+// Times and durations as the user sees them (local 24-hour, `2h 34m`).
+
+const HH_MM = new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+
+/** `ms` as local `HH:MM`. */
+export function hhmm(ms: number): string {
+  return HH_MM.format(ms);
+}
+
+/**
+ * `30s`, `5m`, `1h` or `2h 34m` (core `format::format`): negative values clamp to
+ * `0s`; fractions of a second, minute or hour truncate.
+ */
+export function formatDuration(ms: number): string {
+  const totalSecs = Math.floor(Math.max(0, ms) / 1000);
+  const hours = Math.floor(totalSecs / 3600);
+  const minutes = Math.floor(totalSecs / 60) % 60;
+  if (hours === 0 && minutes === 0) return `${totalSecs}s`;
+  if (hours === 0) return `${minutes}m`;
+  if (minutes === 0) return `${hours}h`;
+  return `${hours}h ${minutes}m`;
+}
+
+/** Fills `{name}` placeholders of a copy template. */
+export const fill = (template: string, values: Record<string, string | number>): string =>
+  template.replace(/\{(\w+)\}/g, (_, k: string) => String(values[k] ?? ""));

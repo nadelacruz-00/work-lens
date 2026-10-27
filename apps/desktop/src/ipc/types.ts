@@ -116,3 +116,45 @@ export interface CommandError {
 }
 
 export type LinkId = "openrouter_credits" | "openrouter_keys" | "extension_release";
+
+export type HiddenReasonId = "no_work_signal" | "not_approved" | "hidden_app" | "helper_offline" | "self";
+/** In the order of `fixtures/ipc/hidden_reasons.json` (a test keeps them equal). */
+export const HIDDEN_REASONS: HiddenReasonId[] = [
+  "no_work_signal",
+  "not_approved",
+  "hidden_app",
+  "helper_offline",
+  "self",
+];
+
+export interface FeedRowView {
+  kind: "captured" | "visible" | "hidden" | "away" | "manual";
+  eventId: number;
+  startedAtMs: number;
+  endedAtMs: number | null;
+  /** The app's display label; hidden and away rows carry none. */
+  app: string | null;
+  title: string | null;
+  reason: HiddenReasonId | null;
+  /** Hidden rows folded into this one. */
+  count: number;
+}
+
+export interface FeedPageView {
+  rows: FeedRowView[];
+  hasEarlier: boolean;
+}
+
+export type EvidenceView =
+  | { kind: "nothing" }
+  | { kind: "waiting" }
+  | { kind: "captured"; atMs: number; app: string | null; profile: string | null }
+  | { kind: "hidden"; reason: HiddenReasonId }
+  | { kind: "away"; sinceMs: number }
+  | { kind: "paused"; reason: CapturePauseReason };
+
+export interface FailedBatchView {
+  batchId: number;
+  ordinal: number;
+  frames: number;
+}

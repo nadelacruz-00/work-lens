@@ -8,8 +8,11 @@ use tauri::State;
 use crate::core::AppCore;
 use crate::error::CommandError;
 use crate::notices::{Condition, NoticeSnapshot};
-use crate::ui::{HeaderInfo, PairingState, SessionView};
+use crate::ui::{
+    EvidenceView, FailedBatchView, FeedPageView, HeaderInfo, PairingState, SessionView,
+};
 
+pub mod feed;
 pub mod notices;
 pub mod session;
 
@@ -76,6 +79,26 @@ async fn discard_spilled(core: Core<'_>) -> Result<usize, CommandError> {
 }
 
 #[tauri::command]
+async fn get_feed(core: Core<'_>, before_ms: Option<i64>) -> Result<FeedPageView, CommandError> {
+    feed::get_feed(&core, before_ms).await
+}
+
+#[tauri::command]
+async fn get_evidence(core: Core<'_>) -> Result<EvidenceView, CommandError> {
+    feed::get_evidence(&core).await
+}
+
+#[tauri::command]
+async fn get_failed_batches(core: Core<'_>) -> Result<Vec<FailedBatchView>, CommandError> {
+    feed::get_failed_batches(&core).await
+}
+
+#[tauri::command]
+async fn retry_with_fallback(core: Core<'_>) -> Result<usize, CommandError> {
+    feed::retry_with_fallback(&core).await
+}
+
+#[tauri::command]
 async fn quit_app(app: tauri::AppHandle, core: Core<'_>) -> Result<(), CommandError> {
     session::quit_app(&core, &crate::window::TauriWindow(app)).await
 }
@@ -100,6 +123,10 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         dismiss_notice,
         notice_action,
         discard_spilled,
+        get_feed,
+        get_evidence,
+        get_failed_batches,
+        retry_with_fallback,
         open_link,
         quit_app,
     ]

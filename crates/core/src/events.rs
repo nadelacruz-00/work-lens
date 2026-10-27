@@ -31,6 +31,20 @@ pub enum HiddenReason {
 }
 
 impl HiddenReason {
+    /// Every reason, in the order of the shared `fixtures/ipc/hidden_reasons.json`.
+    pub const ALL: [HiddenReason; 5] = [
+        Self::NoWorkSignal,
+        Self::NotApproved,
+        Self::HiddenApp,
+        Self::HelperOffline,
+        Self::SelfApp,
+    ];
+
+    /// The reason stored as `s` (`as_str`'s inverse); `None` for anything else.
+    pub fn parse(s: &str) -> Option<HiddenReason> {
+        Self::ALL.into_iter().find(|r| r.as_str() == s)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::NoWorkSignal => "no_work_signal",

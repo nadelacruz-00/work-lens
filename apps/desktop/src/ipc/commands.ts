@@ -4,6 +4,9 @@
 import { call } from "./bridge";
 import type {
   ConditionId,
+  EvidenceView,
+  FailedBatchView,
+  FeedPageView,
   HeaderInfo,
   LinkId,
   NoticeSnapshot,
@@ -35,3 +38,12 @@ export const discardSpilled = (): Promise<number> => call<number>("discard_spill
 export const openLink = (id: LinkId): Promise<void> => call<void>("open_link", { id });
 /** Shuts the session down (rows closed, frames spilled encrypted), then exits. */
 export const quitApp = (): Promise<void> => call<void>("quit_app");
+
+/** One page (at most 200 rows) of today's feed, newest first; `beforeMs` asks for older rows. */
+export const getFeed = (beforeMs: number | null): Promise<FeedPageView> =>
+  call<FeedPageView>("get_feed", { beforeMs });
+export const getEvidence = (): Promise<EvidenceView> => call<EvidenceView>("get_evidence");
+export const getFailedBatches = (): Promise<FailedBatchView[]> =>
+  call<FailedBatchView[]>("get_failed_batches");
+/** Tries the first fallback model once, then sends the failed batches again; resolves with the batches sent. */
+export const retryWithFallback = (): Promise<number> => call<number>("retry_with_fallback");
