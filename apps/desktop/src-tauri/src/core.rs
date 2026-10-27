@@ -44,6 +44,7 @@ use crate::notices::{Condition, NoticeCenter, NoticePayload};
 use crate::settings::SettingsHandle;
 use crate::startup::StartupFailure;
 use crate::ui::{PairingState, ProfileView, SessionView, UiEvent, UiSink};
+use crate::window::WindowControl;
 
 /// The longest an exit waits for `Session::shutdown`.
 pub const SHUTDOWN_CEILING_MS: u64 = 10_000;
@@ -140,6 +141,10 @@ pub struct AppCore {
     /// Bumped by every hide and show of the main window, so a delayed hide
     /// (the first-close toast) is dropped when anything happened meanwhile.
     window_gen: AtomicU64,
+    /// The main window, once launch built it (see [`Self::install_window`]).
+    window: OnceLock<Arc<dyn WindowControl>>,
+    /// Whether the main window is hidden to the tray.
+    window_hidden: AtomicBool,
     disk_watch: OnceLock<DiskWatch>,
 }
 
@@ -238,6 +243,8 @@ impl AppCore {
             starting: AtomicUsize::new(0),
             shut_down: AtomicBool::new(false),
             window_gen: AtomicU64::new(0),
+            window: OnceLock::new(),
+            window_hidden: AtomicBool::new(false),
             disk_watch: OnceLock::new(),
         });
         Ok((core, recovery))
@@ -544,6 +551,25 @@ impl AppCore {
     /// Starts a new window generation (a hide or a show happened).
     pub(crate) fn bump_window_gen(&self) {
         self.window_gen.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// The main window, for the pumps that show it (the tray going away, a
+    /// second launch); the first install wins.
+    pub fn install_window(&self, win: Arc<dyn WindowControl>) {
+        let _ = self.window.set(win);
+    }
+
+    pub(crate) fn window(&self) -> Option<&Arc<dyn WindowControl>> {
+        self.window.get()
+    }
+
+    /// Whether the main window is hidden to the tray.
+    pub fn window_hidden(&self) -> bool {
+        self.window_hidden.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn set_window_hidden(&self, hidden: bool) {
+        self.window_hidden.store(hidden, Ordering::SeqCst);
     }
 
     /// A session error from a pump or command: a full disk raises

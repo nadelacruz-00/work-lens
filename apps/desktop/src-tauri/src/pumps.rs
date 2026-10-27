@@ -49,7 +49,21 @@ async fn replay_last_focus(core: &AppCore) {
     }
 }
 
+/// The tray (the extension) went away while the window was hidden to it:
+/// shows the window, so the Degraded banner is visible and a close asks
+/// instead of hiding to a tray that is not there.
+fn show_if_stranded(core: &AppCore) {
+    if core.degraded()
+        && core.window_hidden()
+        && let Some(win) = core.window()
+    {
+        tracing::info!("the tray went away while the window was hidden: showing it");
+        crate::window::show_now(core, win.as_ref());
+    }
+}
+
 async fn on_platform_event(core: &AppCore, event: PlatformEvent) {
+    let tray_link_changed = matches!(event, PlatformEvent::ExtensionGone | PlatformEvent::Link(_));
     match event {
         PlatformEvent::Focus(f) => {
             let f = shell_focus(&f);
@@ -106,6 +120,9 @@ async fn on_platform_event(core: &AppCore, event: PlatformEvent) {
         }
     }
     core.refresh_status().await;
+    if tray_link_changed {
+        show_if_stranded(core);
+    }
 }
 
 /// Applies browser-host events until the stream ends (single consumer).
@@ -168,7 +185,12 @@ async fn on_ipc_event(core: &AppCore, event: worklens_platform::ipc::IpcEvent) {
             core.notices
                 .set(Condition::HelperOutdated, NoticePayload::None);
         }
-        IpcEvent::ShowRequested => tracing::info!("a second launch asked to show the window"),
+        IpcEvent::ShowRequested => {
+            tracing::info!("a second launch asked to show the window");
+            if let Some(win) = core.window() {
+                crate::window::show_now(core, win.as_ref());
+            }
+        }
         IpcEvent::Message { conn, message } => {
             let Some(msg) = extension_message(&message) else {
                 tracing::debug!(conn, "browser message without profile or token dropped");
@@ -424,6 +446,56 @@ mod tests {
         );
     }
 
+    /// Recording, its window hidden to the tray (the toast already shown).
+    async fn hidden_while_recording() -> (TestCore, Arc<crate::testing::FakeWindow>) {
+        let t = recording().await;
+        t.core
+            .save_settings(|s| s.close_toast_shown = true)
+            .await
+            .expect("flag");
+        let w = crate::testing::FakeWindow::watching(&t.core);
+        t.core.install_window(w.clone());
+        crate::window::on_close_requested(&t.core, w.clone()).await;
+        assert_eq!(w.hides(), 1, "hidden to the tray");
+        (t, w)
+    }
+
+    #[tokio::test]
+    async fn a_hidden_window_comes_back_when_the_extension_goes() {
+        let (t, w) = hidden_while_recording().await;
+        t.platform.set_capabilities(Capabilities::default());
+        feed(&t, vec![PlatformEvent::ExtensionGone]).await;
+        assert_eq!(w.shows(), 1, "shown once");
+        assert_eq!(t.sink.window_hidden(), vec![true, false]);
+        // Another loss while it is shown does not show it again.
+        feed(&t, vec![PlatformEvent::ExtensionGone]).await;
+        assert_eq!(w.shows(), 1);
+        // And a close now asks instead of hiding to a tray that is gone.
+        t.sink.clear();
+        crate::window::on_close_requested(&t.core, w.clone()).await;
+        assert_eq!(w.hides(), 1, "not hidden again");
+        assert_eq!(t.sink.events(), vec![crate::ui::UiEvent::CloseRequested]);
+    }
+
+    #[tokio::test]
+    async fn a_hidden_window_comes_back_on_a_link_that_leaves_the_shell_degraded() {
+        for link in [
+            LinkStatus::NotPaired,
+            LinkStatus::TooOld { need: 3, found: 2 },
+        ] {
+            let (t, w) = hidden_while_recording().await;
+            t.platform.set_capabilities(Capabilities::default());
+            feed(&t, vec![PlatformEvent::Link(link)]).await;
+            assert_eq!(w.shows(), 1, "{link:?}");
+            assert_eq!(t.sink.window_hidden(), vec![true, false], "{link:?}");
+        }
+        // A link that pairs leaves the window hidden.
+        let (t, w) = hidden_while_recording().await;
+        feed(&t, vec![PlatformEvent::Link(LinkStatus::Paired)]).await;
+        assert_eq!(w.shows(), 0);
+        assert_eq!(t.sink.window_hidden(), vec![true]);
+    }
+
     #[tokio::test]
     async fn link_states_map_to_extension_notices() {
         let t = TestCore::build();
@@ -610,6 +682,19 @@ mod tests {
                 timeline.contains("08:01\u{2013}08:02  Hidden"),
                 "helper_offline denies the next browser window: {timeline}"
             );
+        }
+
+        #[tokio::test]
+        async fn a_show_request_shows_the_window() {
+            let t = recording().await;
+            // Before launch installed a window: nothing to show, no harm.
+            feed_ipc(&t, vec![IpcEvent::ShowRequested]).await;
+            assert!(t.sink.window_hidden().is_empty());
+            let w = crate::testing::FakeWindow::watching(&t.core);
+            t.core.install_window(w.clone());
+            feed_ipc(&t, vec![IpcEvent::ShowRequested]).await;
+            assert_eq!(w.shows(), 1);
+            assert_eq!(t.sink.window_hidden(), vec![false]);
         }
 
         #[tokio::test]

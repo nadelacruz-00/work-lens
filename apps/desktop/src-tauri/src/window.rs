@@ -147,16 +147,23 @@ async fn hide_to_tray(core: &Arc<AppCore>, win: &dyn WindowControl) -> Result<()
 fn hide_now(core: &AppCore, win: &dyn WindowControl) {
     core.bump_window_gen();
     match win.hide() {
-        Ok(()) => core.ui.emit(UiEvent::WindowHidden(true)),
+        Ok(()) => {
+            core.set_window_hidden(true);
+            core.ui.emit(UiEvent::WindowHidden(true));
+        }
         Err(e) => tracing::warn!(error = %e, "window not hidden"),
     }
 }
 
-/// Shows and focuses the window (the tray's Open WorkLens).
+/// Shows and focuses the window (the tray's Open WorkLens, a second
+/// launch, the tray going away while hidden).
 pub(crate) fn show_now(core: &AppCore, win: &dyn WindowControl) {
     core.bump_window_gen();
     match win.show_and_focus() {
-        Ok(()) => core.ui.emit(UiEvent::WindowHidden(false)),
+        Ok(()) => {
+            core.set_window_hidden(false);
+            core.ui.emit(UiEvent::WindowHidden(false));
+        }
         Err(e) => tracing::warn!(error = %e, "window not shown"),
     }
 }

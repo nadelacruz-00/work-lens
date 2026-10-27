@@ -6,7 +6,10 @@
 //!
 //! 1. Bind the IPC listener in `$XDG_RUNTIME_DIR`: it is the single-instance
 //!    lock, so a second instance stops here (`AlreadyRunning`, exit 0)
-//!    before it opens the database. Without `XDG_RUNTIME_DIR`, or with an
+//!    before it opens the database. It asks the running instance to show
+//!    its window over that socket ([`show_running_instance`]) and exits;
+//!    only when that fails does it show "WorkLens is already running.".
+//!    Without `XDG_RUNTIME_DIR`, or with an
 //!    unsafe socket directory, the app runs without a listener (browser
 //!    windows stay `helper_offline`).
 //! 2. Open `<data dir>/worklens.db` (migrations, launch recovery's store).
@@ -148,6 +151,28 @@ fn bind_listener(
     }
 }
 
+/// How long a second launch waits for the running instance to answer.
+pub const SHOW_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// A second launch: asks the instance listening in `runtime_dir` to show its
+/// window; whether it did (otherwise the caller shows "WorkLens is already
+/// running.").
+pub fn show_running_instance(runtime_dir: Option<&Path>) -> bool {
+    #[cfg(unix)]
+    if let Some(dir) = runtime_dir {
+        return match worklens_platform::ipc::request_show(dir, SHOW_TIMEOUT) {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!(error = %e, "the running instance did not take the show request");
+                false
+            }
+        };
+    }
+    #[cfg(not(unix))]
+    let _ = runtime_dir;
+    false
+}
+
 /// Launch steps 1-2: bind the IPC listener in `runtime_dir` first (it is the
 /// single-instance lock), then open `data_dir/worklens.db`.
 pub fn open_storage(
@@ -210,6 +235,7 @@ fn spawn_tasks(core: &Arc<AppCore>, db_dir: PathBuf, app: &tauri::AppHandle) {
     use tauri::async_runtime::spawn;
     let win: Arc<dyn crate::window::WindowControl> =
         Arc::new(crate::window::TauriWindow(app.clone()));
+    core.install_window(win.clone());
     spawn(crate::tray::run_tray(
         core.clone(),
         core.platform.tray_actions(),
@@ -256,9 +282,14 @@ async fn connect_platform() -> Arc<dyn worklens_platform::Platform> {
     Arc::new(worklens_platform::null::NullPlatform)
 }
 
+/// `$XDG_RUNTIME_DIR` when it is absolute.
+fn runtime_dir() -> Option<PathBuf> {
+    absolute(std::env::var_os("XDG_RUNTIME_DIR").as_deref())
+}
+
 /// Steps 1-7 in the real environment.
 async fn launch(app: tauri::AppHandle) -> Result<Arc<AppCore>, StartupFailure> {
-    let runtime_dir = absolute(std::env::var_os("XDG_RUNTIME_DIR").as_deref());
+    let runtime_dir = runtime_dir();
     let data_dir = data_dir(
         std::env::var_os("XDG_DATA_HOME").as_deref(),
         std::env::var_os("HOME").as_deref(),
@@ -317,6 +348,12 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                 .cloned()
                 .ok_or("no main window in tauri.conf.json")?;
             tauri::WebviewWindowBuilder::from_config(app.handle(), &config)?.build()?;
+        }
+        Err(StartupFailure::AlreadyRunning) if show_running_instance(runtime_dir().as_deref()) => {
+            // The running instance shows its window instead of a dialog.
+            tracing::info!("already running: asked the running instance to show its window");
+            eprintln!("{}", StartupFailure::AlreadyRunning.copy());
+            std::process::exit(StartupFailure::AlreadyRunning.exit_code());
         }
         Err(failure) => show_failure(&handle, &failure),
     }
@@ -384,6 +421,42 @@ mod tests {
         );
         assert!(!data_dir.exists());
         drop(first);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_second_launch_shows_the_first_instances_window() {
+        let runtime = tempfile::tempdir().expect("runtime dir");
+        let data = tempfile::tempdir().expect("data dir");
+        let first = open_storage(Some(runtime.path()), Some(&data.path().join("worklens")))
+            .expect("first launch");
+        let listener = first.listener.expect("bound");
+        let t = crate::testing::TestCore::build();
+        let w = crate::testing::FakeWindow::watching(&t.core);
+        t.core.install_window(w.clone());
+        tokio::spawn(crate::pumps::run_ipc(t.core.clone(), listener.incoming()));
+
+        let err = open_storage(Some(runtime.path()), Some(&data.path().join("other")))
+            .err()
+            .expect("second launch refused");
+        assert_eq!(err, StartupFailure::AlreadyRunning);
+        let dir = runtime.path().to_owned();
+        let shown = tokio::task::spawn_blocking(move || show_running_instance(Some(&dir)))
+            .await
+            .expect("join");
+        assert!(shown, "the first instance took the request");
+        assert!(eventually(|| w.shows() == 1).await);
+        assert_eq!(t.sink.window_hidden(), vec![false]);
+
+        // Nobody to ask: the caller falls back to the dialog.
+        let empty = tempfile::tempdir().expect("empty runtime dir");
+        let dir = empty.path().to_owned();
+        let shown = tokio::task::spawn_blocking(move || show_running_instance(Some(&dir)))
+            .await
+            .expect("join");
+        assert!(!shown);
+        assert!(!show_running_instance(None));
+        drop(listener);
     }
 
     #[cfg(unix)]
