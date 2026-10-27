@@ -126,10 +126,12 @@ pub fn failed_permanent_batches(store: &Store, day: &DayRange) -> Result<Vec<Fai
     Captured { at_ms: Millis, app_id: Option<String>, profile: Option<String> }, Hidden { reason: HiddenReason }, Away { since_ms: Millis } }
 pub fn evidence(store: &Store, now_ms: Millis) -> Result<Evidence, StoreError>;
 // desktop commands/feed.rs
-pub async fn get_feed(core: &AppCore, before_ms: Option<i64>) -> Result<FeedPageView, CommandError>;
+pub async fn get_feed(core: &AppCore, before_ms: Option<i64>, before_id: Option<i64>) -> Result<FeedPageView, CommandError>; // (started_at, id) cursor
 pub async fn get_evidence(core: &AppCore) -> Result<EvidenceView, CommandError>;
 pub async fn get_failed_batches(core: &AppCore) -> Result<Vec<FailedBatchView>, CommandError>;
-pub async fn retry_with_fallback(core: &AppCore) -> Result<usize, CommandError>; // sender.use_fallback_once(); retry_spilled(FailedAndPermanent)
+pub async fn retry_batch(core: &AppCore, batch_id: i64) -> Result<usize, CommandError>;
+pub async fn retry_batch_with_fallback(core: &AppCore, batch_id: i64) -> Result<usize, CommandError>; // armed only when the retry dispatches
+pub async fn discard_batch(core: &AppCore, batch_id: i64) -> Result<usize, CommandError>; // that batch's spilled frames only
 ```
 ```ts
 export type HiddenReasonId = "no_work_signal" | "not_approved" | "hidden_app" | "helper_offline" | "self";
@@ -170,10 +172,10 @@ one page of ≤ 200 rows with "Show earlier" (next older page replaces it) and "
 200-row page bound is the virtualisation (no list library). `TimelineStrip` (reviewing mode): one bar of the
 page's rows sized by duration (captured sage, visible hairline, hidden muted, away striped hairline), a
 `button` with `aria-expanded` that expands the full feed. `FailedBatchNotice` above the feed group: "Batch
-{ordinal} couldn't be summarised" [Retry] (`notice_action("frames_waiting")`) [Use fallback model] (only when
-`fallbackModels` is non-empty; `retry_with_fallback`) [Discard] (`useModal().confirm({title: "Discard {n}
+{ordinal} couldn't be summarised" [Retry] (`retry_batch`) [Use fallback model] (only when
+`fallbackModels` is non-empty; `retry_batch_with_fallback`) [Discard] (`useModal().confirm({title: "Discard {n}
 waiting frames?", body: "They can't be summarised or recovered after this.", confirmLabel: "Discard",
-cancelLabel: "Keep", tone: "coral"})` → `discard_spilled`).
+cancelLabel: "Keep", tone: "coral"})` → `discard_batch`; every action is scoped to that batch).
 
 **Tests:** core `feed_is_newest_first_and_paged` (250 rows → 200 + `has_earlier`; `before` → the other 50);
 `consecutive_hidden_rows_of_one_app_fold` (3 same app+reason → one row, count 3; a visible row between breaks
