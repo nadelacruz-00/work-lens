@@ -1,0 +1,13 @@
+[package]
+name = "worklens-platform-linux-gnome"
+description = "GNOME Shell extension client (D-Bus) and Secret Service keystore"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+worklens-platform.workspace = true
+
+[lints]
+workspace = true
