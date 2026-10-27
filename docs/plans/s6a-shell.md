@@ -563,7 +563,7 @@ CircularCheckbox,Chip,SurfaceCard,TextField,StatusDot}.tsx` (+ `primitives.test.
   "neutral"|"sage"|"marigold"|"coral", children, onClick?})`; `SurfaceCard({title?, children})`;
   `TextField({label, value, onChange, error?, ...input props})` (error line in coral-ink, `aria-describedby`);
   `StatusDot({tone, pulse: boolean})` (adds `wl-breathe` only when `pulse && usePulseAllowed()`).
-- `usePulseAllowed(): boolean` — false while `document.hidden`, while the last `window-hidden` event said
+- `usePulseAllowed(): boolean` — false while `document.hidden`, while the last `window-hidden` event (a bare bool payload, as Rust emits it) said
   hidden, or under `prefers-reduced-motion: reduce`. `useMediaQuery(query: string): boolean`.
 
 **Decision recorded here:** the status-bar "marigold surface" and "coral surface" are the tints
@@ -579,7 +579,7 @@ exact hex, every `text` pair ≥ 4.5:1, every `non-text` pair ≥ 3:1, every `ex
 `primitives.test.tsx` — Segmented arrow keys move selection and focus (radiogroup/radio roles),
 CircularCheckbox role and Space, TextField error wiring (`aria-invalid`, describedby), every primitive renders
 with `wl-focus`, `StatusDot` pulse removed under reduced motion, removed when `document.hidden` (dispatch
-`visibilitychange`), removed after a mocked `window-hidden {hidden:true}`, restored after `{hidden:false}`.
+`visibilitychange`), removed after a mocked `window-hidden` with payload `true`, restored after `false`.
 
 - [ ] Write the tests; `npm test`; see them fail.
 - [ ] Implement; run the checks.
