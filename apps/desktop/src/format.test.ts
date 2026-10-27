@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { formatDuration, hhmm } from "./format";
+import { dayMonthTime, formatDuration, hhmm } from "./format";
 
 const S = 1000;
 const M = 60 * S;
@@ -22,5 +22,10 @@ describe("format", () => {
     expect(hhmm(new Date(2025, 9, 24, 9, 5).getTime())).toBe("09:05");
     expect(hhmm(new Date(2025, 9, 24, 23, 59).getTime())).toBe("23:59");
     expect(hhmm(new Date(2025, 9, 24, 0, 0).getTime())).toBe("00:00");
+  });
+
+  it("dayMonthTime is local day, short month and 24-hour time", () => {
+    expect(dayMonthTime(new Date(2025, 9, 24, 10, 42).getTime())).toBe("24 Oct 10:42");
+    expect(dayMonthTime(new Date(2025, 0, 3, 0, 5).getTime())).toBe("03 Jan 00:05");
   });
 });

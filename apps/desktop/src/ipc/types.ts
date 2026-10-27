@@ -103,6 +103,8 @@ export type CommandErrorCode =
   | "store"
   | "disk_full"
   | "pairing"
+  | "unsupported_browser"
+  | "helper"
   | "keystore"
   | "platform"
   | "validation"
@@ -261,4 +263,47 @@ export interface CopyResult {
 export interface BatchProgress {
   resolved: number;
   total: number;
+}
+
+// Privacy & Browser Rules (commands/privacy.rs, helper.rs).
+
+export interface HelperBrowser {
+  family: string;
+  state: "installed" | "missing" | "outdated";
+  /** When outdated: "hostVersion" or "manifest". */
+  reason?: string | null;
+}
+
+/** `worklens browser-helper status --json`. */
+export interface HelperStatus {
+  appVersion: string;
+  /** null when no runnable host is installed. */
+  hostVersion: string | null;
+  browsers: HelperBrowser[];
+}
+
+export type RuleKind = "url" | "title" | "app";
+export type RuleMode = "substring" | "glob" | "regex";
+
+export interface RuleRowView {
+  id: number;
+  pattern: string;
+  kind: RuleKind;
+  mode: RuleMode;
+  projectId: number;
+  project: string;
+}
+
+export type ProjectChoice = { existing: number } | { new: string };
+
+export interface PrivacyView {
+  /** null when the CLI is missing or didn't answer. */
+  helper: HelperStatus | null;
+  pairing: PairingState;
+  /** The extension's hidden apps (window classes); null when the extension is unavailable. */
+  hiddenApps: string[] | null;
+  rules: RuleRowView[];
+  /** The projects a rule can point at. */
+  projects: ProjectRef[];
+  neverInclude: string[];
 }

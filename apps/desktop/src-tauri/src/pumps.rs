@@ -101,6 +101,9 @@ async fn on_platform_event(core: &AppCore, event: PlatformEvent) {
                 LinkStatus::Paired => {
                     core.notices.clear(Condition::Extension);
                     core.rearm_tray();
+                    // The extension's hidden apps are the persistent list:
+                    // a hidden browser's events stay dropped after a restart.
+                    crate::commands::privacy::sync_hidden_apps(core).await;
                     replay_last_focus(core).await;
                 }
                 LinkStatus::NotPaired => {

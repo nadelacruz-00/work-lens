@@ -5,6 +5,7 @@ pub mod clipboard;
 pub mod commands;
 pub mod core;
 pub mod error;
+pub mod helper;
 pub mod llm;
 pub mod notices;
 pub mod pumps;

@@ -11,7 +11,7 @@
 //!   `version`; `settings_gate` (async) serialises `save_settings` (read →
 //!   store → replace), taken before the session mutex.
 //! * Every std mutex (`status`, `helper`, `last_focus`, `stop`,
-//!   `started_at`) is held only for a copy in or out, never across an await,
+//!   `started_at`, `cli`) is held only for a copy in or out, never across an await,
 //!   and never while another of them is taken.
 //! * Stop & Summarize runs on its own task; the `stop` slot is occupied
 //!   from the command until that task has its outcome, and while it is the
@@ -24,6 +24,7 @@
 //!   cancel the running one through its token.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
@@ -192,6 +193,9 @@ pub struct AppCore {
     /// pushes the tray state to it even when unchanged.
     tray_generation: AtomicU64,
     disk_watch: OnceLock<DiskWatch>,
+    /// The `worklens` CLI the browser helper runs through
+    /// (`helper::cli_path` at launch).
+    cli: Mutex<PathBuf>,
 }
 
 /// Degraded unless the platform reports focus and capture.
@@ -300,6 +304,7 @@ impl AppCore {
             window_hidden: AtomicBool::new(false),
             tray_generation: AtomicU64::new(0),
             disk_watch: OnceLock::new(),
+            cli: Mutex::new(crate::helper::cli_path()),
         });
         Ok((core, recovery))
     }
@@ -632,6 +637,18 @@ impl AppCore {
     /// The installed clipboard (`None` before launch installed one).
     pub fn clipboard(&self) -> Option<Arc<dyn Clipboard>> {
         self.clipboard.get().cloned()
+    }
+
+    /// The `worklens` CLI for the browser helper commands.
+    pub fn cli_path(&self) -> PathBuf {
+        lock(&self.cli).clone()
+    }
+
+    /// Points the browser helper commands at another CLI (tests: a stub
+    /// script in a temp dir, never the real one).
+    #[cfg(test)]
+    pub(crate) fn set_cli_path(&self, path: PathBuf) {
+        *lock(&self.cli) = path;
     }
 
     /// Where the disk recheck measures; the first install wins.

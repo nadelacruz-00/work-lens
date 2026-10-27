@@ -28,6 +28,11 @@ pub const MESSAGES: &[(&str, &str)] = &[
         "The disk is full. Free some space to keep recording.",
     ),
     ("pairing", "This browser profile can't be paired."),
+    (
+        "unsupported_browser",
+        "This browser isn't supported yet, so this profile can't be approved.",
+    ),
+    ("helper", "The browser helper didn't answer. Try again."),
     ("keystore", "The keyring is locked or unavailable."),
     ("platform", "The desktop didn't answer. Try again."),
     ("validation", "Check this value."),
@@ -57,6 +62,15 @@ impl CommandError {
             message: message.to_owned(),
         }
     }
+
+    /// A `validation` error whose inline copy carries a detail the user
+    /// typed or caused (a regex compile error), never recorded text.
+    pub fn validation_detail(message: String) -> Self {
+        Self {
+            code: "validation",
+            message,
+        }
+    }
 }
 
 fn store_code(e: &StoreError) -> &'static str {
@@ -75,6 +89,7 @@ pub fn session_error_code(e: &SessionError) -> &'static str {
         | SessionError::Event(EventError::Store(s))
         | SessionError::Pairing(PairingError::Store(s)) => store_code(s),
         SessionError::Event(EventError::Validation(_)) => "validation",
+        SessionError::Pairing(PairingError::UnsupportedBrowser) => "unsupported_browser",
         SessionError::Pairing(_) => "pairing",
     }
 }

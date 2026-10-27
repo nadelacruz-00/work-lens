@@ -15,6 +15,7 @@ use crate::ui::{
 pub mod day;
 pub mod feed;
 pub mod notices;
+pub mod privacy;
 pub mod session;
 pub mod studio;
 
@@ -225,6 +226,67 @@ async fn assign_title(core: Core<'_>, title: String, project_id: i64) -> Result<
     studio::assign_title(&core, title, project_id).await
 }
 
+#[tauri::command]
+async fn get_privacy(core: Core<'_>) -> Result<privacy::PrivacyView, CommandError> {
+    privacy::get_privacy(&core).await
+}
+
+#[tauri::command]
+async fn approve_profile(core: Core<'_>, id: i64) -> Result<PairingState, CommandError> {
+    privacy::approve_profile(&core, id).await
+}
+
+#[tauri::command]
+async fn ignore_profile(core: Core<'_>, id: i64) -> Result<PairingState, CommandError> {
+    privacy::ignore_profile(&core, id).await
+}
+
+#[tauri::command]
+async fn revoke_profile(core: Core<'_>, id: i64) -> Result<PairingState, CommandError> {
+    privacy::revoke_profile(&core, id).await
+}
+
+#[tauri::command]
+async fn install_browser_helper(
+    core: Core<'_>,
+) -> Result<crate::helper::HelperStatus, CommandError> {
+    privacy::install_browser_helper(&core).await
+}
+
+#[tauri::command]
+async fn pick_window_to_hide(core: Core<'_>) -> Result<Option<String>, CommandError> {
+    privacy::pick_window_to_hide(&core).await
+}
+
+#[tauri::command]
+async fn unhide_app(core: Core<'_>, wm_class: String) -> Result<Vec<String>, CommandError> {
+    privacy::unhide_app(&core, wm_class).await
+}
+
+#[tauri::command]
+async fn add_rule(
+    core: Core<'_>,
+    pattern: String,
+    kind: privacy::RuleKindDto,
+    mode: privacy::RuleModeDto,
+    project: privacy::ProjectChoice,
+) -> Result<privacy::RuleRowView, CommandError> {
+    privacy::add_rule(&core, pattern, kind, mode, project).await
+}
+
+#[tauri::command]
+async fn delete_rule(core: Core<'_>, id: i64) -> Result<(), CommandError> {
+    privacy::delete_rule(&core, id).await
+}
+
+#[tauri::command]
+async fn set_never_include(
+    core: Core<'_>,
+    lines: Vec<String>,
+) -> Result<Vec<String>, CommandError> {
+    privacy::set_never_include(&core, lines).await
+}
+
 /// Every command the webview may invoke (later tasks append).
 pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
     tauri::generate_handler![
@@ -262,6 +324,16 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         unmark_today,
         summary_progress,
         assign_title,
+        get_privacy,
+        approve_profile,
+        ignore_profile,
+        revoke_profile,
+        install_browser_helper,
+        pick_window_to_hide,
+        unhide_app,
+        add_rule,
+        delete_rule,
+        set_never_include,
         open_link,
         quit_app,
     ]

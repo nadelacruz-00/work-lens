@@ -281,6 +281,13 @@ impl Platform for FakePlatform {
     }
     fn pick_window<'a>(&'a self) -> BoxFuture<'a, Result<String, CaptureError>> {
         let next = lock(&self.picks).pop_front();
+        // Like the extension: a picked class joins its hidden-apps list.
+        if let Some(Ok(class)) = &next {
+            let mut cur = lock(&self.ext_settings);
+            if !cur.hidden_apps.contains(class) {
+                cur.hidden_apps.push(class.clone());
+            }
+        }
         Box::pin(async move {
             next.unwrap_or_else(|| Err(CaptureError::Backend("fake: no scripted pick".into())))
         })
@@ -557,6 +564,13 @@ impl LlmClient for HeldLlm {
 /// A 16×16 white JPEG (decodes, so the capture policy keeps it).
 pub const WHITE_JPEG: &[u8] = include_bytes!("testdata/white16.jpg");
 
+/// A CLI path that never exists (`TestCore`'s default).
+pub fn no_cli() -> std::path::PathBuf {
+    std::env::temp_dir()
+        .join("worklens-tests-no-such-dir")
+        .join("worklens")
+}
+
 /// 2027-01-15 08:00:00 UTC.
 pub const T0: Millis = 1_800_000_000_000;
 pub const MIN: Millis = 60_000;
@@ -636,15 +650,20 @@ impl Rig {
             timer,
             host,
         } = self;
-        (parts, move |(core, recovery)| TestCore {
-            core,
-            recovery,
-            platform,
-            sink,
-            llm,
-            clock,
-            timer,
-            host,
+        (parts, move |(core, recovery)| {
+            // No test may run the real `worklens` CLI: a path that does
+            // not exist until a test points it at its own stub.
+            core.set_cli_path(no_cli());
+            TestCore {
+                core,
+                recovery,
+                platform,
+                sink,
+                llm,
+                clock,
+                timer,
+                host,
+            }
         })
     }
 

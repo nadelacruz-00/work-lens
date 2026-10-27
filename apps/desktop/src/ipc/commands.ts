@@ -13,11 +13,17 @@ import type {
   FeedPageView,
   GroupKind,
   HeaderInfo,
+  HelperStatus,
   ItemView,
   LinkId,
   NoticeSnapshot,
   PairingState,
   PersonalView,
+  PrivacyView,
+  ProjectChoice,
+  RuleKind,
+  RuleMode,
+  RuleRowView,
   SectionView,
   SessionView,
   StudioView,
@@ -92,3 +98,22 @@ export const unmarkToday = (): Promise<void> => call<void>("unmark_today");
 export const summaryProgress = (): Promise<BatchProgress | null> => call<BatchProgress | null>("summary_progress");
 export const assignTitle = (title: string, projectId: number): Promise<void> =>
   call<void>("assign_title", { title, projectId });
+
+// Privacy & Browser Rules.
+export const getPrivacy = (): Promise<PrivacyView> => call<PrivacyView>("get_privacy");
+/** Rejects with `unsupported_browser` for a browser WorkLens doesn't support. */
+export const approveProfile = (id: number): Promise<PairingState> => call<PairingState>("approve_profile", { id });
+export const ignoreProfile = (id: number): Promise<PairingState> => call<PairingState>("ignore_profile", { id });
+export const revokeProfile = (id: number): Promise<PairingState> => call<PairingState>("revoke_profile", { id });
+/** Runs `worklens browser-helper install`, then resolves with the new status. */
+export const installBrowserHelper = (): Promise<HelperStatus> => call<HelperStatus>("install_browser_helper");
+/** The Shell's window picker; resolves with the hidden app's label, or null when nothing was picked. */
+export const pickWindowToHide = (): Promise<string | null> => call<string | null>("pick_window_to_hide");
+/** Resolves with the extension's hidden apps as written. */
+export const unhideApp = (wmClass: string): Promise<string[]> => call<string[]>("unhide_app", { wmClass });
+/** Rejects with a `validation` error carrying the inline copy. */
+export const addRule = (pattern: string, kind: RuleKind, mode: RuleMode, project: ProjectChoice): Promise<RuleRowView> =>
+  call<RuleRowView>("add_rule", { pattern, kind, mode, project });
+export const deleteRule = (id: number): Promise<void> => call<void>("delete_rule", { id });
+/** Resolves with the lines stored (trimmed, blanks dropped). */
+export const setNeverInclude = (lines: string[]): Promise<string[]> => call<string[]>("set_never_include", { lines });
