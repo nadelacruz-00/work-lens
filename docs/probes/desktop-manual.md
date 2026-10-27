@@ -46,7 +46,7 @@ Each of these shows a small native dialog before any WorkLens window exists, and
 
    a. Start `target/release/worklens-desktop` and wait for its window. Minimise it, then in another terminal run `target/release/worklens-desktop; echo "exit=$?"`. The first window comes back to the front, focused; the terminal prints "WorkLens is already running." and `exit=0`; no dialog and no second window.
    b. Start a recording in the first window and close it (it hides to the panel). Run `target/release/worklens-desktop; echo "exit=$?"` again: the hidden window shows again, still recording; `exit=0`. Stop & Summarize, then quit it from the window.
-   c. **Fallback dialog.** With nothing recording, start the first instance again, then freeze it so it cannot answer: `kill -STOP "$(pgrep -n -x worklens-desktop)"`. Run `target/release/worklens-desktop; echo "exit=$?"`: after about 2 seconds the dialog "WorkLens is already running." shows. Click OK: `exit=0`. Unfreeze the first with `kill -CONT "$(pgrep -n -x worklens-desktop)"` (it carries on as before) and quit it.
+   c. **Fallback dialog.** With nothing recording, start the first instance again, then freeze it so it cannot answer: `kill -STOP "$(pgrep -n -x worklens-desktop)"`. Run `target/release/worklens-desktop; echo "exit=$?"`: after about 2 seconds the dialog "WorkLens is already running." shows. Click OK: `exit=0`. While it is frozen, GNOME may offer "WorkLens is not responding" with Force Quit or Wait: pick Wait. Unfreeze the first with `kill -CONT "$(pgrep -n -x worklens-desktop)"`: it then handles the queued show request and brings its window to the front, which is expected. Quit it.
 2. **Couldn't start.** With WorkLens not running, in a throwaway data directory whose `worklens` folder cannot be opened:
 
    ```
@@ -193,39 +193,42 @@ target/release/worklens day --db "$db" --tz-offset-minutes "$off" | tail -n 5
 
 The last command prints today's last rows, one `HH:MM–HH:MM  app  title` line each; run it whenever a step says "read the timeline".
 
+**Delayed commands.** Several steps below run a command and then check that work time restarts *without* you switching windows. If you run the command in a terminal and then click into the editor, that click is itself a window switch and the step passes without testing anything. So each such command is started with a 10-second delay: run it in the terminal, then click into the editor straight away and keep your hands off the keyboard and mouse until the step says otherwise. The editor is focused when the command fires.
+
 1. **Suspend while recording.**
 
    > **Warning:** this suspends the whole machine. Save your work in other apps first; network connections, calls and downloads in other apps drop while it sleeps.
 
-   Start a recording and work in one window (an editor) for 2 minutes. Note the time, then run `systemctl suspend`. Wait at least 2 minutes, wake the machine, and unlock if asked. Do not touch the keyboard focus: stay in the same editor window, and do not Alt+Tab. Wait 1 minute, then read the timeline: the editor's row before the suspend ends at the suspend time, and a new editor row starts at the wake (or the unlock) and runs to now. A gap with no new row until you switch windows is a `fail`. Record `suspend_wake=`.
+   Start a recording and work in one window (an editor) for 2 minutes. Note the time, then in a terminal run `sleep 10; systemctl suspend` and click into the editor at once (see Delayed commands). Wait at least 2 minutes after it suspends, wake the machine, and unlock if asked. Do not touch the keyboard focus: stay in the same editor window, and do not Alt+Tab. Wait 1 minute, then read the timeline: the editor's row before the suspend ends at the suspend time, and a new editor row starts at the wake (or the unlock) and runs to now. A gap with no new row until you switch windows is a `fail`. Record `suspend_wake=`.
 2. **Suspend across a timed pause.** (The same warning applies.) The timed-pause buttons arrive with the next update, so this step starts the pause from the web inspector of the debug build. Quit the release app, start `COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack npm@10.9.2 run tauri dev` in `apps/desktop`, start a recording and open the inspector (right-click, Inspect Element). In its Console run:
 
    ```
    window.__TAURI_INTERNALS__.invoke("pause_session", { untilMs: Date.now() + 60000 })
    ```
 
-   The panel reads "WorkLens · Paused until HH:MM", one minute from now. Click into the editor, then right away run `systemctl suspend`, and wake the machine at least 2 minutes later, so the pause ended while it slept. Stay in the editor without switching windows. Within a few seconds of the wake the status pill reads "Recording" and the panel shows the recording icon; after 1 minute the timeline shows a new editor row starting at the wake. Record `suspend_timed_pause=`.
+   The panel reads "WorkLens · Paused until HH:MM", one minute from now. In a terminal run `sleep 10; systemctl suspend` and click into the editor at once (see Delayed commands), and wake the machine at least 2 minutes after it suspends, so the pause ended while it slept. Stay in the editor without switching windows. Within a few seconds of the wake the status pill reads "Recording" and the panel shows the recording icon; after 1 minute the timeline shows a new editor row starting at the wake. Record `suspend_timed_pause=`.
 3. **Lock and unlock.** While recording in the editor, lock the screen (Super+L), wait 2 minutes, unlock, and stay in the editor. After 1 minute the timeline shows the editor row ending at the lock and a new one starting at the unlock, without a window switch. Record `lock_unlock=`.
 4. **Extension disabled and enabled while recording.**
 
    > **Warning:** while the extension is disabled the WorkLens panel icon is gone and nothing is recorded. Enable it again at the end of this step.
 
-   Start a recording in the editor and hide the WorkLens window (close glyph). Then:
+   Start a recording in the editor and hide the WorkLens window (close glyph). Then, in a terminal, run this and click into the editor at once (see Delayed commands):
 
    ```
-   gnome-extensions disable worklens@nadelacruz-00.github.io
+   sleep 10; gnome-extensions disable worklens@nadelacruz-00.github.io
    ```
 
-   - The WorkLens window shows again on its own (it was hidden to a panel icon that is gone), with "Extension not running" in the status bar and "Degraded" in the status pill.
-   - Click into the editor and wait 1 minute, then run:
+   - The WorkLens window shows again on its own (it was hidden to a panel icon that is gone), with "Extension not running" in the status bar and "Degraded" in the status pill. This window coming forward is expected.
+   - In the terminal, run this and click into the editor at once (the same editor window as before):
 
    ```
-   gnome-extensions enable worklens@nadelacruz-00.github.io
+   sleep 10; gnome-extensions enable worklens@nadelacruz-00.github.io
    ```
 
-   - Within a few seconds the status bar clears and the pill reads "Recording" again.
-   - The panel icon is back and shows recording (not idle), and its first menu line reads "WorkLens · Recording" and the elapsed time.
-   - Click into the editor (the same window as before) without opening another one, wait 1 minute and read the timeline: the editor row before the disable ends at the disable, and a new editor row starts at the enable.
+   - Keep your hands off the keyboard and mouse. Within a few seconds of the enable the status bar clears and the pill reads "Recording" again (glance at it without clicking).
+   - The panel icon is back and shows recording (not idle). Do not open its menu yet.
+   - Wait 1 minute without touching anything, then read the timeline: the editor row before the disable ends at the disable, and a new editor row starts at the enable. A new row only after you click somewhere is a `fail`.
+   - Now open the panel menu: its first line reads "WorkLens · Recording" and the elapsed time.
    - Then pick Pause in the panel menu, disable and enable the extension again: the icon comes back as paused, with "WorkLens · Paused", and not idle. Pick Resume.
 
    Record `extension_reenable=` (all of the above).
