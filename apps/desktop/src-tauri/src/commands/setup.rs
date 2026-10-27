@@ -1,0 +1,192 @@
+//! The first-run checklist's state in one read: the key, the GNOME
+//! extension, the browser helper's manifests and which browsers have a host
+//! connected or a profile asking to pair. Logs carry counts only.
+
+use serde::Serialize;
+use worklens_core::rules::browser_title::{BrowserFamily, browser_family};
+
+use crate::commands::settings::openrouter_view;
+use crate::core::AppCore;
+use crate::error::CommandError;
+use crate::helper::{self, HelperStatus};
+use crate::notices::{Condition, NoticePayload};
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SetupState {
+    pub has_key: bool,
+    pub key_verified: bool,
+    /// "connected" | "missing" | "not_paired" | "too_old" | "unsupported"
+    pub extension: &'static str,
+    /// `None` when the CLI was not asked, is missing, fails or times out.
+    pub helper: Option<HelperStatus>,
+    pub browsers: Vec<SetupBrowser>,
+    pub approved_count: usize,
+}
+
+/// One detected browser family.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SetupBrowser {
+    pub family: String,
+    /// The helper's manifest for it is current.
+    pub manifest_installed: bool,
+    /// A native host of this family is connected.
+    pub host_connected: bool,
+    /// A profile of this family has asked to pair (pending, approved or ignored).
+    pub requested: bool,
+}
+
+/// The extension notice as the checklist names it: no notice is connected.
+fn extension_state(core: &AppCore) -> &'static str {
+    match core.notices.payload(Condition::Extension) {
+        Some(NoticePayload::Extension { state, .. }) => match state {
+            "gone" => "missing",
+            "not_paired" => "not_paired",
+            "too_old" => "too_old",
+            _ => "unsupported",
+        },
+        _ => "connected",
+    }
+}
+
+/// `include_helper == false` never runs the CLI (the 5 s extension poll):
+/// `helper` is then `None` and `browsers` empty.
+pub async fn get_setup(core: &AppCore, include_helper: bool) -> Result<SetupState, CommandError> {
+    let key = openrouter_view(core);
+    let helper = if include_helper {
+        helper::helper_status(&core.cli_path()).await.ok()
+    } else {
+        None
+    };
+    let pending = core.session.pending_profiles().await?;
+    let approved = core.session.approved_profiles().await?;
+    let ignored = core.session.ignored_profiles().await?;
+    let connected: Vec<BrowserFamily> = core
+        .connected_browsers()
+        .iter()
+        .filter_map(|b| browser_family(b))
+        .collect();
+    let asked: Vec<BrowserFamily> = pending
+        .iter()
+        .chain(&approved)
+        .chain(&ignored)
+        .filter_map(|p| browser_family(&p.browser))
+        .collect();
+    let browsers = helper
+        .iter()
+        .flat_map(|h| &h.browsers)
+        .map(|b| {
+            // A family the app can't name matches nothing.
+            let family = browser_family(&b.family);
+            SetupBrowser {
+                family: b.family.clone(),
+                manifest_installed: b.state == "installed",
+                host_connected: family.is_some_and(|f| connected.contains(&f)),
+                requested: family.is_some_and(|f| asked.contains(&f)),
+            }
+        })
+        .collect();
+    Ok(SetupState {
+        has_key: key.has_key,
+        key_verified: key.key_verified,
+        extension: extension_state(core),
+        helper,
+        browsers,
+        approved_count: approved.len(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use worklens_core::events::browser::BrowserKind;
+    use worklens_core::pairing::{ExtensionMessage, PairingToken};
+
+    use super::*;
+    use crate::testing::{T0, TestCore};
+
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn setup_maps_families_and_connection() {
+        let t = TestCore::build();
+        let dir = tempfile::tempdir().expect("dir");
+        let cli = crate::helper::stub::write(
+            dir.path(),
+            r#"printf '%s\n' '{"appVersion":"0.1.0","hostVersion":"0.1.0","browsers":[{"family":"zen","state":"installed"},{"family":"chromium","state":"missing"}]}'"#,
+        );
+        t.core.set_cli_path(cli);
+        t.core.helper_connected(1, "zen".into(), false);
+        t.core
+            .session
+            .on_extension(ExtensionMessage {
+                browser: Some("zen".into()),
+                profile: "Work".into(),
+                token: PairingToken::parse(TOKEN).expect("token"),
+                kind: BrowserKind::Focus,
+                url: Some("https://example.com/doc".into()),
+                title: Some("Docs".into()),
+                ts_ms: T0,
+            })
+            .await
+            .expect("admitted");
+
+        let setup = get_setup(&t.core, true).await.expect("setup");
+        assert_eq!(
+            setup.browsers,
+            vec![
+                SetupBrowser {
+                    family: "zen".into(),
+                    manifest_installed: true,
+                    host_connected: true,
+                    requested: true,
+                },
+                SetupBrowser {
+                    family: "chromium".into(),
+                    manifest_installed: false,
+                    host_connected: false,
+                    requested: false,
+                },
+            ]
+        );
+        assert_eq!(setup.approved_count, 0);
+        assert_eq!(setup.extension, "connected");
+        assert!(setup.helper.is_some());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn setup_without_helper_skips_the_cli() {
+        let t = TestCore::build();
+        let dir = tempfile::tempdir().expect("dir");
+        t.core
+            .set_cli_path(crate::helper::stub::healthy(dir.path()));
+        let setup = get_setup(&t.core, false).await.expect("setup");
+        assert_eq!(setup.helper, None);
+        assert!(setup.browsers.is_empty());
+        assert!(
+            crate::helper::stub::calls(dir.path()).is_empty(),
+            "the CLI never ran"
+        );
+    }
+
+    #[tokio::test]
+    async fn setup_maps_the_extension_notice() {
+        let t = TestCore::build();
+        t.core
+            .notices
+            .set(Condition::Extension, NoticePayload::extension("gone"));
+        assert_eq!(
+            get_setup(&t.core, false).await.expect("s").extension,
+            "missing"
+        );
+        t.core
+            .notices
+            .set(Condition::Extension, NoticePayload::extension("not_paired"));
+        assert_eq!(
+            get_setup(&t.core, false).await.expect("s").extension,
+            "not_paired"
+        );
+    }
+}

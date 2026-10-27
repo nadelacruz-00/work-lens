@@ -66,3 +66,8 @@ export function useNav(): Nav {
   if (!nav) throw new Error("useNav needs a NavProvider");
   return nav;
 }
+
+/** The navigation when a provider is mounted, else null (settings sections render in isolation in tests). */
+export function useNavIfMounted(): Nav | null {
+  return useContext(NavContext);
+}

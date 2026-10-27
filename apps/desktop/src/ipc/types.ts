@@ -339,3 +339,24 @@ export interface CaptureSettingsView {
   /** Idle threshold, minutes; null when the GNOME extension is unavailable. */
   idleMinutes: number | null;
 }
+
+// First-run checklist (commands/setup.rs).
+
+export type ExtensionState = "connected" | "missing" | "not_paired" | "too_old" | "unsupported";
+
+export interface SetupBrowser {
+  family: string;
+  manifestInstalled: boolean;
+  hostConnected: boolean;
+  requested: boolean;
+}
+
+export interface SetupState {
+  hasKey: boolean;
+  keyVerified: boolean;
+  extension: ExtensionState;
+  /** Null when the CLI wasn't asked, is missing or didn't answer. */
+  helper: HelperStatus | null;
+  browsers: SetupBrowser[];
+  approvedCount: number;
+}

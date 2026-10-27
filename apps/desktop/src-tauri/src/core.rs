@@ -506,6 +506,13 @@ impl AppCore {
         !h.live.is_empty()
     }
 
+    /// The browsers with a live native-host connection, sorted.
+    pub(crate) fn connected_browsers(&self) -> Vec<String> {
+        let helper = lock(&self.helper);
+        let set: BTreeSet<String> = helper.live.values().cloned().collect();
+        set.into_iter().collect()
+    }
+
     /// A host connection ended; whether any is still live.
     #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn helper_disconnected(&self, conn: u64) -> bool {

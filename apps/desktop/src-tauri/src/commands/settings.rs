@@ -51,7 +51,7 @@ pub struct CaptureSettingsView {
     pub idle_minutes: Option<u32>,
 }
 
-fn openrouter_view(core: &AppCore) -> OpenRouterView {
+pub(crate) fn openrouter_view(core: &AppCore) -> OpenRouterView {
     let s = core.settings.get();
     OpenRouterView {
         has_key: core.llm.has_key(),

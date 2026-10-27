@@ -30,6 +30,7 @@ import type {
   RuleRowView,
   SectionView,
   SessionView,
+  SetupState,
   StudioView,
   ViewKind,
 } from "./types";
@@ -135,3 +136,6 @@ export const getCaptureSettings = (): Promise<CaptureSettingsView> => call<Captu
 /** Rejects `validation` with core's inline copy. */
 export const setCaptureSettings = (v: CaptureSettingsView): Promise<CaptureSettingsView> =>
   call<CaptureSettingsView>("set_capture_settings", { v });
+
+/** `includeHelper: false` never runs the CLI (the 5 s extension poll): helper null, browsers empty. */
+export const getSetup = (includeHelper: boolean): Promise<SetupState> => call<SetupState>("get_setup", { includeHelper });

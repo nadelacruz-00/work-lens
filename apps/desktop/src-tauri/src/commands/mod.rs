@@ -18,6 +18,7 @@ pub mod notices;
 pub mod privacy;
 pub mod session;
 pub mod settings;
+pub mod setup;
 pub mod studio;
 
 type Core<'a> = State<'a, Arc<AppCore>>;
@@ -240,6 +241,14 @@ async fn get_helper_status(
 }
 
 #[tauri::command]
+async fn get_setup(
+    core: Core<'_>,
+    include_helper: bool,
+) -> Result<setup::SetupState, CommandError> {
+    setup::get_setup(&core, include_helper).await
+}
+
+#[tauri::command]
 async fn approve_profile(core: Core<'_>, id: i64) -> Result<PairingState, CommandError> {
     privacy::approve_profile(&core, id).await
 }
@@ -379,6 +388,7 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         assign_title,
         get_privacy,
         get_helper_status,
+        get_setup,
         approve_profile,
         ignore_profile,
         revoke_profile,

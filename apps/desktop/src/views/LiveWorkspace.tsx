@@ -3,7 +3,7 @@ import { copy } from "../copy";
 import { useNav } from "../layout/nav";
 import { Feed } from "../live/Feed";
 import { OfflineTaskCard } from "../live/OfflineTaskCard";
-import { SessionCard } from "../live/SessionCard";
+import { SetupSessionCard } from "../live/SetupSessionCard";
 import { useDayOverview, workspaceMode } from "../live/workspaceMode";
 import { useOpenRouter } from "../state/openrouter";
 import { useSessionView } from "../state/session";
@@ -32,7 +32,7 @@ export function LiveWorkspace() {
     return (
       <div className="flex max-w-[320px] flex-col gap-4">
         {heading}
-        <SessionCard />
+        <SetupSessionCard />
       </div>
     );
   }
@@ -49,7 +49,7 @@ export function LiveWorkspace() {
   );
   const left = (
     <div className="flex flex-col gap-4">
-      <SessionCard />
+      <SetupSessionCard />
       <OfflineTaskCard titleRef={taskRef} onAdded={() => setFeedRefresh((n) => n + 1)} />
     </div>
   );
