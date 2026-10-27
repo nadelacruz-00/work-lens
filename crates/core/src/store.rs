@@ -95,7 +95,11 @@ impl Store {
         let mut backup: Option<PathBuf> = None;
 
         if existed {
-            let found = read_user_version(path)?;
+            // A plain read-only peek, not `read_user_version`: the store is
+            // about to open the database writable anyway, so side files are
+            // fine here, and an immutable open could race another writer.
+            let found: i64 = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?
+                .query_row("PRAGMA user_version", [], |r| r.get(0))?;
             if found > supported {
                 return Err(StoreError::SchemaTooNew { found, supported });
             }
