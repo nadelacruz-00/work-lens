@@ -355,7 +355,6 @@ export const copy = {
       errors: { lines: "50 lines at most", chars: "200 characters per line at most" },
     },
   },
-  // `CommandError.message` by `code` (error.rs `MESSAGES`).
   // Settings sections (settings/*.tsx). `{usage}` and `{limit}` have two decimals.
   settings: {
     openrouter: {
@@ -363,6 +362,9 @@ export const copy = {
       keyPlaceholder: "sk-or-\u2026",
       keySaved: "Key saved",
       replace: "Replace",
+      cancel: "Cancel",
+      loadFailed: "Couldn't read the OpenRouter settings.",
+      reload: "Retry",
       saveKey: "Save key",
       testKey: "Test key",
       testing: "Testing\u2026",
@@ -400,6 +402,9 @@ export const copy = {
       idle: "Idle after",
       idleUnit: "min",
       needsExtension: "Needs the WorkLens GNOME extension.",
+      loadFailed: "Couldn't read the capture settings.",
+      reload: "Retry",
+      partial: "Saved, but the idle threshold didn't reach the GNOME extension",
       nextStart: "A new capture interval applies from the next Start.",
       save: "Save",
       saved: "Saved",
@@ -412,6 +417,7 @@ export const copy = {
       },
     },
   },
+  // `CommandError.message` by `code` (error.rs `MESSAGES`).
   commandErrors: {
     invalid_transition: "That can't be done right now.",
     degraded: "Recording needs the WorkLens GNOME Shell extension.",

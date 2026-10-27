@@ -103,4 +103,28 @@ describe("OpenRouter settings", () => {
     expect(calls("set_models")[0]?.args).toEqual({ model: "google/gemini-2.5-flash", fallbackModels: ["a/b", " c/d"] });
     expect(screen.getByLabelText("Fallback models")).toHaveValue("a/b, c/d");
   });
+
+  it("a failed read shows an inline error and Retry reads again", async () => {
+    bridge.handle("get_openrouter", () => {
+      throw { code: "internal", message: "x" };
+    });
+    render(
+      <NoticeHost>
+        <OpenRouter />
+      </NoticeHost>,
+    );
+    await flush();
+    expect(screen.getByText("Couldn't read the OpenRouter settings.")).toBeInTheDocument();
+    bridge.handle("get_openrouter", () => view());
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await flush();
+    expect(screen.getByText("Key saved")).toBeInTheDocument();
+  });
+
+  it("Replace can be cancelled", async () => {
+    await mount();
+    fireEvent.click(screen.getByRole("button", { name: "Replace" }));
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.getByText("Key saved")).toBeInTheDocument();
+  });
 });

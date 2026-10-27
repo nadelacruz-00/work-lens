@@ -3,8 +3,8 @@ import { PillButton } from "../components/primitives/PillButton";
 import { TextField } from "../components/primitives/TextField";
 import { copy } from "../copy";
 import { getCaptureSettings, setCaptureSettings } from "../ipc/commands";
-import type { CaptureSettingsView, CommandError } from "../ipc/types";
-import { useCommand, useToast } from "../notices/NoticeHost";
+import type { CaptureSettingsView, CommandError, CommandErrorCode } from "../ipc/types";
+import { useToast } from "../notices/NoticeHost";
 
 const c = copy.settings.capture;
 
@@ -16,7 +16,7 @@ const BOUNDS: Record<Field, { min: number; max: number; error: string }> = {
   idleMinutes: { min: 1, max: 30, error: c.errors.idle },
 };
 
-/** The inline error for `text` ("" until the field is filled wrongly), or undefined when it is in range. */
+/** The inline error for `text` (empty, not a whole number or out of range), or undefined when it is in range. */
 function check(field: Field, text: string): string | undefined {
   const { min, max, error } = BOUNDS[field];
   const n = Number(text);
@@ -25,12 +25,13 @@ function check(field: Field, text: string): string | undefined {
 
 /** Frame scale, JPEG quality, cadence and the idle threshold (the extension's). */
 export function Capture() {
-  const command = useCommand();
   const toast = useToast();
   const [loaded, setLoaded] = useState<CaptureSettingsView | null>(null);
   const [text, setText] = useState<Record<Field, string>>({ scale: "", quality: "", periodS: "", idleMinutes: "" });
   const [errors, setErrors] = useState<Partial<Record<Field, string>>>({});
   const [busy, setBusy] = useState(false);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
 
   const show = (v: CaptureSettingsView) => {
     setLoaded(v);
@@ -45,15 +46,25 @@ export function Capture() {
 
   useEffect(() => {
     let active = true;
+    setLoadFailed(false);
     getCaptureSettings()
       .then((v) => active && show(v))
-      .catch(() => undefined);
+      .catch(() => active && setLoadFailed(true));
     return () => {
       active = false;
     };
-  }, []);
+  }, [attempt]);
 
-  if (!loaded) return null;
+  if (!loaded) {
+    return loadFailed ? (
+      <div className="flex flex-wrap items-center gap-3 text-sm text-text">
+        <span>{c.loadFailed}</span>
+        <PillButton variant="quiet" className="h-8 px-3" onClick={() => setAttempt((n) => n + 1)}>
+          {c.reload}
+        </PillButton>
+      </div>
+    ) : null;
+  }
   const idleAvailable = loaded.idleMinutes !== null;
 
   const save = async () => {
@@ -67,24 +78,30 @@ export function Capture() {
     setErrors(found);
     if (Object.keys(found).length > 0) return;
     setBusy(true);
+    const request = {
+      scale: Number(text.scale),
+      quality: Number(text.quality),
+      periodS: Number(text.periodS),
+      idleMinutes: idleAvailable ? Number(text.idleMinutes) : null,
+    };
     try {
-      const saved = await command(
-        setCaptureSettings({
-          scale: Number(text.scale),
-          quality: Number(text.quality),
-          periodS: Number(text.periodS),
-          idleMinutes: idleAvailable ? Number(text.idleMinutes) : null,
-        }),
-      );
-      if (saved) {
-        show(saved);
-        toast.push(c.saved);
-      }
+      show(await setCaptureSettings(request));
+      toast.push(c.saved);
     } catch (e) {
-      // Core's inline copy; it doesn't say which field, so match it to one.
-      const message = (e as Partial<CommandError> | null)?.message ?? copy.commandErrors.validation;
-      const field = (Object.keys(BOUNDS) as Field[]).find((f) => BOUNDS[f].error === message);
-      setErrors({ [field ?? "scale"]: message });
+      const err = e as Partial<CommandError> | null;
+      if (err?.code === "validation") {
+        // Core's inline copy; it doesn't say which field, so match it to one.
+        const message = err.message ?? copy.commandErrors.validation;
+        const field = (Object.keys(BOUNDS) as Field[]).find((f) => BOUNDS[f].error === message);
+        setErrors({ [field ?? "scale"]: message });
+      } else if (err?.code === "platform") {
+        // The settings were stored before the extension refused the idle threshold.
+        toast.push(c.partial);
+        await getCaptureSettings().then(show, () => undefined);
+      } else {
+        const known = err?.code !== undefined && Object.hasOwn(copy.commandErrors, err.code);
+        toast.push(copy.commandErrors[known ? (err!.code as CommandErrorCode) : "internal"]);
+      }
     } finally {
       setBusy(false);
     }

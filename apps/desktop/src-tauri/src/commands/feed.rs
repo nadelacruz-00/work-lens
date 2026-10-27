@@ -120,18 +120,20 @@ pub async fn retry_batch(core: &AppCore, batch_id: i64) -> Result<usize, Command
     Ok(sent)
 }
 
-/// "Use fallback model" on one batch: the fallback is armed for the send
-/// that retry dispatches, and disarmed again when nothing was dispatched
-/// (no such batch, nothing spilled, an error), so it never waits for an
-/// unrelated later send.
+/// "Use fallback model" on one batch: the fallback is armed for that batch
+/// id only, so a live batch or another batch's retry never takes it. The
+/// send of that batch that reaches the model consumes it (a no-key or 401
+/// send does not); it is disarmed again when nothing was dispatched (no
+/// such batch, nothing spilled, an error), when the batch is discarded, and
+/// when another batch is armed.
 pub async fn retry_batch_with_fallback(
     core: &AppCore,
     batch_id: i64,
 ) -> Result<usize, CommandError> {
-    core.sender.use_fallback_once();
+    core.sender.use_fallback_for(batch_id);
     let result = core.session.retry_batch(batch_id).await;
     if !matches!(result, Ok(n) if n > 0) {
-        core.sender.clear_fallback_once();
+        core.sender.clear_fallback_for(batch_id);
     }
     let sent = result?;
     sync_frames_waiting(core).await;
@@ -141,6 +143,7 @@ pub async fn retry_batch_with_fallback(
 /// Discard on one "Batch N" notice: only that batch's spilled frames go.
 /// Returns the frames discarded.
 pub async fn discard_batch(core: &AppCore, batch_id: i64) -> Result<usize, CommandError> {
+    core.sender.clear_fallback_for(batch_id);
     let n = core.session.discard_batch(batch_id).await?;
     sync_frames_waiting(core).await;
     Ok(n)
@@ -340,6 +343,17 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(discard_batch(&t.core, id).await.expect("again"), 0);
+    }
+
+    #[tokio::test]
+    async fn discarding_a_batch_disarms_its_fallback() {
+        let (t, id, _dir) = permanent_batch(0).await;
+        t.core.sender.use_fallback_for(id);
+        discard_batch(&t.core, id).await.expect("discard");
+        assert!(!t.core.sender.fallback_armed());
+        t.core.sender.use_fallback_for(id + 1);
+        discard_batch(&t.core, id).await.expect("again");
+        assert!(t.core.sender.fallback_armed(), "another batch's stays");
     }
 
     #[tokio::test]

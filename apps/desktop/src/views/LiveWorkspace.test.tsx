@@ -4,6 +4,7 @@ import { NavProvider } from "../layout/nav";
 import { NoticeHost } from "../notices/NoticeHost";
 import { installBridgeMock, type BridgeMock } from "../test/bridge-mock";
 import { mockWidth, sessionView } from "../test/session-fixture";
+import { OpenRouter } from "../settings/OpenRouter";
 import { LiveWorkspace } from "./LiveWorkspace";
 
 vi.mock("../ipc/bridge");
@@ -88,6 +89,32 @@ describe("LiveWorkspace", () => {
       expect(screen.getByRole("button", { name: "Use fallback model" })).toBeInTheDocument();
       out.unmount();
     }
+  });
+
+  it("saving fallback models in Settings shows Use fallback model without a remount", async () => {
+    mockWidth(1440);
+    const v = { hasKey: true, keyVerified: false, model: "m/main", fallbackModels: [] as string[] };
+    bridge.handle("get_openrouter", () => v);
+    bridge.handle("set_models", (a: { model: string; fallbackModels: string[] }) => ({
+      ...v,
+      model: a.model,
+      fallbackModels: a.fallbackModels,
+    }));
+    const out = await mount(false, sessionView(), [{ batchId: 4, ordinal: 2, frames: 3 }]);
+    out.rerender(
+      <NavProvider>
+        <NoticeHost>
+          <LiveWorkspace />
+          <OpenRouter />
+        </NoticeHost>
+      </NavProvider>,
+    );
+    await flush();
+    expect(screen.queryByRole("button", { name: "Use fallback model" })).toBeNull();
+    fireEvent.change(screen.getByLabelText("Fallback models"), { target: { value: "m/fb" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save models" }));
+    await flush();
+    expect(screen.getByRole("button", { name: "Use fallback model" })).toBeInTheDocument();
   });
 
   it("no fallback model hides Use fallback model", async () => {

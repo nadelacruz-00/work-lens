@@ -1,8 +1,7 @@
 //! The LLM client behind a swappable handle, and the batch sender that reads
 //! the current settings on every send. Never logs the API key.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use worklens_core::BoxFuture;
 use worklens_core::capture::frames::{BatchSender, OutgoingBatch, SummariseSender};
@@ -104,7 +103,8 @@ pub struct SettingsSender {
     settings: SettingsHandle,
     clock: Arc<dyn Clock>,
     sleeper: Arc<dyn Sleeper>,
-    fallback_once: AtomicBool,
+    /// The one failed batch whose next send tries the fallback model first.
+    fallback_for: Mutex<Option<i64>>,
 }
 
 impl SettingsSender {
@@ -119,26 +119,41 @@ impl SettingsSender {
             settings,
             clock,
             sleeper,
-            fallback_once: AtomicBool::new(false),
+            fallback_for: Mutex::new(None),
         }
     }
 
-    /// The next send tries `fallback_models[0]` first, then the main model
-    /// and the other fallbacks; later sends are back to normal. A no-op when
-    /// no fallback is configured.
-    pub fn use_fallback_once(&self) {
-        self.fallback_once.store(true, Ordering::SeqCst);
+    fn armed(&self) -> std::sync::MutexGuard<'_, Option<i64>> {
+        self.fallback_for
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Disarms [`Self::use_fallback_once`] (a retry that sent nothing must
-    /// not leave it for an unrelated later send).
-    pub fn clear_fallback_once(&self) {
-        self.fallback_once.store(false, Ordering::SeqCst);
+    /// The next send of batch `batch_id` (and only that batch) tries
+    /// `fallback_models[0]` first, then the main model and the other
+    /// fallbacks; arming another batch replaces this one. A no-op when no
+    /// fallback is configured.
+    pub fn use_fallback_for(&self, batch_id: i64) {
+        *self.armed() = Some(batch_id);
     }
 
-    /// Whether the next send will try the fallback model first.
+    /// Disarms [`Self::use_fallback_for`] (a retry that sent nothing, or a
+    /// discarded batch, must not leave it for a later send).
+    pub fn clear_fallback(&self) {
+        *self.armed() = None;
+    }
+
+    /// Disarms it only when it is armed for `batch_id`.
+    pub fn clear_fallback_for(&self, batch_id: i64) {
+        let mut g = self.armed();
+        if *g == Some(batch_id) {
+            *g = None;
+        }
+    }
+
+    /// Whether some batch's next send will try the fallback model first.
     pub fn fallback_armed(&self) -> bool {
-        self.fallback_once.load(Ordering::SeqCst)
+        self.armed().is_some()
     }
 }
 
@@ -147,9 +162,13 @@ impl BatchSender for SettingsSender {
         Box::pin(async move {
             let s = self.settings.get();
             let (mut model, mut fallback_models) = (s.model, s.fallback_models);
-            // Armed means "the next send that reaches the model": without a
+            // Armed means "the next send of that batch that reaches the model": without a
             // key nothing is sent, so the flag is left for the user's retry.
-            let armed = self.llm.has_key() && self.fallback_once.swap(false, Ordering::SeqCst);
+            let batch_id = batch.batch_id;
+            let armed = self.llm.has_key() && {
+                let mut g = self.armed();
+                (*g == Some(batch_id)).then(|| g.take()).is_some()
+            };
             if armed && !fallback_models.is_empty() {
                 let first = fallback_models.remove(0);
                 fallback_models.insert(0, std::mem::replace(&mut model, first));
@@ -172,7 +191,7 @@ impl BatchSender for SettingsSender {
                     Err(BatchFailure::Stopped(LlmError::Unauthorized))
                 )
             {
-                self.fallback_once.store(true, Ordering::SeqCst);
+                self.use_fallback_for(batch_id);
             }
             report
         })
@@ -321,7 +340,7 @@ mod tests {
             fallback_models: vec!["vendor/fb1".into(), "vendor/fb2".into()],
             ..AppSettings::default()
         });
-        r.sender.use_fallback_once();
+        r.sender.use_fallback_for(1);
         let _ = r.sender.send(batch()).await;
         let first = r.fake.requests()[0].clone();
         assert_eq!(first.model, "vendor/fb1");
@@ -345,7 +364,7 @@ mod tests {
             model: "vendor/main".into(),
             ..AppSettings::default()
         });
-        r.sender.use_fallback_once();
+        r.sender.use_fallback_for(1);
         let _ = r.sender.send(batch()).await;
         assert_eq!(r.fake.requests()[0].model, "vendor/main");
     }
@@ -364,7 +383,7 @@ mod tests {
             Arc::new(FakeClock::new(0)),
             Arc::new(RecordingSleeper::new()),
         );
-        sender.use_fallback_once();
+        sender.use_fallback_for(1);
         let _ = sender.send(batch()).await;
         assert!(sender.fallback_armed(), "a no-key send does not consume it");
         llm.set(Some(fake.clone()));
@@ -383,8 +402,41 @@ mod tests {
             ..AppSettings::default()
         });
         r.fake.push_complete(Err(LlmError::Unauthorized));
-        r.sender.use_fallback_once();
+        r.sender.use_fallback_for(1);
         let _ = r.sender.send(batch()).await;
         assert!(r.sender.fallback_armed(), "401 leaves it armed");
+    }
+
+    #[tokio::test]
+    async fn fallback_is_armed_for_one_batch_only() {
+        let r = rig(AppSettings {
+            model: "vendor/main".into(),
+            fallback_models: vec!["vendor/fb".into()],
+            ..AppSettings::default()
+        });
+        r.sender.use_fallback_for(1);
+        let mut other = batch();
+        other.batch_id = 2;
+        let _ = r.sender.send(other).await;
+        assert_eq!(r.fake.requests()[0].model, "vendor/main", "another batch");
+        assert!(r.sender.fallback_armed(), "still armed for batch 1");
+        let seen = r.fake.requests().len();
+        let _ = r.sender.send(batch()).await;
+        assert_eq!(r.fake.requests()[seen].model, "vendor/fb");
+        assert!(!r.sender.fallback_armed());
+
+        r.sender.use_fallback_for(1);
+        r.sender.use_fallback_for(2);
+        let seen = r.fake.requests().len();
+        let _ = r.sender.send(batch()).await;
+        assert_eq!(
+            r.fake.requests()[seen].model,
+            "vendor/main",
+            "re-armed for 2"
+        );
+        r.sender.clear_fallback_for(1);
+        assert!(r.sender.fallback_armed(), "armed for 2 is untouched");
+        r.sender.clear_fallback_for(2);
+        assert!(!r.sender.fallback_armed());
     }
 }

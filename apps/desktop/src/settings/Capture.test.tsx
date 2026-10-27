@@ -30,6 +30,7 @@ const save = async () => {
   fireEvent.click(screen.getByRole("button", { name: "Save" }));
   await flush();
 };
+const DEFAULTS: Record<string, number> = { "Frame scale": 60, "JPEG quality": 70, "Capture every": 60, "Idle after": 5 };
 const saves = () => bridge.calls.filter((c) => c.cmd === "set_capture_settings");
 
 beforeEach(() => {
@@ -53,7 +54,7 @@ describe("Capture settings", () => {
         await save();
         expect(screen.getByText(msg)).toBeInTheDocument();
       }
-      fireEvent.change(screen.getByLabelText(label), { target: { value: label === "Idle after" ? "5" : label === "JPEG quality" ? "70" : label === "Frame scale" ? "60" : "60" } });
+      fireEvent.change(screen.getByLabelText(label), { target: { value: String(DEFAULTS[label]) } });
     }
     expect(saves()).toHaveLength(0);
     bridge.handle("set_capture_settings", (a: { v: CaptureSettingsView }) => a.v);
@@ -71,5 +72,33 @@ describe("Capture settings", () => {
     bridge.handle("set_capture_settings", (a: { v: CaptureSettingsView }) => ({ ...a.v, idleMinutes: null }));
     await save();
     expect(saves()[0]?.args).toEqual({ v: { scale: 60, quality: 70, periodS: 60, idleMinutes: null } });
+  });
+
+  it("a failed idle write says the other settings were saved", async () => {
+    await mount();
+    bridge.handle("set_capture_settings", () => {
+      throw { code: "platform", message: "The desktop didn't answer. Try again." };
+    });
+    fireEvent.change(screen.getByLabelText("Idle after"), { target: { value: "9" } });
+    await save();
+    expect(screen.getByText("Saved, but the idle threshold didn't reach the GNOME extension")).toBeInTheDocument();
+    expect(screen.queryByText("Saved")).toBeNull();
+  });
+
+  it("a failed read shows an inline error and Retry reads again", async () => {
+    bridge.handle("get_capture_settings", () => {
+      throw { code: "internal", message: "x" };
+    });
+    render(
+      <NoticeHost>
+        <Capture />
+      </NoticeHost>,
+    );
+    await flush();
+    expect(screen.getByText("Couldn't read the capture settings.")).toBeInTheDocument();
+    bridge.handle("get_capture_settings", () => settings());
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await flush();
+    expect(screen.getByLabelText("Frame scale")).toHaveValue("60");
   });
 });

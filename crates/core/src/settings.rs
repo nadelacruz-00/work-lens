@@ -58,8 +58,16 @@ impl From<rusqlite::Error> for SettingsError {
     }
 }
 
+/// The most characters of a model id.
+pub const MAX_MODEL_CHARS: usize = 200;
+/// The most fallback models.
+pub const MAX_FALLBACK_MODELS: usize = 5;
+
 fn model_ok(m: &str) -> bool {
-    !m.is_empty() && m.len() <= 200
+    !m.is_empty() && m.len() <= MAX_MODEL_CHARS
+}
+fn fallbacks_ok(f: &[String]) -> bool {
+    f.len() <= MAX_FALLBACK_MODELS && f.iter().all(|m| model_ok(m))
 }
 fn scale_ok(v: u32) -> bool {
     (10..=100).contains(&v)
@@ -81,8 +89,17 @@ fn hours_ok(v: u32) -> bool {
 impl AppSettings {
     /// Checks every bound; the first failure's inline message is returned.
     pub fn validate(&self) -> Result<(), SettingsError> {
-        if !model_ok(&self.model) {
+        if self.model.trim().is_empty() {
             return Err(SettingsError::Invalid("Name a model"));
+        }
+        if !model_ok(&self.model) {
+            return Err(SettingsError::Invalid("200 characters per model at most"));
+        }
+        if self.fallback_models.len() > MAX_FALLBACK_MODELS {
+            return Err(SettingsError::Invalid("5 fallback models at most"));
+        }
+        if !fallbacks_ok(&self.fallback_models) {
+            return Err(SettingsError::Invalid("200 characters per model at most"));
         }
         if !scale_ok(self.capture_scale_percent) {
             return Err(SettingsError::Invalid("10 to 100 percent"));
@@ -113,6 +130,9 @@ impl AppSettings {
             }
         };
         fix(model_ok(&self.model), &mut || self.model = d.model.clone());
+        fix(fallbacks_ok(&self.fallback_models), &mut || {
+            self.fallback_models = d.fallback_models.clone()
+        });
         fix(scale_ok(self.capture_scale_percent), &mut || {
             self.capture_scale_percent = d.capture_scale_percent
         });
@@ -203,6 +223,50 @@ mod tests {
                 [json],
             )
             .unwrap();
+    }
+
+    #[test]
+    fn model_bounds_are_validated_in_one_place() {
+        let ok = AppSettings::default();
+        assert!(ok.validate().is_ok());
+        let msg = |s: AppSettings| match s.validate() {
+            Err(SettingsError::Invalid(m)) => m,
+            other => panic!("{other:?}"),
+        };
+        let long = "m".repeat(MAX_MODEL_CHARS + 1);
+        assert_eq!(
+            msg(AppSettings {
+                model: "  ".into(),
+                ..ok.clone()
+            }),
+            "Name a model"
+        );
+        assert_eq!(
+            msg(AppSettings {
+                model: long.clone(),
+                ..ok.clone()
+            }),
+            "200 characters per model at most"
+        );
+        assert_eq!(
+            msg(AppSettings {
+                fallback_models: vec![long],
+                ..ok.clone()
+            }),
+            "200 characters per model at most"
+        );
+        assert_eq!(
+            msg(AppSettings {
+                fallback_models: (0..6).map(|i| format!("v/m{i}")).collect(),
+                ..ok.clone()
+            }),
+            "5 fallback models at most"
+        );
+        let five = AppSettings {
+            fallback_models: (0..5).map(|i| format!("v/m{i}")).collect(),
+            ..ok
+        };
+        assert!(five.validate().is_ok());
     }
 
     #[test]
@@ -298,7 +362,7 @@ mod tests {
         assert!(with(|s| s.model = "m".repeat(200)).is_ok());
         assert_eq!(
             msg(with(|s| s.model = "m".repeat(201))),
-            Some("Name a model")
+            Some("200 characters per model at most")
         );
 
         // save validates first and writes nothing on failure.

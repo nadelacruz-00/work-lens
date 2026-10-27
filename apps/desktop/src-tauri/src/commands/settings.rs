@@ -9,11 +9,9 @@ use worklens_platform::{CaptureError, ExtensionSettingsPatch, SecretItem};
 
 use crate::core::AppCore;
 use crate::error::CommandError;
-use crate::notices::map::clear_key_conditions;
+use crate::notices::map::{clear_key_conditions, key_rejected};
 use crate::notices::sources::key_saved;
 
-/// The most characters of one model id (the core settings' bound).
-const MAX_MODEL_CHARS: usize = 200;
 const IDLE_RANGE: std::ops::RangeInclusive<u32> = 1..=30;
 
 /// The OpenRouter section. Never carries the key.
@@ -82,8 +80,12 @@ pub async fn set_api_key(core: &AppCore, key: String) -> Result<OpenRouterView, 
             tracing::warn!(error = %e, "api key not saved");
             CommandError::new("keystore")
         })?;
-    core.save_settings(|s| s.key_verified = false).await?;
+    // The client is installed first: a settings write that fails must not
+    // leave the saved key unused.
     key_saved(core).await;
+    if let Err(e) = core.save_settings(|s| s.key_verified = false).await {
+        tracing::warn!(code = e.code, "key_verified not reset");
+    }
     tracing::info!("api key saved");
     Ok(openrouter_view(core))
 }
@@ -102,6 +104,7 @@ pub async fn test_key(core: &AppCore) -> Result<KeyTest, CommandError> {
         }
         Err(LlmError::Unauthorized) => {
             core.save_settings(|s| s.key_verified = false).await?;
+            key_rejected(core).await;
             Ok(KeyTest::Rejected)
         }
         Err(e) => {
@@ -126,12 +129,6 @@ pub async fn set_models(
         .filter(|m| !m.is_empty())
         .map(str::to_owned)
         .collect();
-    if fallbacks
-        .iter()
-        .any(|m| m.chars().count() > MAX_MODEL_CHARS)
-    {
-        return Err(CommandError::validation("200 characters per model at most"));
-    }
     core.save_settings(|s| {
         s.model = model;
         s.fallback_models = fallbacks;
@@ -158,7 +155,9 @@ pub async fn get_capture_settings(core: &AppCore) -> Result<CaptureSettingsView,
 }
 
 /// Validates and stores scale, quality and cadence (the cadence applies from
-/// the next Start) and sends a given idle threshold to the extension.
+/// the next Start) and sends a changed idle threshold to the extension. When
+/// that write fails the other settings are already saved: the error is
+/// `platform`.
 pub async fn set_capture_settings(
     core: &AppCore,
     v: CaptureSettingsView,
@@ -176,7 +175,13 @@ pub async fn set_capture_settings(
     core.session
         .set_capture_period_ms(u64::from(saved.capture_period_s) * 1000)
         .await;
-    if let Some(minutes) = v.idle_minutes {
+    let current = core
+        .platform
+        .extension_settings()
+        .await
+        .ok()
+        .map(|e| e.idle_threshold_minutes);
+    if let Some(minutes) = v.idle_minutes.filter(|m| Some(*m) != current) {
         core.platform
             .set_extension_settings(&ExtensionSettingsPatch {
                 hidden_apps: None,
@@ -199,7 +204,7 @@ mod tests {
 
     use super::*;
     use crate::notices::{Condition, NoticePayload};
-    use crate::testing::TestCore;
+    use crate::testing::{T0, TestCore, WHITE_JPEG, eventually, settle};
 
     fn info(usage: f64, limit: Option<f64>) -> KeyInfo {
         KeyInfo {
@@ -270,6 +275,7 @@ mod tests {
     #[tokio::test]
     async fn test_key_rejected_on_401() {
         let t = TestCore::build();
+        assert!(paused(&t).await.is_empty());
         t.core
             .save_settings(|s| s.key_verified = true)
             .await
@@ -277,6 +283,42 @@ mod tests {
         t.llm.push_key_info(Err(LlmError::Unauthorized));
         assert_eq!(test_key(&t.core).await.expect("test"), KeyTest::Rejected);
         assert!(!get_openrouter(&t.core).await.expect("view").key_verified);
+        // The state a real 401 send leaves.
+        assert_eq!(
+            t.core.notices.payload(Condition::ApiKey),
+            Some(NoticePayload::ApiKey { state: "rejected" })
+        );
+        assert_eq!(paused(&t).await, [PauseReason::KeyRejected]);
+    }
+
+    #[tokio::test]
+    async fn test_key_without_a_key_stays_missing() {
+        let t = TestCore::build();
+        t.core.llm.set(None);
+        assert_eq!(test_key(&t.core).await.expect("test"), KeyTest::Rejected);
+        assert_eq!(
+            t.core.notices.payload(Condition::ApiKey),
+            Some(NoticePayload::ApiKey { state: "missing" })
+        );
+        assert_eq!(paused(&t).await, [PauseReason::KeyMissing]);
+    }
+
+    #[tokio::test]
+    async fn the_key_installs_even_when_the_settings_write_fails() {
+        let t = rejected_core().await;
+        t.core.llm.set(None);
+        // Settings that no longer validate make every settings write fail.
+        t.core
+            .settings
+            .replace(worklens_core::settings::AppSettings {
+                capture_scale_percent: 1,
+                ..t.core.settings.get()
+            });
+        let view = set_api_key(&t.core, "sk-or-example".into())
+            .await
+            .expect("the key is saved");
+        assert!(view.has_key, "client installed");
+        assert!(paused(&t).await.is_empty(), "capture resumed");
     }
 
     #[tokio::test]
@@ -358,6 +400,19 @@ mod tests {
             set_models(&t.core, "  ".into(), vec![]).await,
             Err(CommandError::validation("Name a model"))
         );
+        assert_eq!(
+            set_models(&t.core, "vendor/main".into(), vec!["x".repeat(201)]).await,
+            Err(CommandError::validation("200 characters per model at most"))
+        );
+        assert_eq!(
+            set_models(
+                &t.core,
+                "vendor/main".into(),
+                (0..6).map(|i| format!("v/m{i}")).collect()
+            )
+            .await,
+            Err(CommandError::validation("5 fallback models at most"))
+        );
         assert_eq!(t.core.settings.get().model, "vendor/main", "unchanged");
     }
 
@@ -403,6 +458,100 @@ mod tests {
         // The cadence handed to the session is used from the next start
         // (core `capture_period_set_*` tests pin that behaviour).
         assert!(t.platform.settings_patches().is_empty(), "no idle given");
+    }
+
+    /// A recording focused on a window, capture results queued.
+    async fn focused(t: &TestCore) {
+        use worklens_platform::{CapturedFrame, FocusEvent, PlatformEvent};
+        for i in 0..4 {
+            t.platform.push_capture(Ok(CapturedFrame {
+                jpeg: WHITE_JPEG.to_vec(),
+                captured_at_ms: T0 + 1_500 + i,
+                window_id: Some(17),
+            }));
+        }
+        let focus = PlatformEvent::Focus(FocusEvent {
+            wm_class: Some("code".into()),
+            title: Some("main.rs".into()),
+            pid: None,
+            window_id: Some(17),
+            hidden: false,
+            hidden_reason: None,
+            ts_ms: T0,
+        });
+        crate::pumps::run_platform_events(
+            t.core.clone(),
+            Box::pin(futures_util::stream::iter(vec![focus])),
+        )
+        .await;
+        settle().await;
+    }
+
+    #[tokio::test]
+    async fn a_saved_cadence_is_used_by_the_next_recording() {
+        let t = TestCore::build();
+        set_capture_settings(&t.core, view(60, 70, 120, None))
+            .await
+            .expect("saved");
+        crate::commands::session::start_session(&t.core)
+            .await
+            .expect("start");
+        focused(&t).await;
+        t.timer.advance_ms(1_500);
+        assert!(eventually(|| t.platform.capture_requests().len() == 1).await);
+        t.timer.advance_ms(90_000);
+        settle().await;
+        assert_eq!(t.platform.capture_requests().len(), 1, "not at 60 s");
+        t.timer.advance_ms(31_000);
+        assert!(eventually(|| t.platform.capture_requests().len() == 2).await);
+    }
+
+    #[tokio::test]
+    async fn a_running_recording_keeps_its_cadence() {
+        let t = TestCore::build();
+        crate::commands::session::start_session(&t.core)
+            .await
+            .expect("start");
+        focused(&t).await;
+        set_capture_settings(&t.core, view(60, 70, 300, None))
+            .await
+            .expect("saved");
+        t.timer.advance_ms(1_500);
+        assert!(eventually(|| t.platform.capture_requests().len() == 1).await);
+        t.timer.advance_ms(61_000);
+        assert!(
+            eventually(|| t.platform.capture_requests().len() == 2).await,
+            "still every 60 s"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_idle_threshold_is_not_written() {
+        let t = TestCore::build();
+        set_capture_settings(&t.core, view(60, 70, 60, Some(5)))
+            .await
+            .expect("saved");
+        assert!(t.platform.settings_patches().is_empty());
+        set_capture_settings(&t.core, view(60, 70, 60, Some(6)))
+            .await
+            .expect("saved");
+        assert_eq!(t.platform.settings_patches().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_idle_write_leaves_the_other_settings_saved() {
+        let t = TestCore::build();
+        t.platform.set_settings_writes_fail(true);
+        let err = set_capture_settings(&t.core, view(40, 70, 90, Some(9)))
+            .await
+            .expect_err("extension write fails");
+        assert_eq!(err.code, "platform");
+        let s = t.core.settings.get();
+        assert_eq!((s.capture_scale_percent, s.capture_period_s), (40, 90));
+        assert_eq!(
+            t.platform.extension_settings_now().idle_threshold_minutes,
+            5
+        );
     }
 
     #[tokio::test]

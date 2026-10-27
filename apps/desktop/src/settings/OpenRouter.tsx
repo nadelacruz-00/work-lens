@@ -53,7 +53,7 @@ export function OpenRouter() {
   const command = useCommand();
   const toast = useToast();
   const id = useId();
-  const { view, publish } = useOpenRouter();
+  const { view, failed, reload, publish } = useOpenRouter();
   const [replacing, setReplacing] = useState(false);
   const [key, setKey] = useState("");
   const [keyError, setKeyError] = useState<string | undefined>();
@@ -63,7 +63,16 @@ export function OpenRouter() {
   const [draft, setDraft] = useState<{ model: string; fallbacks: string } | null>(null);
   const [modelError, setModelError] = useState<string | undefined>();
 
-  if (!view) return null;
+  if (!view) {
+    return failed ? (
+      <div className="flex flex-wrap items-center gap-3 text-sm text-text">
+        <span>{c.loadFailed}</span>
+        <PillButton variant="quiet" className="h-8 px-3" onClick={reload}>
+          {c.reload}
+        </PillButton>
+      </div>
+    ) : null;
+  }
   const fields = draft ?? { model: view.model, fallbacks: view.fallbackModels.join(", ") };
   const showField = !view.hasKey || replacing;
 
@@ -142,7 +151,7 @@ export function OpenRouter() {
             </PillButton>
             {replacing && (
               <PillButton variant="quiet" onClick={() => (setReplacing(false), setKey(""), setKeyError(undefined))}>
-                {copy.privacy.profiles.revokeModal.cancel}
+                {c.cancel}
               </PillButton>
             )}
           </div>

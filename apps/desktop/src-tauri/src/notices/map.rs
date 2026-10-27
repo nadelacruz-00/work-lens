@@ -84,6 +84,16 @@ async fn set_rejected(core: &AppCore) {
     );
 }
 
+/// A key test the server answered 401 to: the same state a real 401 send
+/// leaves (the `ApiKey` notice, and capture paused as `key_rejected` when
+/// there is a key to reject).
+pub async fn key_rejected(core: &AppCore) {
+    if core.llm.has_key() {
+        core.session.pause_capture(PauseReason::KeyRejected).await;
+    }
+    set_rejected(core).await;
+}
+
 fn set_no_credits(core: &AppCore) {
     core.notices
         .set(Condition::CreditsExhausted, NoticePayload::None);

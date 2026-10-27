@@ -14,23 +14,33 @@ export function publishOpenRouter(view: OpenRouterView): void {
  * The OpenRouter settings (never the key), loaded once and kept current by
  * saves anywhere in the app. `null` until loaded or when the read failed.
  */
-export function useOpenRouter(): { view: OpenRouterView | null; publish: (view: OpenRouterView) => void } {
+export function useOpenRouter(): {
+  view: OpenRouterView | null;
+  /** The read failed (and no save has filled the view since). */
+  failed: boolean;
+  reload: () => void;
+  publish: (view: OpenRouterView) => void;
+} {
   const [view, setView] = useState<OpenRouterView | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     let active = true;
     const listener: Listener = (next) => active && setView(next);
     listeners.add(listener);
+    setFailed(false);
     getOpenRouter()
       .then((v) => {
         // A save that raced the read wins: only fill an empty view.
         if (active) setView((current) => current ?? v);
       })
-      .catch(() => undefined);
+      .catch(() => active && setFailed(true));
     return () => {
       active = false;
       listeners.delete(listener);
     };
-  }, []);
+  }, [attempt]);
+  const reload = useCallback(() => setAttempt((n) => n + 1), []);
   const publish = useCallback((next: OpenRouterView) => publishOpenRouter(next), []);
-  return { view, publish };
+  return { view, failed: failed && view === null, reload, publish };
 }
