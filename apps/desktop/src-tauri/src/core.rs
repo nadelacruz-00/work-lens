@@ -145,6 +145,9 @@ pub struct AppCore {
     window: OnceLock<Arc<dyn WindowControl>>,
     /// Whether the main window is hidden to the tray.
     window_hidden: AtomicBool,
+    /// Bumped when the tray host (the extension) pairs again, so the poll
+    /// pushes the tray state to it even when unchanged.
+    tray_generation: AtomicU64,
     disk_watch: OnceLock<DiskWatch>,
 }
 
@@ -245,6 +248,7 @@ impl AppCore {
             window_gen: AtomicU64::new(0),
             window: OnceLock::new(),
             window_hidden: AtomicBool::new(false),
+            tray_generation: AtomicU64::new(0),
             disk_watch: OnceLock::new(),
         });
         Ok((core, recovery))
@@ -561,6 +565,17 @@ impl AppCore {
 
     pub(crate) fn window(&self) -> Option<&Arc<dyn WindowControl>> {
         self.window.get()
+    }
+
+    /// The tray generation (see [`Self::rearm_tray`]).
+    pub(crate) fn tray_generation(&self) -> u64 {
+        self.tray_generation.load(Ordering::SeqCst)
+    }
+
+    /// The tray host paired again and shows its default state: the next
+    /// poll pushes the current state whatever was pushed before.
+    pub(crate) fn rearm_tray(&self) {
+        self.tray_generation.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Whether the main window is hidden to the tray.

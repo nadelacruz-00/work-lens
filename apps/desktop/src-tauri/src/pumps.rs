@@ -100,6 +100,7 @@ async fn on_platform_event(core: &AppCore, event: PlatformEvent) {
             match link {
                 LinkStatus::Paired => {
                     core.notices.clear(Condition::Extension);
+                    core.rearm_tray();
                     replay_last_focus(core).await;
                 }
                 LinkStatus::NotPaired => {
@@ -258,7 +259,7 @@ pub async fn poll_once(core: &AppCore) {
 /// Every 2 s: [`poll_once`], then the tray state when it changed
 /// (`tray::sync_tray`), until the app quits.
 pub async fn run_poll(core: Arc<AppCore>) {
-    let mut tray = None;
+    let mut tray = crate::tray::TrayPush::default();
     crate::tray::sync_tray(&core, &mut tray).await;
     while !core.is_quitting() {
         core.sleeper.sleep_ms(POLL_MS).await;
@@ -308,7 +309,7 @@ pub async fn run_linking_timeout(core: Arc<AppCore>) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use futures_util::stream;
     use worklens_platform::{Capabilities, FocusEvent, LinkStatus, SessionSignal};
 

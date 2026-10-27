@@ -2,8 +2,9 @@
 //! from the session, and its menu actions.
 //!
 //! The state is pushed by `pumps::run_poll` through [`sync_tray`] whenever it
-//! changes; the recording label counts whole minutes, so it changes at most
-//! once a minute. Tray actions arrive on `Platform::tray_actions` and are
+//! changes, again after the extension re-pairs, and again on the next poll
+//! when the tray did not take it; the recording label counts whole minutes,
+//! so it changes at most once a minute. Tray actions arrive on `Platform::tray_actions` and are
 //! handled one at a time by [`run_tray`].
 
 use std::sync::Arc;
@@ -56,30 +57,48 @@ fn elapsed(ms: Millis) -> String {
     }
 }
 
-/// Pushes the tray state when it differs from `last` (the last one pushed),
-/// waiting at most [`SET_TRAY_TIMEOUT_MS`] so a hung gnome-shell cannot stall
-/// the poll (and the notices it keeps current).
-pub async fn sync_tray(core: &AppCore, last: &mut Option<TrayState>) {
+/// What the poll last pushed to the tray, and for which tray generation.
+#[derive(Debug, Default)]
+pub struct TrayPush {
+    /// The last state the tray took; `None` until one is taken.
+    pub last: Option<TrayState>,
+    generation: u64,
+}
+
+/// Pushes the tray state when it differs from the last one the tray took,
+/// or when the tray was re-armed since (`AppCore::rearm_tray`: the extension
+/// paired again and shows its default until told). A push the tray did not
+/// take (no tray, the extension gone or unpaired) is not recorded, so the
+/// next poll tries again. Waits at most [`SET_TRAY_TIMEOUT_MS`] so a hung
+/// gnome-shell cannot stall the poll (and the notices it keeps current).
+pub async fn sync_tray(core: &AppCore, push: &mut TrayPush) {
+    let generation = core.tray_generation();
+    if push.generation != generation {
+        push.generation = generation;
+        push.last = None;
+    }
     let next = tray_state(&core.cached_status(), core.clock.now_ms(), &core.zone);
-    if last.as_ref() != Some(&next) {
-        use futures_util::future::{Either, select};
-        let pushed = {
-            let push = std::pin::pin!(core.platform.set_tray(&next));
-            matches!(
-                select(push, core.sleeper.sleep_ms(SET_TRAY_TIMEOUT_MS)).await,
-                Either::Left(_)
-            )
-        };
-        if pushed {
-            *last = Some(next);
-        } else {
-            // Not recorded as pushed: the next poll tries again.
-            tracing::warn!(
-                code = "tray_timeout",
-                timeout_ms = SET_TRAY_TIMEOUT_MS,
-                "the panel did not answer"
-            );
+    if push.last.as_ref() == Some(&next) {
+        return;
+    }
+    use futures_util::future::{Either, select};
+    let answer = {
+        let attempt = std::pin::pin!(core.platform.set_tray(&next));
+        match select(attempt, core.sleeper.sleep_ms(SET_TRAY_TIMEOUT_MS)).await {
+            Either::Left((delivered, _)) => Some(delivered),
+            Either::Right(_) => None,
         }
+    };
+    match answer {
+        Some(true) => push.last = Some(next),
+        Some(false) => {
+            tracing::debug!("the tray did not take the state; the next poll pushes it again");
+        }
+        None => tracing::warn!(
+            code = "tray_timeout",
+            timeout_ms = SET_TRAY_TIMEOUT_MS,
+            "the panel did not answer"
+        ),
     }
 }
 
@@ -267,9 +286,9 @@ mod tests {
         t.platform.set_tray_hangs(true);
         let core = t.core.clone();
         let task = tokio::spawn(async move {
-            let mut last = None;
-            sync_tray(&core, &mut last).await;
-            last
+            let mut push = TrayPush::default();
+            sync_tray(&core, &mut push).await;
+            push.last
         });
         assert!(eventually(|| t.platform.tray_states().len() == 1).await);
         settle().await;
@@ -284,9 +303,56 @@ mod tests {
         let last = task.await.expect("sync_tray");
         assert_eq!(last, None, "not recorded as pushed: the next poll retries");
         t.platform.set_tray_hangs(false);
-        let mut last = None;
-        sync_tray(&t.core, &mut last).await;
-        assert_eq!(last, Some(TrayState::Idle));
+        let mut push = TrayPush::default();
+        sync_tray(&t.core, &mut push).await;
+        assert_eq!(push.last, Some(TrayState::Idle));
+    }
+
+    #[tokio::test]
+    async fn the_tray_is_pushed_again_after_the_extension_re_pairs() {
+        let t = TestCore::build();
+        session::start_session(&t.core).await.expect("start");
+        let mut push = TrayPush::default();
+        sync_tray(&t.core, &mut push).await;
+        sync_tray(&t.core, &mut push).await;
+        let rec = recording_label("WorkLens · Recording 0m");
+        assert_eq!(t.platform.tray_states(), vec![rec.clone()], "pushed once");
+        // The extension restarts: it comes back showing its default (idle).
+        crate::pumps::tests::feed(
+            &t,
+            vec![
+                worklens_platform::PlatformEvent::ExtensionGone,
+                worklens_platform::PlatformEvent::ExtensionBack,
+                worklens_platform::PlatformEvent::Link(worklens_platform::LinkStatus::Paired),
+            ],
+        )
+        .await;
+        sync_tray(&t.core, &mut push).await;
+        assert_eq!(
+            t.platform.tray_states(),
+            vec![rec.clone(), rec.clone()],
+            "the same state, pushed again to the new extension"
+        );
+        sync_tray(&t.core, &mut push).await;
+        assert_eq!(t.platform.tray_states().len(), 2, "then only on changes");
+    }
+
+    #[tokio::test]
+    async fn a_push_the_tray_did_not_take_is_tried_again() {
+        let t = TestCore::build();
+        t.platform.set_tray_refuses(true);
+        let mut push = TrayPush::default();
+        sync_tray(&t.core, &mut push).await;
+        sync_tray(&t.core, &mut push).await;
+        assert_eq!(
+            t.platform.tray_states(),
+            vec![TrayState::Idle, TrayState::Idle],
+            "tried on every poll"
+        );
+        t.platform.set_tray_refuses(false);
+        sync_tray(&t.core, &mut push).await;
+        sync_tray(&t.core, &mut push).await;
+        assert_eq!(t.platform.tray_states().len(), 3, "taken once, then quiet");
     }
 
     #[tokio::test]
