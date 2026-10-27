@@ -6,6 +6,7 @@ use std::pin::Pin;
 pub mod anonymise;
 pub mod capture;
 pub mod eod;
+pub mod events;
 pub mod fixtures;
 pub mod format;
 pub mod import_v1;
@@ -13,7 +14,10 @@ pub mod leak;
 pub mod llm;
 pub mod rules;
 pub mod secret;
+#[cfg(feature = "tokio")]
+pub mod session;
 pub mod store;
+pub mod tasks;
 pub mod time;
 
 /// Boxed `Send` future returned by async trait methods.

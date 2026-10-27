@@ -125,9 +125,12 @@ async fn focus_changes_are_captured_after_the_delay_and_summarised() {
     env.paired().await;
     env.fake.emit("FocusChanged", Some(FOCUS_A)).await.unwrap();
     sleep(800).await;
+    // The probe captures the window its last focus event named.
+    assert_eq!(env.fake.last_capture_window(), Some(17));
     env.fake.emit("FocusChanged", Some(FOCUS_B)).await.unwrap();
     let out = child.wait_with_output().await.unwrap();
     assert!(out.status.success(), "{out:?}");
+    assert_eq!(env.fake.last_capture_window(), Some(18));
 
     let stdout = String::from_utf8(out.stdout).unwrap();
     let pairs = summary(&stdout);
@@ -146,7 +149,7 @@ async fn focus_changes_are_captured_after_the_delay_and_summarised() {
     assert_eq!(get(&pairs, "errors"), "0");
     assert_eq!(get(&pairs, "gone"), "0");
     assert_eq!(stdout.lines().count(), 1, "no error lines: {stdout}");
-    assert_eq!(env.fake.count("CaptureFocused"), 2);
+    assert_eq!(env.fake.count("CaptureWindow"), 2);
 
     assert_eq!(
         std::fs::metadata(env.out()).unwrap().permissions().mode() & 0o777,
@@ -223,7 +226,7 @@ async fn failures_are_counted_by_kind_and_zero_frames_report_zero_percentiles() 
     let Some(env) = Env::start().await else {
         return;
     };
-    env.fake.fail_next("CaptureFocused", FakeFailure::NoCapture);
+    env.fake.fail_next("CaptureWindow", FakeFailure::NoCapture);
     let child = env
         .command(&[
             "--duration-ms",

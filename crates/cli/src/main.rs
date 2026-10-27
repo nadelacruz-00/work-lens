@@ -1,5 +1,6 @@
 use clap::Parser;
 
+mod day;
 mod eod;
 mod import_v1;
 #[cfg(target_os = "linux")]
@@ -26,6 +27,8 @@ enum Command {
     ImportV1(import_v1::ImportV1),
     /// Render a fixture day's end-of-day report (recorded or live model).
     Eod(eod::Eod),
+    /// Print one day's events from a WorkLens database.
+    Day(day::Day),
     /// Write a deterministic synthetic fixture day (seeded; no real data).
     SynthFixture(synth_fixture::SynthFixture),
     /// Manual live checks of a platform backend (GNOME, Linux only).
@@ -52,6 +55,12 @@ fn main() {
         }
         Some(Command::Eod(args)) => {
             if let Err(f) = eod::run(args) {
+                eprintln!("worklens: {}", f.message);
+                std::process::exit(f.code);
+            }
+        }
+        Some(Command::Day(args)) => {
+            if let Err(f) = day::run(args) {
                 eprintln!("worklens: {}", f.message);
                 std::process::exit(f.code);
             }

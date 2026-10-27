@@ -172,7 +172,34 @@ async fn pair_then_capture_returns_the_fakes_jpeg() {
         format!("{EXISTING}\n")
     );
     let calls: Vec<_> = fake.calls().into_iter().map(|c| c.method).collect();
-    assert_eq!(calls, ["GetInfo", "Pair", "CaptureFocused"]);
+    assert_eq!(calls, ["GetInfo", "Pair", "CaptureWindow"]);
+}
+
+/// S4 final review I1: the capture names its target window; the extension
+/// refuses when another window has the focus and reports what it captured.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_capture_for_a_window_round_trips_its_id_and_refuses_another() {
+    let env = env_or_skip!();
+    let fake = env.fake().await;
+    let p = env.connect().await;
+    fake.set_focused_window(Some(18));
+
+    let req = CaptureRequest::default().for_window(Some(18));
+    let frame = p.capture_focused(req).await.unwrap();
+    assert_eq!(frame.window_id, Some(18));
+    assert_eq!(frame.jpeg, FakeOptions::new("x").jpeg);
+    assert_eq!(fake.last_capture_window(), Some(18));
+
+    // Focus moved to window 17 since the app approved 18: nothing captured.
+    fake.set_focused_window(Some(17));
+    assert_eq!(p.capture_focused(req).await, Err(CaptureError::NoFocus));
+
+    // No target: whatever is focused, and the reply says which window.
+    let any = p.capture_focused(CaptureRequest::default()).await.unwrap();
+    assert_eq!(any.window_id, Some(17));
+    assert_eq!(fake.last_capture_window(), Some(0));
+    assert_eq!(fake.count("CaptureWindow"), 3);
+    assert_eq!(fake.count("CaptureFocused"), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -213,21 +240,35 @@ async fn a_second_connection_is_denied_capture() {
     // Even with the right token, a caller other than the bound one is refused.
     let token = std::fs::read_to_string(&env.pair).unwrap();
     let other = env.bus.connect().await.unwrap();
-    let err = other
-        .call_method(
-            Some(BUS_NAME),
-            OBJECT_PATH,
-            Some(INTERFACE),
-            "CaptureFocused",
-            &(token.as_str(), false, 60u32, 70u32),
-        )
-        .await
-        .unwrap_err();
-    match err {
-        zbus::Error::MethodError(name, _, _) => {
-            assert_eq!(name.as_str(), format!("{ERROR_PREFIX}AccessDenied"));
+    let errors = [
+        other
+            .call_method(
+                Some(BUS_NAME),
+                OBJECT_PATH,
+                Some(INTERFACE),
+                "CaptureFocused",
+                &(token.as_str(), false, 60u32, 70u32),
+            )
+            .await
+            .unwrap_err(),
+        other
+            .call_method(
+                Some(BUS_NAME),
+                OBJECT_PATH,
+                Some(INTERFACE),
+                "CaptureWindow",
+                &(token.as_str(), 0u64, false, 60u32, 70u32),
+            )
+            .await
+            .unwrap_err(),
+    ];
+    for err in errors {
+        match err {
+            zbus::Error::MethodError(name, _, _) => {
+                assert_eq!(name.as_str(), format!("{ERROR_PREFIX}AccessDenied"));
+            }
+            other => panic!("expected AccessDenied, got {other:?}"),
         }
-        other => panic!("expected AccessDenied, got {other:?}"),
     }
     // The paired client is unaffected.
     assert!(p.capture_focused(CaptureRequest::default()).await.is_ok());
@@ -293,7 +334,7 @@ async fn interface_zero_is_too_old_and_never_paired() {
         Err(CaptureError::ExtensionTooOld { need: 1, found: 0 })
     );
     assert_eq!(fake.count("Pair"), 0);
-    assert_eq!(fake.count("CaptureFocused"), 0);
+    assert_eq!(fake.count("CaptureWindow"), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -566,7 +607,7 @@ async fn access_denied_repairs_once_then_retries_once() {
     fake.unbind();
     assert!(p.capture_focused(CaptureRequest::default()).await.is_ok());
     assert_eq!(fake.count("Pair"), 2);
-    assert_eq!(fake.count("CaptureFocused"), 2);
+    assert_eq!(fake.count("CaptureWindow"), 2);
 
     // Still denied after the re-pair: AccessDenied, no further attempts.
     fake.set_deny_all(true);
@@ -575,7 +616,7 @@ async fn access_denied_repairs_once_then_retries_once() {
         Err(CaptureError::AccessDenied)
     );
     assert_eq!(fake.count("Pair"), 3);
-    assert_eq!(fake.count("CaptureFocused"), 4);
+    assert_eq!(fake.count("CaptureWindow"), 4);
 
     assert_eq!(p.pick_window().await, Err(CaptureError::AccessDenied));
     assert_eq!(fake.count("Pair"), 4);
@@ -589,16 +630,16 @@ async fn extension_errors_map_to_capture_errors() {
     let p = env.connect().await;
     let req = CaptureRequest::default();
 
-    fake.fail_next("CaptureFocused", FakeFailure::NoCapture);
+    fake.fail_next("CaptureWindow", FakeFailure::NoCapture);
     assert_eq!(p.capture_focused(req).await, Err(CaptureError::Hidden));
-    fake.fail_next("CaptureFocused", FakeFailure::NoFocus);
+    fake.fail_next("CaptureWindow", FakeFailure::NoFocus);
     assert_eq!(p.capture_focused(req).await, Err(CaptureError::NoFocus));
-    fake.fail_next("CaptureFocused", FakeFailure::BadArgs);
+    fake.fail_next("CaptureWindow", FakeFailure::BadArgs);
     assert!(matches!(
         p.capture_focused(req).await,
         Err(CaptureError::BadArgs(_))
     ));
-    fake.fail_next("CaptureFocused", FakeFailure::Failed);
+    fake.fail_next("CaptureWindow", FakeFailure::Failed);
     assert!(matches!(
         p.capture_focused(req).await,
         Err(CaptureError::Backend(_))
@@ -627,13 +668,14 @@ async fn out_of_range_requests_never_reach_the_bus() {
             include_cursor: false,
             scale_percent: scale,
             jpeg_quality: quality,
+            window_id: Some(17),
         };
         assert!(
             matches!(p.capture_focused(req).await, Err(CaptureError::BadArgs(_))),
             "{scale}/{quality}"
         );
     }
-    assert_eq!(fake.count("CaptureFocused"), 0);
+    assert_eq!(fake.count("CaptureWindow"), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -673,7 +715,7 @@ async fn refused_pair_means_not_paired() {
         Err(CaptureError::NotPaired)
     );
     assert_eq!(p.pick_window().await, Err(CaptureError::NotPaired));
-    assert_eq!(fake.count("CaptureFocused"), 0);
+    assert_eq!(fake.count("CaptureWindow"), 0);
     // A refusal (Pair returned false) is not retried on demand.
     assert_eq!(fake.count("Pair"), 1);
 }
@@ -718,7 +760,7 @@ async fn fake_introspection_matches_dbus_xml() {
         .unwrap();
     let xml = proxy.introspect().await.unwrap();
     let canonical = interface_members(DBUS_XML, INTERFACE);
-    assert_eq!(canonical.len(), 11);
+    assert_eq!(canonical.len(), 12);
     assert_eq!(interface_members(&xml, INTERFACE), canonical);
 }
 
@@ -892,7 +934,7 @@ async fn on_demand_relink_is_rate_limited_to_once_per_interval() {
     tokio::time::sleep(interval + Duration::from_millis(100)).await;
     assert_eq!(p.capture_focused(req).await, Err(CaptureError::NotPaired));
     assert_eq!(fake.count("Pair"), 3);
-    assert_eq!(fake.count("CaptureFocused"), 0);
+    assert_eq!(fake.count("CaptureWindow"), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

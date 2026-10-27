@@ -163,6 +163,12 @@ mod tests {
             ),
             m(
                 Method,
+                method::CAPTURE_WINDOW,
+                sig::<wire::CaptureWindowArgs<'_>>(),
+                sig::<wire::CaptureWindowReply>(),
+            ),
+            m(
+                Method,
                 method::PICK_WINDOW,
                 sig::<wire::PickArgs<'_>>(),
                 sig::<wire::PickReply>(),
@@ -215,6 +221,8 @@ mod tests {
         // Spot-check the literal signatures too.
         assert_eq!(sig::<wire::CaptureArgs<'_>>(), "sbuu");
         assert_eq!(sig::<wire::CaptureReply>(), "ay");
+        assert_eq!(sig::<wire::CaptureWindowArgs<'_>>(), "stbuu");
+        assert_eq!(sig::<wire::CaptureWindowReply>(), "tay");
     }
 
     #[test]

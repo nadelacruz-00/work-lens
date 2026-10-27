@@ -3,7 +3,7 @@ import {
     captureDecision, validateCaptureArgs, TRAY_STATES, MENU_ACTIONS, OWN_APP_ID, isHidden,
     BUS_NAME, OBJECT_PATH, INTERFACE_NAME, INTERFACE_VERSION, dbusErrorName, capturePlan, statusDecision,
     pickCandidate, PICK_TIMEOUT_SECONDS, scaledSize, cursorOffset, trayModel, DEFAULT_STATUS,
-    pickDecision, addHiddenApp, failureError, hiddenReason, CAPTURE_FAILED,
+    pickDecision, addHiddenApp, failureError, hiddenReason, CAPTURE_FAILED, captureReply,
 } from '../lib/policy.js';
 
 const win = {};
@@ -126,6 +126,49 @@ describe('capturePlan', () => {
         assert.equal(capturePlan({...ok, locked: true}).error, 'NoCapture');
         assert.equal(capturePlan({...ok, wmClass: ''}).error, 'NoCapture');
         assert.equal(capturePlan({...ok, hiddenApps: ['firefox']}).error, 'NoCapture');
+    });
+});
+
+describe('capturePlan with a target window (CaptureWindow)', () => {
+    const ok = {authorized: true, scale: 60, quality: 70, focusWindow: win, focusWindowId: 42,
+        wmClass: 'firefox', hiddenApps: [], locked: false};
+    it('window id 0 means no expectation', () => {
+        assert.deepEqual(capturePlan({...ok, windowId: 0}), {ok: true});
+        assert.deepEqual(capturePlan({...ok, windowId: 0, focusWindowId: 7}), {ok: true});
+    });
+    it('the focused window is the requested one', () => {
+        assert.deepEqual(capturePlan({...ok, windowId: 42}), {ok: true});
+    });
+    it('NoFocus when another window has the focus', () => {
+        const r = capturePlan({...ok, windowId: 41});
+        assert.equal(r.ok, false);
+        assert.equal(r.error, 'NoFocus');
+    });
+    it('NoFocus when the focused window has no id', () => {
+        assert.equal(capturePlan({...ok, windowId: 42, focusWindowId: null}).error, 'NoFocus');
+    });
+    it('NoFocus without a focus window, whatever the id', () => {
+        assert.equal(capturePlan({...ok, windowId: 42, focusWindow: null}).error, 'NoFocus');
+    });
+    it('a mismatch is refused even for a hidden window, still as NoFocus', () => {
+        assert.equal(capturePlan({...ok, windowId: 41, hiddenApps: ['firefox']}).error, 'NoFocus');
+        assert.equal(capturePlan({...ok, windowId: 42, hiddenApps: ['firefox']}).error, 'NoCapture');
+    });
+    it('caller, arguments and lock are checked before the window', () => {
+        assert.equal(capturePlan({...ok, windowId: 41, authorized: false}).error, 'AccessDenied');
+        assert.equal(capturePlan({...ok, windowId: 41, quality: 99}).error, 'BadArgs');
+        assert.equal(capturePlan({...ok, windowId: 41, locked: true}).error, 'NoCapture');
+    });
+    it('BadArgs for a window id that is not a non-negative integer', () => {
+        for (const windowId of [-1, 1.5, NaN, '42'])
+            assert.equal(capturePlan({...ok, windowId}).error, 'BadArgs', String(windowId));
+    });
+});
+
+describe('captureReply', () => {
+    it('carries the captured window id before the bytes', () => {
+        const jpeg = new Uint8Array([0xff, 0xd8]);
+        assert.deepEqual(captureReply(42, jpeg), {ok: true, values: [42, jpeg]});
     });
 });
 
@@ -257,13 +300,14 @@ describe('failureError', () => {
     it('handler exceptions fail closed per method', () => {
         // A capture or pick that broke is Failed, never a policy refusal.
         assert.equal(failureError('CaptureFocused', 'handler'), 'Failed');
+        assert.equal(failureError('CaptureWindow', 'handler'), 'Failed');
         assert.equal(failureError('PickWindow', 'handler'), 'Failed');
         assert.equal(failureError('Pair', 'handler'), 'AccessDenied');
         assert.equal(failureError('SetStatus', 'handler'), 'BadArgs');
         assert.equal(failureError('GetInfo', 'handler'), 'BadArgs');
     });
     it('reply packing failures are BadArgs for every method', () => {
-        for (const m of ['Pair', 'GetInfo', 'CaptureFocused', 'PickWindow', 'SetStatus'])
+        for (const m of ['Pair', 'GetInfo', 'CaptureFocused', 'CaptureWindow', 'PickWindow', 'SetStatus'])
             assert.equal(failureError(m, 'reply'), 'BadArgs');
     });
     it('unknown methods fail closed', () => {

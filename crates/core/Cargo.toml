@@ -7,7 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+aes-gcm.workspace = true
 chrono = { version = "0.4.45", default-features = false, features = ["std", "clock", "serde"] }
+getrandom.workspace = true
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
 regex = "1.13.1"
 reqwest = { version = "0.12.28", default-features = false, features = ["json", "rustls-tls"] }
@@ -17,10 +19,14 @@ serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
-tokio = { version = "1", features = ["time"], optional = true }
+tokio = { version = "1", features = ["time", "sync", "rt", "macros"], optional = true }
 tracing = "0.1.44"
+zeroize.workspace = true
 
 [dev-dependencies]
+# Self dev-dependency: `cargo test -p worklens-core` builds core with its
+# `tokio` and `test-util` features, so the capture policy tests always run.
+worklens-core = { path = ".", features = ["tokio", "test-util"] }
 insta = { version = "1.49.0", features = ["json", "yaml"] }
 tempfile.workspace = true
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread"] }

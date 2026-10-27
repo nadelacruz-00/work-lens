@@ -37,7 +37,10 @@ pub trait Platform: Send + Sync {
     /// Single consumer: the first call returns the stream; every later call
     /// returns a stream that ends immediately.
     fn events(&self) -> BoxStream<'static, PlatformEvent>;
-    /// Captures the focused window.
+    /// Captures the focused window. With [`CaptureRequest::window_id`] set,
+    /// only that window: a backend that knows window ids answers
+    /// [`CaptureError::NoFocus`] when another window has the focus, and
+    /// reports the window it captured in [`CapturedFrame::window_id`].
     fn capture_focused<'a>(
         &'a self,
         req: CaptureRequest,

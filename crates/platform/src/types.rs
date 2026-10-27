@@ -98,6 +98,11 @@ pub struct CaptureRequest {
     pub include_cursor: bool,
     pub scale_percent: u32,
     pub jpeg_quality: u32,
+    /// The window the caller expects to be focused (the one its gate
+    /// approved, from [`FocusEvent::window_id`]). When set, a backend that
+    /// knows window ids captures nothing unless that window has the focus
+    /// ([`CaptureError::NoFocus`]). `None` captures whatever is focused.
+    pub window_id: Option<u64>,
 }
 
 impl CaptureRequest {
@@ -124,7 +129,13 @@ impl CaptureRequest {
             include_cursor,
             scale_percent,
             jpeg_quality,
+            window_id: None,
         })
+    }
+
+    /// The same request, bound to `window_id` (see [`Self::window_id`]).
+    pub fn for_window(self, window_id: Option<u64>) -> Self {
+        Self { window_id, ..self }
     }
 }
 
@@ -134,6 +145,7 @@ impl Default for CaptureRequest {
             include_cursor: false,
             scale_percent: 60,
             jpeg_quality: 70,
+            window_id: None,
         }
     }
 }
@@ -145,6 +157,10 @@ pub struct CapturedFrame {
     /// Milliseconds since the Unix epoch at which the capture was requested
     /// (just before the call to the backend), not when the reply arrived.
     pub captured_at_ms: i64,
+    /// The window actually captured, when the backend reports it (`None`
+    /// otherwise). A caller that asked for a window drops a frame whose id
+    /// is not that window.
+    pub window_id: Option<u64>,
 }
 
 /// What the tray should show.
@@ -193,8 +209,30 @@ mod tests {
     fn default_request() {
         let d = CaptureRequest::default();
         assert_eq!(
-            (d.include_cursor, d.scale_percent, d.jpeg_quality),
-            (false, 60, 70)
+            (
+                d.include_cursor,
+                d.scale_percent,
+                d.jpeg_quality,
+                d.window_id
+            ),
+            (false, 60, 70, None)
         );
+    }
+
+    #[test]
+    fn a_request_can_be_bound_to_a_window() {
+        let r = req(50, 80).unwrap();
+        assert_eq!(r.window_id, None);
+        let bound = r.for_window(Some(42));
+        assert_eq!(bound.window_id, Some(42));
+        assert_eq!(
+            (
+                bound.include_cursor,
+                bound.scale_percent,
+                bound.jpeg_quality
+            ),
+            (false, 50, 80)
+        );
+        assert_eq!(bound.for_window(None), r);
     }
 }

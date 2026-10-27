@@ -14,6 +14,15 @@
       <arg type="u" direction="in" name="jpeg_quality"/>
       <arg type="ay" direction="out" name="jpeg"/>
     </method>
+    <method name="CaptureWindow">
+      <arg type="s" direction="in" name="token"/>
+      <arg type="t" direction="in" name="window_id"/>
+      <arg type="b" direction="in" name="include_cursor"/>
+      <arg type="u" direction="in" name="scale_percent"/>
+      <arg type="u" direction="in" name="jpeg_quality"/>
+      <arg type="t" direction="out" name="captured_window_id"/>
+      <arg type="ay" direction="out" name="jpeg"/>
+    </method>
     <method name="PickWindow">
       <arg type="s" direction="in" name="token"/>
       <arg type="s" direction="out" name="wm_class"/>

@@ -465,6 +465,9 @@ pub async fn run_loop(
     let mut periodic = tokio::time::interval_at(start + cfg.interval, cfg.interval);
     periodic.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut pending: Option<Instant> = None;
+    // The window the last focus event named: each capture asks for it, so a
+    // window focused since (event not yet seen) is refused, not captured.
+    let mut target: Option<u64> = None;
     let mut attempts = 0u64;
     let mut write_failures = 0u32;
     loop {
@@ -491,7 +494,10 @@ pub async fn run_loop(
                     println!("{}", event_line(e));
                 }
                 match event {
-                    Some(PlatformEvent::Focus(_)) => pending = Some(Instant::now() + cfg.focus_delay),
+                    Some(PlatformEvent::Focus(f)) => {
+                        target = f.window_id;
+                        pending = Some(Instant::now() + cfg.focus_delay);
+                    }
                     Some(PlatformEvent::ExtensionGone) => {
                         stats.gone += 1;
                         pending = None;
@@ -511,7 +517,10 @@ pub async fn run_loop(
             continue;
         }
         let began = std::time::Instant::now();
-        match platform.capture_focused(cfg.request).await {
+        match platform
+            .capture_focused(cfg.request.for_window(target))
+            .await
+        {
             Ok(frame) => {
                 let ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
                 attempts += 1;

@@ -73,22 +73,41 @@ export function validateCaptureArgs(scale, quality) {
 }
 
 /**
- * Full CaptureFocused gate, in order: caller, arguments, focus/hidden/lock.
+ * Full CaptureFocused / CaptureWindow gate, in order: caller, arguments,
+ * lock, focus, the requested window, hidden. `windowId` is the window the
+ * app's gate approved (CaptureWindow; 0 or absent = no expectation, as for
+ * CaptureFocused): when it is not the focused window (`focusWindowId`) the
+ * capture is refused as NoFocus, so a frame of a window the app never
+ * approved is never taken.
  *
  * @returns {{ok: true}|{ok: false, error: string, message: string}}
  */
-export function capturePlan({authorized, scale, quality, focusWindow, wmClass, hiddenApps, locked}) {
+export function capturePlan({
+    authorized, scale, quality, focusWindow, wmClass, hiddenApps, locked, windowId = 0, focusWindowId = null,
+}) {
     if (!authorized)
         return {ok: false, error: 'AccessDenied', message: 'caller is not paired'};
     const bad = validateCaptureArgs(scale, quality);
     if (bad !== null)
         return {ok: false, error: 'BadArgs', message: bad};
+    if (!Number.isInteger(windowId) || windowId < 0)
+        return {ok: false, error: 'BadArgs', message: 'window_id must be a non-negative integer'};
+    const refused = {ok: false, error: 'NoCapture', message: 'focused window may not be captured'};
+    if (locked)
+        return refused;
     const decision = captureDecision({focusWindow, wmClass, hiddenApps, locked});
     if (decision === 'NoFocus')
         return {ok: false, error: 'NoFocus', message: 'no focused window'};
+    if (windowId !== 0 && focusWindowId !== windowId)
+        return {ok: false, error: 'NoFocus', message: 'the requested window is not focused'};
     if (decision === 'NoCapture')
-        return {ok: false, error: 'NoCapture', message: 'focused window may not be captured'};
+        return refused;
     return {ok: true};
+}
+
+/** CaptureWindow's reply: the captured window's id, then the JPEG bytes. */
+export function captureReply(windowId, jpeg) {
+    return {ok: true, values: [windowId, jpeg]};
 }
 
 /** SetStatus gate. @returns {{ok: true}|{ok: false, error: string, message: string}} */
@@ -176,6 +195,7 @@ export const CAPTURE_FAILED = Object.freeze({ok: false, error: 'Failed', message
 
 const HANDLER_FAILURE = {
     CaptureFocused: 'Failed',
+    CaptureWindow: 'Failed',
     PickWindow: 'Failed',
     Pair: 'AccessDenied',
     SetStatus: 'BadArgs',
@@ -187,13 +207,15 @@ const HANDLER_FAILURE = {
  * (the handler threw) or 'reply' (its result could not be packed).
  *
  * Error names (org.gnome.Shell.Extensions.WorkLens.Error.*):
- * - NoFocus: nothing is focused.
+ * - NoFocus: nothing is focused, or (CaptureWindow) the focused window is
+ *   not the one requested.
  * - NoCapture: policy refusal (hidden or own app, no class, locked).
  * - AccessDenied: the caller is not the paired one (checked first).
  * - BadArgs: invalid arguments, or a reply that could not be packed.
  * - Timeout: PickWindow ended without a pick.
- * - Failed: capture, encode or GNOME API failure in CaptureFocused or
- *   PickWindow (the handler threw); the app treats it as a backend error.
+ * - Failed: capture, encode or GNOME API failure in CaptureFocused,
+ *   CaptureWindow or PickWindow (the handler threw); the app treats it as a
+ *   backend error.
  */
 export function failureError(method, phase) {
     if (phase === 'reply')
