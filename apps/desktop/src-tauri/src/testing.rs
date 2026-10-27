@@ -134,6 +134,7 @@ pub struct FakePlatform {
     relinks: AtomicUsize,
     picks: Mutex<VecDeque<Result<String, CaptureError>>>,
     tray_hangs: AtomicBool,
+    tray_refuses: AtomicBool,
 }
 
 impl Default for FakePlatform {
@@ -163,6 +164,7 @@ impl FakePlatform {
             relinks: AtomicUsize::new(0),
             picks: Mutex::default(),
             tray_hangs: AtomicBool::new(false),
+            tray_refuses: AtomicBool::new(false),
         }
     }
 
@@ -197,6 +199,11 @@ impl FakePlatform {
     /// gnome-shell).
     pub fn set_tray_hangs(&self, hangs: bool) {
         self.tray_hangs.store(hangs, Ordering::SeqCst);
+    }
+    /// While true, `set_tray` records the state and reports it not
+    /// delivered (the extension gone or unpaired).
+    pub fn set_tray_refuses(&self, refuses: bool) {
+        self.tray_refuses.store(refuses, Ordering::SeqCst);
     }
     pub fn relink_count(&self) -> usize {
         self.relinks.load(Ordering::SeqCst)
@@ -247,13 +254,15 @@ impl Platform for FakePlatform {
     fn capabilities(&self) -> Capabilities {
         *lock(&self.caps)
     }
-    fn set_tray<'a>(&'a self, state: &'a TrayState) -> BoxFuture<'a, ()> {
+    fn set_tray<'a>(&'a self, state: &'a TrayState) -> BoxFuture<'a, bool> {
         lock(&self.tray_states).push(state.clone());
         let hangs = self.tray_hangs.load(Ordering::SeqCst);
+        let delivered = !self.tray_refuses.load(Ordering::SeqCst);
         Box::pin(async move {
             if hangs {
                 std::future::pending::<()>().await;
             }
+            delivered
         })
     }
     fn tray_actions(&self) -> BoxStream<'static, TrayAction> {

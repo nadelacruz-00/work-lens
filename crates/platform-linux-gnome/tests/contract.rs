@@ -455,7 +455,10 @@ async fn squatter_never_receives_pair() {
         Err(CaptureError::ExtensionGone)
     );
     assert_eq!(p.pick_window().await, Err(CaptureError::ExtensionGone));
-    p.set_tray(&TrayState::Idle).await;
+    assert!(
+        !p.set_tray(&TrayState::Idle).await,
+        "never reaches a squatter"
+    );
     assert_eq!(squatter.count("Pair"), 0);
     assert!(squatter.calls().is_empty(), "{:?}", squatter.calls());
 }
@@ -686,15 +689,18 @@ async fn set_tray_calls_set_status() {
     let fake = env.fake().await;
     let p = env.connect().await;
 
-    p.set_tray(&TrayState::Recording {
-        label: "Coding".into(),
-    })
-    .await;
+    assert!(
+        p.set_tray(&TrayState::Recording {
+            label: "Coding".into(),
+        })
+        .await,
+        "delivered"
+    );
     assert_eq!(
         fake.last_status(),
         Some(("recording".to_owned(), "Coding".to_owned()))
     );
-    p.set_tray(&TrayState::Degraded).await;
+    assert!(p.set_tray(&TrayState::Degraded).await);
     assert_eq!(
         fake.last_status(),
         Some(("degraded".to_owned(), String::new()))
@@ -718,6 +724,11 @@ async fn refused_pair_means_not_paired() {
     );
     assert_eq!(p.pick_window().await, Err(CaptureError::NotPaired));
     assert_eq!(fake.count("CaptureWindow"), 0);
+    assert!(
+        !p.set_tray(&TrayState::Idle).await,
+        "not delivered while unpaired: the poll pushes it again"
+    );
+    assert_eq!(fake.last_status(), None);
     // A refusal (Pair returned false) is not retried on demand.
     assert_eq!(fake.count("Pair"), 1);
 }

@@ -53,8 +53,10 @@ pub trait Platform: Send + Sync {
     fn keystore(&self) -> &dyn Keystore;
     /// What this backend can do.
     fn capabilities(&self) -> Capabilities;
-    /// Updates the tray.
-    fn set_tray<'a>(&'a self, state: &'a TrayState) -> BoxFuture<'a, ()>;
+    /// Updates the tray; whether the tray host took the state. `false` (no
+    /// tray, the extension gone, unpaired or failing) means the tray still
+    /// shows something else, so the caller pushes it again later.
+    fn set_tray<'a>(&'a self, state: &'a TrayState) -> BoxFuture<'a, bool>;
     /// Actions the user picked from the tray.
     ///
     /// Single consumer: the first call returns the stream; every later call

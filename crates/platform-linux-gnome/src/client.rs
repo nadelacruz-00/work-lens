@@ -1079,7 +1079,7 @@ impl Platform for GnomePlatform {
         }
     }
 
-    fn set_tray<'a>(&'a self, state: &'a TrayState) -> BoxFuture<'a, ()> {
+    fn set_tray<'a>(&'a self, state: &'a TrayState) -> BoxFuture<'a, bool> {
         Box::pin(async move {
             let shared = &self.shared;
             let (status, label) = protocol::tray_status(state);
@@ -1092,13 +1092,19 @@ impl Platform for GnomePlatform {
                 })
                 .await;
             match result {
-                Ok(()) => {}
+                Ok(()) => true,
                 Err(
                     e @ (CaptureError::ExtensionGone
                     | CaptureError::ExtensionTooOld { .. }
                     | CaptureError::NotPaired),
-                ) => tracing::debug!("tray not updated: {e}"),
-                Err(e) => tracing::warn!("SetStatus failed: {e}"),
+                ) => {
+                    tracing::debug!("tray not updated: {e}");
+                    false
+                }
+                Err(e) => {
+                    tracing::warn!("SetStatus failed: {e}");
+                    false
+                }
             }
         })
     }

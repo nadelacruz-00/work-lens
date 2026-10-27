@@ -55,8 +55,8 @@ impl Platform for NullPlatform {
         Capabilities::default()
     }
 
-    fn set_tray<'a>(&'a self, _state: &'a TrayState) -> BoxFuture<'a, ()> {
-        Box::pin(async {})
+    fn set_tray<'a>(&'a self, _state: &'a TrayState) -> BoxFuture<'a, bool> {
+        Box::pin(async { false })
     }
 
     fn tray_actions(&self) -> BoxStream<'static, TrayAction> {
@@ -110,8 +110,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn set_tray_is_a_noop_and_keystore_unavailable() {
-        NullPlatform.set_tray(&TrayState::Degraded).await;
+    async fn set_tray_is_never_delivered_and_keystore_unavailable() {
+        assert!(
+            !NullPlatform.set_tray(&TrayState::Degraded).await,
+            "no tray: never delivered"
+        );
         let err = NullPlatform
             .keystore()
             .get(SecretItem::FrameKey)
