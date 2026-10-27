@@ -6,7 +6,8 @@ import tailwindcss from "@tailwindcss/vite";
 export default defineConfig({
   plugins: [react(), tailwindcss()],
   clearScreen: false,
-  server: { port: 1420, strictPort: true },
+  // states.test.tsx reads ../../docs/design-states.md (?raw), which sits outside the app root.
+  server: { port: 1420, strictPort: true, fs: { allow: [".", "../../docs"] } },
   envPrefix: ["VITE_", "TAURI_ENV_"],
   build: { target: "safari16", outDir: "dist" },
   test: {

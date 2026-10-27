@@ -1,3 +1,4 @@
+import { EmptyState } from "../components/EmptyState";
 import { useState } from "react";
 import { PillButton } from "../components/primitives/PillButton";
 import { copy } from "../copy";
@@ -46,7 +47,7 @@ export function HiddenApps({ apps, onChanged }: { apps: HiddenAppView[] | null; 
   return (
     <div className="flex min-w-0 flex-col gap-3">
       {apps.length === 0 ? (
-        <p className="text-sm text-muted">{h.empty}</p>
+        <EmptyState variant="line" headline={h.empty} />
       ) : (
         <ul className="flex min-w-0 flex-col divide-y divide-hairline">
           {apps.map((app) => (

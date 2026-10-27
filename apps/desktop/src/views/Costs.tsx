@@ -1,3 +1,4 @@
+import { EmptyState } from "../components/EmptyState";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Segmented } from "../components/primitives/Segmented";
 import { PillButton } from "../components/primitives/PillButton";
@@ -119,7 +120,7 @@ export function Costs() {
         <div className="flex min-w-0 flex-col gap-4">
           <Segmented label={c.range.label} options={OPTIONS} value={range} onChange={setRange} />
           <BarChart bars={bars} range={range} />
-          {firstRun ? <p className="text-sm text-muted">{c.firstRun}</p> : <CostTable rows={view.rows} />}
+          {firstRun ? <EmptyState variant="line" headline={c.firstRun} /> : <CostTable rows={view.rows} />}
         </div>
       </SurfaceCard>
       <SurfaceCard>

@@ -1,3 +1,4 @@
+import { EmptyState } from "../components/EmptyState";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { CapacityRing } from "../calendar/CapacityRing";
 import { MonthGrid } from "../calendar/MonthGrid";
@@ -157,7 +158,7 @@ export function Calendar() {
       <h1 className="sr-only">{copy.shell.views.calendar}</h1>
       <div className="flex flex-wrap items-center gap-6">
         <CapacityRing minutes={view.weekMinutes} capacityHours={view.capacityHours} />
-        {untracked ? <p className="text-sm text-muted">{c.firstWeek}</p> : null}
+        {untracked ? <EmptyState variant="line" headline={c.firstWeek} /> : null}
       </div>
       <SurfaceCard>
         <div className="flex min-w-0 flex-col gap-4">

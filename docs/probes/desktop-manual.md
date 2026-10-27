@@ -2,10 +2,11 @@ chrome_wayland=pending chrome_xwayland=pending double_click_maximise=pending edg
 close_routing=pending no_tray_modal=pending exit_paths=pending tray=pending own_wm_class=pending second_launch=pending hidden_window_returns=pending
 startup=pending dialogs=pending modal_focus=pending layout=pending screenshots=pending suspend_wake=pending suspend_timed_pause=pending lock_unlock=pending
 reduced_motion=pending idle_cpu_pct=pending orca=pending inspector_release=pending browser_latency=pending extension_reenable=pending openrouter_link=pending crash_lost_frames=pending
+s6b_reinstall=pending s6b_orca=pending s6b_zen_step4=pending s6b_picker=pending s6b_picker_extension_off=pending s6b_unhide=pending s6b_hidden_restart=pending s6b_helper_install=pending s6b_helper_status=pending s6b_copy_html=pending s6b_copy_plain=pending s6b_copy_fallback=pending s6b_export=pending s6b_calendar_today=pending s6b_cap_lower=pending s6b_cap_raise=pending s6b_screenshots=pending
 
 # Desktop shell manual checklist
 
-Lines 1 to 4 of this file are the results of the checks below. Each one needs a real GNOME session, a screen, the WorkLens GNOME Shell extension and a browser, so none of it runs in the test suite (the tests cover the same logic against fakes). Replace each `pending` with `pass`, `fail` or a value, and put notes under [Results](#results).
+Lines 1 to 5 of this file are the results of the checks below. Each one needs a real GNOME session, a screen, the WorkLens GNOME Shell extension and a browser, so none of it runs in the test suite (the tests cover the same logic against fakes). Replace each `pending` with `pass`, `fail` or a value, and put notes under [Results](#results).
 
 Related probes, run in the same session:
 
@@ -249,9 +250,47 @@ The last command prints today's last rows, one `HH:MM–HH:MM  app  title` line 
 
    Start a recording, work in the editor for 3 minutes, note the time, then run `kill -9 "$(pgrep -n -x worklens-desktop)"`. Start `target/release/worklens-desktop` again. The status bar reads "Frames from HH:MM–HH:MM were lost; your events were kept", the range ending about when you killed it. Its "Dismiss" button clears it. Record `crash_lost_frames=`.
 
+## 12. Desktop views (S6b)
+
+These are the S6b promises the tests check only against fakes: the real sidecar, the real clipboard, the GTK file chooser, the GNOME extension's hidden-apps list and a screen reader. Use your normal data directory, a work profile in a supported browser and a recording of real work. Record each result on line 5 at the top.
+
+To read the timeline for step 12, use the `worklens day` command from [section 11](#11-sleep-lock-extension-restart-and-crash-in-a-real-session) (the same `db`, `tz` and `off` variables).
+
+**Delayed commands.** The same convention as section 11 applies: any step that runs a command and then checks that work time carries on *without* you switching windows starts the command with `sleep 10;` and you click into the editor straight away, because clicking into the editor from the terminal is itself a window switch.
+
+1. **Reinstall the extension zip (interface 2) and log out and in.** Run `extensions/gnome-shell/pack.sh`, install the zip it prints (gnome-capture.md, step 1), then log out and back in; GNOME Wayland loads new extensions only at login. Start the release app and open Privacy: the hidden apps list is there (not "Needs the WorkLens GNOME extension.") and changing Settings, Capture, "Idle after" takes effect live (the extension reports the new threshold without a restart). Do this before the other steps in this section. Record `s6b_reinstall=`.
+2. **Orca on the Live Workspace.** Start Orca (Super+Alt+S) and open Live Workspace.
+   - Status bar: with the extension disabled (`gnome-extensions disable worklens@nadelacruz-00.github.io`), Orca reads "Extension not running" without the focus moving; enable it and the bar clears.
+   - Evidence line: while recording, switch between a visible window, a hidden app and a browser window without a work profile. Orca reads the new "Last capture HH:MM · app" or "Hidden · reason" line each time, without interrupting what it is reading.
+   - Batch progress: record two minutes, press Stop & Summarize. Orca reads "Summarising · batch N of M" as the count changes.
+   - Feed: arrow through the activity list. A run of hidden windows is read as "N hidden windows, <app>", not as separate rows.
+   - Press Tab through the page: the order is the header, the navigation, the session card, the offline task card, the feed, then the studio rail (reviewing mode: the studio, the session card, the timeline strip). Every control shows the accent focus ring.
+   Stop Orca with Super+Alt+S. Record `s6b_orca=`.
+3. **Zen work profile.** In Zen, open the WorkLens extension's options, name the profile and tick "This is my work profile". Within one 5 s poll, step 4 of the first-run checklist ("Name your work profile in Zen") turns green without you doing anything in WorkLens, and the pairing row appears under step 5. Record `s6b_zen_step4=`.
+4. **The window picker.** In Privacy, press "Choose window to hide" and pick a window (for example the terminal).
+   - While the picker is up, the status bar reads "Pick a window on screen…".
+   - On return, a toast reads "<app> hidden" and the app is in the Hidden apps list; new windows of that app show as "Hidden app" rows in the feed (and its events stay out of the next report).
+   - Record `s6b_picker=`.
+5. **The picker with the extension disabled mid-pick.** Press "Choose window to hide", and while the picker is up run this in a terminal and click into the picker window at once (see Delayed commands):
+
+   ```
+   sleep 10; gnome-extensions disable worklens@nadelacruz-00.github.io
+   ```
+
+   Expect an error toast or inline error, and no "<app> hidden" toast. Enable the extension again afterwards. Record `s6b_picker_extension_off=`.
+6. **Unhide reaches the extension.** Press Unhide on the app from step 4. It leaves the list, and `gsettings --schemadir ~/.local/share/gnome-shell/extensions/worklens@nadelacruz-00.github.io/schemas get org.gnome.shell.extensions.worklens hidden-apps` no longer lists it (it listed it after step 4). Windows of that app are recorded again. Record `s6b_unhide=`.
+7. **Restart with a hidden browser.** Hide a browser in the picker (Zen, for example). Quit WorkLens, start it again and, before the extension has reconnected (do it within a few seconds, or start it with the extension disabled and enable it after), switch to a Zen tab with a distinctive title. After the extension reconnects, read the timeline (`worklens day`): that tab's title does not appear in any row, and the feed shows it as a "Hidden app" row. Record `s6b_hidden_restart=`.
+8. **Install helper from Privacy and from Settings.** With the browser helper not installed (remove `~/.local/bin/worklens` and the browsers' `NativeMessagingHosts/*worklens*` manifests yourself first, or use a second user), press "Install helper" in Privacy: the strip changes to "Helper connected · <browser>" once the browser extension connects, and in a terminal `worklens browser-helper status --json` lists the browsers as installed. Repeat from Settings, Browser helper, on a browser reported as outdated ("Reinstall (helper outdated)"). Record `s6b_helper_install=` and `s6b_helper_status=`.
+9. **Copy for Email into a mail client.** With a draft showing, press "Copy for Email" and paste into a mail client's compose window: headings and bullets keep their formatting (HTML). Paste into a plain-text editor: the text keeps the headings and dashes. The toast reads "Copied · saved as today's final" and the draft header shows "Finalized HH:MM · Unmark". Run this once on a Wayland session **with** a clipboard manager running and once **without** one. Record `s6b_copy_html=` and `s6b_copy_plain=`.
+10. **Copy with no clipboard manager.** With no clipboard manager on a Wayland session (stop it, or use a clean session), press "Copy for Email": the "Couldn't reach the clipboard; copy from here" panel shows the report text selected, the draft is not marked final, and "Mark as sent" still works. Record `s6b_copy_fallback=`.
+11. **Export Markdown through the GTK file chooser.** Press "Export Markdown": the GTK save dialog opens named `worklens-<day>.md`. Type a name without an extension: the saved file gets `.md` appended. Choose an existing file: the dialog asks before overwriting. After saving, the toast reads "Exported · saved as today's final". Record `s6b_export=`.
+12. **Calendar today against `worklens day`.** Start a recording and work for 10 minutes. Open Calendar: today's column counts the running session (its open work block grows), and today's tracked hours match the sum of `worklens day` rows for today (read the timeline, section 11) to within a minute. Record `s6b_calendar_today=`.
+13. **Spending cap.** In Costs, note this month's spend, and lower the cap below it (for example to $0.01) and press Save. While recording, capture pauses and the status bar reads "Spending cap reached · recording paused" with "Raise cap"; the evidence line reads "Capture paused · spending cap reached". Raise the cap above the spend: the bar clears and capture resumes. A capture pause for another reason (for example pause the session, or a locked keystore) is untouched by either change. Record `s6b_cap_lower=` and `s6b_cap_raise=`.
+14. **Screenshots.** Take one window screenshot of each screen (Live Workspace in recording and reviewing mode, Privacy, Costs, Calendar, Settings) at 1440 and at 1024 px wide (Alt+Print Screen), with no private content visible, and attach them to the S6b pull request. Record `s6b_screenshots=`.
+
 ## Results
 
-Fill in lines 1 to 4 at the top, then copy this table and the environment block into your notes (or below), one row per check. Result is `pass`, `fail` or `n/a`.
+Fill in lines 1 to 5 at the top, then copy this table and the environment block into your notes (or below), one row per check. Result is `pass`, `fail` or `n/a`.
 
 ```
 date:
@@ -311,4 +350,17 @@ WorkLens commit (git rev-parse --short HEAD):
 | 11 | Extension enable: panel icon recording (and paused) again, not idle |  | n/a |  |
 | 11 | "Open OpenRouter" opens the credits page |  | n/a |  |
 | 11 | kill -9 then relaunch: "Frames from HH:MM–HH:MM were lost" |  | n/a |  |
-| 5 | Reinstall the extension zip (`extensions/gnome-shell/pack.sh`), log out and in; the Privacy view lists hidden apps and the idle threshold changes take effect live |  | n/a |  |
+| 12 | Reinstall the extension zip (interface 2) and log out and in; Privacy lists hidden apps and idle threshold changes apply live |  | n/a |  |
+| 12 | Orca: status bar, evidence line, batch progress, folded hidden rows, tab order |  | n/a |  |
+| 12 | Zen work profile named: checklist step 4 green within one 5 s poll |  | n/a |  |
+| 12 | Picker: status bar while picking, "<app> hidden" toast, row hidden from now on |  | n/a |  |
+| 12 | Extension disabled mid-pick: error, no "hidden" toast |  | n/a |  |
+| 12 | Unhide reaches the extension's GSettings |  | n/a |  |
+| 12 | Restart with a hidden browser before the extension reconnects: its tab titles stay out |  | n/a |  |
+| 12 | Install helper from Privacy and from Settings; `worklens browser-helper status --json` |  | n/a |  |
+| 12 | Copy for Email: HTML in a mail client, text in a plain editor, with and without a clipboard manager |  | n/a |  |
+| 12 | Copy with no clipboard manager: fallback panel, not finalized, Mark as sent works |  | n/a |  |
+| 12 | Export Markdown: GTK dialog, extension appended, overwrite prompt |  | n/a |  |
+| 12 | Calendar today during a recording matches `worklens day` |  | n/a |  |
+| 12 | Spending cap lowered below spend pauses capture; raised resumes; other pauses untouched |  | n/a |  |
+| 12 | One screenshot per screen at 1440 and 1024 px for the S6b PR |  | n/a |  |

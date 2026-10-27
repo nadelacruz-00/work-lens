@@ -1,3 +1,4 @@
+import { EmptyState } from "../components/EmptyState";
 import { useId, useState } from "react";
 import { copy } from "../copy";
 import { fill } from "../format";
@@ -64,7 +65,7 @@ export function PairingList({
 
   const { pending, approved, ignored } = pairing;
   if (pending.length === 0 && approved.length === 0 && ignored.length === 0) {
-    return <p className="text-sm text-muted">{p.empty}</p>;
+    return <EmptyState variant="line" headline={p.empty} />;
   }
 
   return (

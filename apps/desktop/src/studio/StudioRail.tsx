@@ -1,3 +1,4 @@
+import { EmptyState } from "../components/EmptyState";
 import { useEffect, useState } from "react";
 import { PillButton } from "../components/primitives/PillButton";
 import { copy } from "../copy";
@@ -85,24 +86,28 @@ export function StudioRail({
         <>
           {/* No draft to show a run on: the summary event moves the workspace on. */}
           <FailedSummaryNotice summary={summary} onRetried={() => undefined} />
-          <h2 className="font-serif text-xl font-semibold text-text">{r.emptyTitle}</h2>
-          <p className="text-sm text-text">{r.emptyBody}</p>
-          <div className="flex flex-wrap gap-2">
-            <PillButton variant="primary" disabled={busy || !session || session.degraded} onClick={() => run(startSession)}>
-              {copy.live.session.start}
-            </PillButton>
-            <PillButton variant="secondary" onClick={onAddTask}>
-              {r.addTask}
-            </PillButton>
-          </div>
-          {yesterday && (
-            <p className="font-mono text-sm text-muted">
-              {fill(yesterday.projects === 1 ? r.yesterdayOne : r.yesterday, {
-                time: hhmm(yesterday.finalizedAtMs),
-                n: yesterday.projects,
-              })}
-            </p>
-          )}
+          <EmptyState
+            headline={r.emptyTitle}
+            body={r.emptyBody}
+            actions={
+              <>
+                <PillButton variant="primary" disabled={busy || !session || session.degraded} onClick={() => run(startSession)}>
+                  {copy.live.session.start}
+                </PillButton>
+                <PillButton variant="secondary" onClick={onAddTask}>
+                  {r.addTask}
+                </PillButton>
+              </>
+            }
+            mono={
+              yesterday
+                ? fill(yesterday.projects === 1 ? r.yesterdayOne : r.yesterday, {
+                    time: hhmm(yesterday.finalizedAtMs),
+                    n: yesterday.projects,
+                  })
+                : undefined
+            }
+          />
         </>
       )}
     </aside>

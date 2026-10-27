@@ -1,3 +1,4 @@
+import { EmptyState } from "../components/EmptyState";
 import { useId, useState } from "react";
 import { CircularCheckbox } from "../components/primitives/CircularCheckbox";
 import { PillButton } from "../components/primitives/PillButton";
@@ -97,7 +98,7 @@ export function RulesEditor({
   return (
     <div className="flex min-w-0 flex-col gap-4">
       {rules.length === 0 ? (
-        <p className="text-sm text-muted">{r.empty}</p>
+        <EmptyState variant="line" headline={r.empty} />
       ) : (
         <ul className="flex min-w-0 flex-col divide-y divide-hairline">
           {rules.map((rule) => (

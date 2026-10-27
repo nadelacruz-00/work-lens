@@ -1,3 +1,4 @@
+import { EmptyState } from "../components/EmptyState";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { PillButton } from "../components/primitives/PillButton";
 import { copy } from "../copy";
@@ -108,7 +109,7 @@ export function Feed({
             ))}
           </ul>
         ) : (
-          page && <p className="text-sm text-muted">{copy.feed.empty}</p>
+          page && <EmptyState variant="line" headline={copy.feed.empty} />
         ))}
       {showList && (
         <div className="flex gap-3">
