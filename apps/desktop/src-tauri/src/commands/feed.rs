@@ -1,14 +1,13 @@
 //! Feed commands: the day's activity rows, the header's evidence line and
 //! the failed-batch notice.
 
-use worklens_core::capture::frames::RetryScope;
 use worklens_core::reports::evidence::{self, Evidence};
 use worklens_core::reports::feed::{self, FEED_PAGE, FeedKind, FeedRow};
 
 use crate::core::AppCore;
 use crate::error::CommandError;
 use crate::notices::map::sync_frames_waiting;
-use crate::ui::{EvidenceView, FailedBatchView, FeedPageView, FeedRowView};
+use crate::ui::{EvidenceView, FailedBatchView, FeedCursor, FeedPageView, FeedRowView};
 
 fn kind_id(kind: FeedKind) -> &'static str {
     match kind {
@@ -40,20 +39,31 @@ fn row_view(r: FeedRow) -> FeedRowView {
     }
 }
 
-/// One page (200 rows) of today's feed, newest first; `before_ms` asks for
-/// the page of rows older than that start time.
+/// One page (200 rows) of today's feed, newest first. `before_ms` and
+/// `before_id` are the previous page's `cursor`.
 pub async fn get_feed(
     core: &AppCore,
     before_ms: Option<i64>,
+    before_id: Option<i64>,
 ) -> Result<FeedPageView, CommandError> {
     let day = core.zone.today(core.clock.now_ms());
+    let before = before_ms.map(|ms| (ms, before_id.unwrap_or(i64::MAX)));
     let page = core
         .session
-        .with_store(|s| feed::feed(s, &day, before_ms, FEED_PAGE))
+        .with_store(|s| feed::feed(s, &day, before, FEED_PAGE))
         .await?;
+    let cursor = page
+        .rows
+        .last()
+        .filter(|_| page.has_earlier)
+        .map(|r| FeedCursor {
+            before_ms: r.sort_ms,
+            before_id: r.event_id,
+        });
     Ok(FeedPageView {
         rows: page.rows.into_iter().map(row_view).collect(),
         has_earlier: page.has_earlier,
+        cursor,
     })
 }
 
@@ -102,17 +112,38 @@ pub async fn get_failed_batches(core: &AppCore) -> Result<Vec<FailedBatchView>, 
         .collect())
 }
 
-/// "Use fallback model": the next send tries the first fallback model, and
-/// the failed and permanently failed batches are sent again. Returns the
-/// batches sent.
-pub async fn retry_with_fallback(core: &AppCore) -> Result<usize, CommandError> {
-    core.sender.use_fallback_once();
-    let sent = core
-        .session
-        .retry_spilled(RetryScope::FailedAndPermanent)
-        .await?;
+/// Retry on one "Batch N" notice: that batch's spilled frames are sent
+/// again. Returns the batches sent (0 or 1).
+pub async fn retry_batch(core: &AppCore, batch_id: i64) -> Result<usize, CommandError> {
+    let sent = core.session.retry_batch(batch_id).await?;
     sync_frames_waiting(core).await;
     Ok(sent)
+}
+
+/// "Use fallback model" on one batch: the fallback is armed for the send
+/// that retry dispatches, and disarmed again when nothing was dispatched
+/// (no such batch, nothing spilled, an error), so it never waits for an
+/// unrelated later send.
+pub async fn retry_batch_with_fallback(
+    core: &AppCore,
+    batch_id: i64,
+) -> Result<usize, CommandError> {
+    core.sender.use_fallback_once();
+    let result = core.session.retry_batch(batch_id).await;
+    if !matches!(result, Ok(n) if n > 0) {
+        core.sender.clear_fallback_once();
+    }
+    let sent = result?;
+    sync_frames_waiting(core).await;
+    Ok(sent)
+}
+
+/// Discard on one "Batch N" notice: only that batch's spilled frames go.
+/// Returns the frames discarded.
+pub async fn discard_batch(core: &AppCore, batch_id: i64) -> Result<usize, CommandError> {
+    let n = core.session.discard_batch(batch_id).await?;
+    sync_frames_waiting(core).await;
+    Ok(n)
 }
 
 #[cfg(test)]
@@ -121,9 +152,18 @@ mod tests {
     use worklens_core::events::ShellFocus;
 
     use super::*;
-    use crate::commands::session::start_session;
+    use std::sync::Arc;
+
+    use worklens_core::llm::error::LlmError;
+    use worklens_core::store::Store;
+
+    use crate::commands::session::{start_session, stop_and_summarize};
+    use crate::notices::Condition;
     use crate::notices::map::map_frame_notice;
-    use crate::testing::{MIN, T0, TestCore};
+    use crate::testing::{
+        FakePlatform, MIN, NeverLlm, Rig, T0, TestCore, eventually, record_one_frame_and_exit,
+        settle,
+    };
 
     fn focus(class: Option<&str>, title: &str, id: u64, hidden: bool, ts: i64) -> ShellFocus {
         ShellFocus {
@@ -175,7 +215,7 @@ mod tests {
         log.add_manual_task("Offline Project B", 30, &today, T0)
             .await
             .expect("manual");
-        let page = get_feed(&t.core, None).await.expect("feed");
+        let page = get_feed(&t.core, None, None).await.expect("feed");
         assert_eq!(page.rows.len(), 3);
         let hidden = page
             .rows
@@ -212,8 +252,50 @@ mod tests {
         assert!(evidence.get("atMs").is_some(), "{evidence}");
     }
 
+    #[test]
+    fn row_view_drops_the_app_and_title_of_hidden_and_away_rows() {
+        let row = |kind| FeedRow {
+            kind,
+            event_id: 1,
+            started_at_ms: T0,
+            ended_at_ms: Some(T0 + MIN),
+            sort_ms: T0,
+            app_id: Some("secret.app".into()),
+            title: Some("Secret title".into()),
+            hidden_reason: Some(worklens_core::events::HiddenReason::HiddenApp),
+            count: 1,
+        };
+        for kind in [FeedKind::Hidden, FeedKind::Away] {
+            let v = row_view(row(kind));
+            assert_eq!((v.app, v.title), (None, None), "{kind:?}");
+        }
+        let v = row_view(row(FeedKind::Visible));
+        assert_eq!(v.app.as_deref(), Some("App"));
+        assert_eq!(v.title.as_deref(), Some("Secret title"));
+    }
+
+    /// A relaunch over a database whose last run left one spilled frame in a
+    /// `failed_permanent` batch (two refusals at launch, plus `more` answers).
+    async fn permanent_batch(more: usize) -> (TestCore, i64, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("worklens.db");
+        let fake = Arc::new(FakePlatform::new());
+        record_one_frame_and_exit(&path, &fake).await;
+        let rig = Rig::over(Store::open(&path).expect("store"), fake);
+        for _ in 0..2 + more {
+            rig.llm.push_complete(Err(LlmError::Refusal));
+        }
+        let t = rig.launch().await;
+        assert!(eventually(|| t.llm.requests().len() == 2).await);
+        settle().await;
+        let batches = get_failed_batches(&t.core).await.expect("batches");
+        assert_eq!(batches.len(), 1);
+        let id = batches[0].batch_id;
+        (t, id, dir)
+    }
+
     #[tokio::test]
-    async fn failed_batches_and_retry_with_nothing_waiting() {
+    async fn failed_batches_are_listed_and_unknown_batches_do_nothing() {
         let t = TestCore::build();
         assert!(
             get_failed_batches(&t.core)
@@ -221,6 +303,81 @@ mod tests {
                 .expect("batches")
                 .is_empty()
         );
-        assert_eq!(retry_with_fallback(&t.core).await.expect("retry"), 0);
+        assert_eq!(retry_batch(&t.core, 99).await.expect("retry"), 0);
+        assert_eq!(discard_batch(&t.core, 99).await.expect("discard"), 0);
+        let (t, id, _dir) = permanent_batch(0).await;
+        assert_eq!(
+            get_failed_batches(&t.core).await.expect("batches"),
+            vec![FailedBatchView {
+                batch_id: id,
+                ordinal: 1,
+                frames: 1
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_batch_sends_that_batch_again() {
+        let (t, id, _dir) = permanent_batch(2).await;
+        assert_eq!(retry_batch(&t.core, id).await.expect("retry"), 1);
+        assert!(
+            eventually(|| t.llm.requests().len() == 4).await,
+            "the batch was sent again"
+        );
+        assert_eq!(retry_batch(&t.core, id + 100).await.expect("none"), 0);
+    }
+
+    #[tokio::test]
+    async fn discard_batch_purges_that_batch_and_clears_the_notice() {
+        let (t, id, _dir) = permanent_batch(0).await;
+        assert!(t.core.notices.is_active(Condition::FramesWaiting));
+        assert_eq!(discard_batch(&t.core, id).await.expect("discard"), 1);
+        assert!(!t.core.notices.is_active(Condition::FramesWaiting));
+        assert!(
+            get_failed_batches(&t.core)
+                .await
+                .expect("batches")
+                .is_empty()
+        );
+        assert_eq!(discard_batch(&t.core, id).await.expect("again"), 0);
+    }
+
+    #[tokio::test]
+    async fn fallback_is_armed_only_when_the_retry_dispatches() {
+        // Nothing to send: not left armed.
+        let t = TestCore::build();
+        assert_eq!(
+            retry_batch_with_fallback(&t.core, 99).await.expect("retry"),
+            0
+        );
+        assert!(!t.core.sender.fallback_armed());
+
+        // An error (a Stop is summarising): not left armed either.
+        let t = TestCore::build();
+        let never = Arc::new(NeverLlm::default());
+        t.core.llm.set(Some(never.clone()));
+        start_session(&t.core).await.expect("start");
+        let today = t.core.zone.today(T0);
+        t.core
+            .session
+            .add_manual_task("Reviewed Project B", 30, &today, T0)
+            .await
+            .expect("manual");
+        stop_and_summarize(&t.core).await.expect("stop");
+        assert!(eventually(|| never.requests() == 1).await);
+        let err = retry_batch_with_fallback(&t.core, 1)
+            .await
+            .expect_err("refused while summarising");
+        assert_eq!(err.code, "invalid_transition");
+        assert!(!t.core.sender.fallback_armed());
+
+        // Dispatched: the send takes the flag (and the batch goes again).
+        let (t, id, _dir) = permanent_batch(2).await;
+        assert_eq!(
+            retry_batch_with_fallback(&t.core, id).await.expect("retry"),
+            1
+        );
+        assert!(eventually(|| t.llm.requests().len() == 4).await);
+        assert!(!t.core.sender.fallback_armed(), "consumed by the send");
     }
 }

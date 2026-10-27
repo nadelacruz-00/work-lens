@@ -146,8 +146,7 @@ mod tests {
                 profile: None
             }
         );
-        frame(&store, ev, "spilled", T - 7 * MIN);
-        // Newest frame is still T-5; make a newer frame inside the browser row's life instead.
+        // A newer frame while a browser row of the Work profile is open.
         let ev2 = shell(&store, "zen", T - 4 * MIN);
         insert(
             &store,

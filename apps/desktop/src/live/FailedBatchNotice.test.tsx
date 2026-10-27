@@ -23,8 +23,10 @@ function wrap(children: ReactNode) {
 beforeEach(() => {
   bridge = installBridgeMock();
   bridge.handle("notice_action", () => undefined);
-  bridge.handle("retry_with_fallback", () => 1);
-  bridge.handle("discard_spilled", () => 1);
+  bridge.handle("retry_batch", () => 1);
+  bridge.handle("retry_batch_with_fallback", () => 1);
+  bridge.handle("discard_batch", () => 3);
+  bridge.handle("discard_spilled", () => 99);
   window.matchMedia = ((query: string) => ({
     matches: false,
     media: query,
@@ -49,14 +51,16 @@ describe("FailedBatchNotice", () => {
     expect(screen.queryByRole("button", { name: "Use fallback model" })).toBeNull();
   });
 
-  it("Retry and Use fallback model call their commands", async () => {
+  it("Retry and Use fallback model are scoped to their batch", async () => {
     const onDone = await mount(["example/model-b"]);
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     await flush();
-    expect(bridge.calls).toContainEqual({ cmd: "notice_action", args: { id: "frames_waiting" } });
+    expect(bridge.calls).toContainEqual({ cmd: "retry_batch", args: { batchId: 4 } });
     fireEvent.click(screen.getByRole("button", { name: "Use fallback model" }));
     await flush();
-    expect(bridge.calls.some((c) => c.cmd === "retry_with_fallback")).toBe(true);
+    expect(bridge.calls).toContainEqual({ cmd: "retry_batch_with_fallback", args: { batchId: 4 } });
+    // Never the global actions.
+    expect(bridge.calls.some((c) => c.cmd === "notice_action" || c.cmd === "retry_with_fallback")).toBe(false);
     expect(onDone).toHaveBeenCalledTimes(2);
   });
 
@@ -67,12 +71,12 @@ describe("FailedBatchNotice", () => {
     const dialog = screen.getByRole("dialog");
     expect(dialog).toHaveTextContent("Discard 3 waiting frames?");
     expect(dialog).toHaveTextContent("They can't be summarised or recovered after this.");
-    expect(bridge.calls.some((c) => c.cmd === "discard_spilled")).toBe(false);
+    expect(bridge.calls.some((c) => c.cmd === "discard_batch")).toBe(false);
 
     // Keep: nothing is discarded.
     fireEvent.click(screen.getByRole("button", { name: "Keep" }));
     await flush();
-    expect(bridge.calls.some((c) => c.cmd === "discard_spilled")).toBe(false);
+    expect(bridge.calls.some((c) => c.cmd === "discard_batch")).toBe(false);
     expect(onDone).not.toHaveBeenCalled();
 
     // Discard: confirmed.
@@ -81,7 +85,8 @@ describe("FailedBatchNotice", () => {
     const confirm = screen.getAllByRole("button", { name: "Discard" }).at(-1) as HTMLElement;
     fireEvent.click(confirm);
     await flush();
-    expect(bridge.calls.some((c) => c.cmd === "discard_spilled")).toBe(true);
+    expect(bridge.calls).toContainEqual({ cmd: "discard_batch", args: { batchId: 4 } });
+    expect(bridge.calls.some((c) => c.cmd === "discard_spilled")).toBe(false);
     expect(onDone).toHaveBeenCalledTimes(1);
   });
 });

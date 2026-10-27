@@ -641,6 +641,57 @@ async fn discard_purges_every_spilled_frame_now() {
 }
 
 #[tokio::test]
+async fn discard_batch_purges_only_that_batches_spilled_frames() {
+    let sender = FakeSender::new();
+    sender.push(Err(BatchFailure::Failed(LlmError::Timeout)));
+    sender.push(Err(BatchFailure::Permanent(LlmError::Refusal)));
+    let h = harness_with(FrameConfig::default(), sender, Some(key())).await;
+    h.accept(12).await;
+    assert_eq!(states(&h.frames().await), vec!["spilled"; 12]);
+    {
+        let mut guard = h.lock().await;
+        let State { store, frames } = &mut *guard;
+        assert_eq!(frames.discard_batch(store, 1).unwrap(), 6);
+        assert_eq!(frames.discard_batch(store, 1).unwrap(), 0, "idempotent");
+        assert_eq!(frames.discard_batch(store, 99).unwrap(), 0, "unknown batch");
+        assert_eq!(spilled_count(store).unwrap(), 6, "batch 2 keeps its frames");
+    }
+    let mut want = vec![("purged".to_string(), false); 6];
+    want.extend(vec![("spilled".to_string(), true); 6]);
+    assert_eq!(h.frames().await, want);
+}
+
+#[tokio::test]
+async fn retry_batch_sends_only_that_batch() {
+    let sender = FakeSender::new();
+    sender.push(Err(BatchFailure::Failed(LlmError::Timeout)));
+    sender.push(Err(BatchFailure::Permanent(LlmError::Refusal)));
+    sender.push(ok("Retried second"));
+    let h = harness_with(FrameConfig::default(), sender.clone(), Some(key())).await;
+    h.accept(12).await;
+    assert_eq!(h.batches().await, vec!["failed", "failed_permanent"]);
+    {
+        let mut guard = h.lock().await;
+        let State { store, frames } = &mut *guard;
+        assert_eq!(frames.retry_batch(store, 99).unwrap(), 0, "unknown batch");
+        assert_eq!(frames.retry_batch(store, 2).unwrap(), 1);
+        assert_eq!(
+            frames.retry_batch(store, 2).unwrap(),
+            0,
+            "already in flight or done"
+        );
+    }
+    run_ready().await;
+    let received = sender.received();
+    assert_eq!(received.len(), 3, "only one batch was sent again");
+    assert_eq!(received[2].0, 2);
+    assert_eq!(h.batches().await, vec!["failed", "done"]);
+    let mut want = vec![("spilled".to_string(), true); 6];
+    want.extend(vec![("uploaded".to_string(), false); 6]);
+    assert_eq!(h.frames().await, want);
+}
+
+#[tokio::test]
 async fn exit_spills_every_frame_held_in_memory() {
     let hold = Arc::new(Semaphore::new(0));
     let h = harness_with(FrameConfig::default(), FakeSender::held(hold), Some(key())).await;

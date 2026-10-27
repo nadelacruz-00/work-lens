@@ -129,6 +129,17 @@ impl SettingsSender {
     pub fn use_fallback_once(&self) {
         self.fallback_once.store(true, Ordering::SeqCst);
     }
+
+    /// Disarms [`Self::use_fallback_once`] (a retry that sent nothing must
+    /// not leave it for an unrelated later send).
+    pub fn clear_fallback_once(&self) {
+        self.fallback_once.store(false, Ordering::SeqCst);
+    }
+
+    /// Whether the next send will try the fallback model first.
+    pub fn fallback_armed(&self) -> bool {
+        self.fallback_once.load(Ordering::SeqCst)
+    }
 }
 
 impl BatchSender for SettingsSender {

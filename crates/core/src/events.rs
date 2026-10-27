@@ -672,6 +672,25 @@ pub fn render_day(
 mod tests {
     use super::*;
     use crate::time::FakeClock;
+
+    /// Adding a variant breaks this match until `ALL` (and the shared
+    /// fixture) list it.
+    #[test]
+    fn all_lists_every_variant_once_in_order() {
+        fn index(r: HiddenReason) -> usize {
+            match r {
+                HiddenReason::NoWorkSignal => 0,
+                HiddenReason::NotApproved => 1,
+                HiddenReason::HiddenApp => 2,
+                HiddenReason::HelperOffline => 3,
+                HiddenReason::SelfApp => 4,
+            }
+        }
+        assert_eq!(HiddenReason::ALL.len(), 5);
+        for (i, r) in HiddenReason::ALL.iter().enumerate() {
+            assert_eq!(index(*r), i);
+        }
+    }
     use chrono::{NaiveDate, Utc};
 
     fn log_at(ms: Millis) -> (Store, EventLog, FakeClock) {

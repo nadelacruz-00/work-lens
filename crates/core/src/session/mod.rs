@@ -605,7 +605,7 @@ impl Session {
                 // The key is back: spills waiting for it can go (not during
                 // Stop, which retries them itself).
                 if st.phase != Phase::Summarizing
-                    && let Err(e) = st.retry_spills(RetryScope::Failed)
+                    && let Err(e) = st.retry_spills(RetryScope::Failed, None)
                 {
                     tracing::error!(error = %e, "spilled batches not retried after unlock");
                 }
@@ -826,6 +826,17 @@ impl Session {
     /// ([`Self::resume_capture`]). S6 calls it once after [`Self::open`]
     /// (launch) and on network return, its trigger.
     pub async fn retry_spilled(&self, scope: RetryScope) -> Result<usize, SessionError> {
+        self.retry(scope, None).await
+    }
+
+    /// [`Self::retry_spilled`] for one failed or permanently failed batch
+    /// (the user's Retry on that batch); 0 or 1.
+    pub async fn retry_batch(&self, batch_id: i64) -> Result<usize, SessionError> {
+        self.retry(RetryScope::FailedAndPermanent, Some(batch_id))
+            .await
+    }
+
+    async fn retry(&self, scope: RetryScope, only: Option<i64>) -> Result<usize, SessionError> {
         let needs_key = {
             let st = self.shared.lock().await;
             st.check(Command::RetrySpilled)?;
@@ -840,7 +851,7 @@ impl Session {
         if key.is_some() {
             st.storage.frames.set_frame_key(key);
         }
-        st.retry_spills(scope)
+        st.retry_spills(scope, only)
     }
 
     /// Purges every spilled frame now (the user's Discard), in any phase but
@@ -850,6 +861,18 @@ impl Session {
         st.check(Command::DiscardSpilled)?;
         let st = &mut *st;
         Ok(st.storage.frames.discard_spilled(&st.storage.store)?)
+    }
+
+    /// Purges one batch's spilled frames now (the user's Discard on that
+    /// batch), in any phase but `summarizing`. Returns the frames purged.
+    pub async fn discard_batch(&self, batch_id: i64) -> Result<usize, SessionError> {
+        let mut st = self.shared.lock().await;
+        st.check(Command::DiscardSpilled)?;
+        let st = &mut *st;
+        Ok(st
+            .storage
+            .frames
+            .discard_batch(&st.storage.store, batch_id)?)
     }
 
     /// Frames held in memory: kept in the open batch or in an upload in
@@ -1025,18 +1048,23 @@ impl SessionState {
         self.set_phase(Phase::Recording);
         tracing::info!(session_id = id, "recording started");
         self.replay_after_transition(shared);
-        if let Err(e) = self.retry_spills(RetryScope::Failed) {
+        if let Err(e) = self.retry_spills(RetryScope::Failed, None) {
             tracing::error!(error = %e, "spilled batches not retried at start");
         }
         Ok(())
     }
 
     /// Retries the spills of `scope` under the lock; logged when any is sent.
-    fn retry_spills(&mut self, scope: RetryScope) -> Result<usize, SessionError> {
-        let sent = self
-            .storage
-            .frames
-            .retry_spilled(&self.storage.store, scope)?;
+    fn retry_spills(
+        &mut self,
+        scope: RetryScope,
+        only: Option<i64>,
+    ) -> Result<usize, SessionError> {
+        let frames = &mut self.storage.frames;
+        let sent = match only {
+            Some(id) => frames.retry_batch(&self.storage.store, id)?,
+            None => frames.retry_spilled(&self.storage.store, scope)?,
+        };
         if sent > 0 {
             tracing::info!(batches = sent, "spilled batches retried");
         }

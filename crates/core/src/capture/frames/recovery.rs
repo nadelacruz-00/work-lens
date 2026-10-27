@@ -43,6 +43,15 @@ impl FrameStore {
     /// summarising is stopped; an envelope that fails to open is purged and
     /// reported as lost. Returns the batches sent.
     pub fn retry_spilled(&mut self, store: &Store, scope: RetryScope) -> Result<usize, StoreError> {
+        self.retry_inner(store, scope, None)
+    }
+
+    fn retry_inner(
+        &mut self,
+        store: &Store,
+        scope: RetryScope,
+        only: Option<i64>,
+    ) -> Result<usize, StoreError> {
         if self.closed {
             tracing::info!("queue closed: spilled frames not retried");
             return Ok(0);
@@ -64,10 +73,11 @@ impl FrameStore {
             .prepare(&format!(
                 "SELECT id, session_id, COALESCE(closed_at, opened_at) FROM batches
                  WHERE state IN {states}
+                   AND (?1 IS NULL OR id = ?1)
                    AND EXISTS (SELECT 1 FROM frames WHERE batch_id = batches.id AND state = 'spilled')
                  ORDER BY id"
             ))?
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .query_map([only], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<Result<_, _>>()?;
         let mut sent = 0;
         for (batch_id, session_id, batch_end_ms) in batches {
@@ -157,6 +167,30 @@ impl FrameStore {
             }
         }
         Ok(sent)
+    }
+
+    /// Sends one failed or permanently failed batch's spilled frames again
+    /// (the user's Retry on that batch). Nothing happens for another state,
+    /// an unknown batch or a batch without spilled frames. Returns 0 or 1.
+    pub fn retry_batch(&mut self, store: &Store, batch_id: i64) -> Result<usize, StoreError> {
+        self.retry_inner(store, RetryScope::FailedAndPermanent, Some(batch_id))
+    }
+
+    /// Purges one batch's spilled frames now (the user's Discard on that
+    /// batch); other batches' frames stay. Idempotent. Returns the frames
+    /// purged.
+    pub fn discard_batch(&mut self, store: &Store, batch_id: i64) -> Result<usize, StoreError> {
+        let n = store.conn().execute(
+            "UPDATE frames SET state = 'purged', bytes_encrypted = NULL
+             WHERE batch_id = ?1 AND state = 'spilled'",
+            [batch_id],
+        )?;
+        tracing::info!(
+            batch_id,
+            frames = n,
+            "spilled frames of one batch discarded"
+        );
+        Ok(n)
     }
 
     /// Purges spilled bytes older than the retention (24 h): the rows become

@@ -128,11 +128,21 @@ pub struct FeedRowView {
     pub count: u32,
 }
 
+/// Where the next older page starts: pass both back to `get_feed`.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct FeedCursor {
+    pub before_ms: i64,
+    pub before_id: i64,
+}
+
 #[derive(Serialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct FeedPageView {
     pub rows: Vec<FeedRowView>,
     pub has_earlier: bool,
+    /// Set when `has_earlier`.
+    pub cursor: Option<FeedCursor>,
 }
 
 /// The header's evidence line.

@@ -1,14 +1,15 @@
 import { PillButton } from "../components/primitives/PillButton";
 import { copy } from "../copy";
 import { fill } from "../format";
-import { discardSpilled, noticeAction, retryWithFallback } from "../ipc/commands";
+import { discardBatch, retryBatch, retryBatchWithFallback } from "../ipc/commands";
 import type { FailedBatchView } from "../ipc/types";
 import { useCommand, useModal } from "../notices/NoticeHost";
 
 /**
- * "Batch N couldn't be summarised" above the feed. Retry sends the waiting
- * frames again, "Use fallback model" (only when one is configured) tries the
- * first fallback model, and Discard asks before dropping the frames.
+ * "Batch N couldn't be summarised" above the feed. Every action is scoped to
+ * this batch: Retry sends its waiting frames again, "Use fallback model" (only
+ * when one is configured) tries the first fallback model for that send, and
+ * Discard asks before dropping its frames.
  * `onDone` runs after each action so the feed reloads.
  */
 export function FailedBatchNotice({
@@ -35,16 +36,16 @@ export function FailedBatchNotice({
       cancelLabel: f.confirm.cancel,
       tone: "coral",
     });
-    if (yes) await run(discardSpilled());
+    if (yes) await run(discardBatch(batch.batchId));
   };
   return (
     <div className="flex flex-wrap items-center gap-3 rounded-surface border border-coral bg-coral-surface px-4 py-3 text-sm text-coral-ink">
       <span className="min-w-0 flex-1">{fill(f.title, { ordinal: batch.ordinal })}</span>
-      <PillButton variant="secondary" onClick={() => void run(noticeAction("frames_waiting"))}>
+      <PillButton variant="secondary" onClick={() => void run(retryBatch(batch.batchId))}>
         {f.retry}
       </PillButton>
       {fallbackModels.length > 0 && (
-        <PillButton variant="secondary" onClick={() => void run(retryWithFallback())}>
+        <PillButton variant="secondary" onClick={() => void run(retryBatchWithFallback(batch.batchId))}>
           {f.useFallback}
         </PillButton>
       )}

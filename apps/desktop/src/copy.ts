@@ -150,7 +150,10 @@ export const copy = {
       self: "WorkLens",
     },
     noWorkSignalHelp: "Personal and unnamed profiles never send anything; a work profile needs the helper connected",
-    timeline: { label: "Day timeline", expand: "Show the full feed", collapse: "Hide the full feed" },
+    timeline: {
+      label: "Day timeline",
+      summary: "Captured {captured} \u00b7 visible {visible} \u00b7 hidden {hidden} \u00b7 away {away} \u00b7 offline {manual}",
+    },
     failed: {
       title: "Batch {ordinal} couldn't be summarised",
       retry: "Retry",

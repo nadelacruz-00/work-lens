@@ -26,8 +26,12 @@ pub enum FeedKind {
 pub struct FeedRow {
     pub kind: FeedKind,
     pub event_id: i64,
+    /// Start as shown: clipped to the day.
     pub started_at_ms: Millis,
+    /// End as shown: clipped to the day; `None` while the row is open.
     pub ended_at_ms: Option<Millis>,
+    /// The stored, unclipped start: with `event_id` the paging cursor.
+    pub sort_ms: Millis,
     pub app_id: Option<String>,
     pub title: Option<String>,
     pub hidden_reason: Option<HiddenReason>,
@@ -43,14 +47,15 @@ pub struct FeedPage {
 
 /// One page of the feed for `day`: shell, manual and away rows overlapping
 /// it (browser-extension rows only annotate browser windows and are not
-/// listed, as in `render_day`), newest first, starting before `before_ms`.
+/// listed, as in `render_day`), newest first, starting before the `(started_at, id)` cursor `before`.
 /// Consecutive hidden rows of one app and reason fold into one row. The page
 /// holds at most `limit` rows; `has_earlier` says an older one exists, and
-/// the next page starts before the last row's `started_at_ms`.
+/// the next page starts before the last row's `(sort_ms, event_id)`. Rows
+/// crossing midnight are clipped to the day for display.
 pub fn feed(
     store: &Store,
     day: &DayRange,
-    before_ms: Option<Millis>,
+    before: Option<(Millis, i64)>,
     limit: usize,
 ) -> Result<FeedPage, StoreError> {
     let mut stmt = store.conn().prepare(
@@ -60,11 +65,17 @@ pub fn feed(
                        WHERE f.event_id = e.id AND f.state IN ('captured','uploaded','spilled'))
          FROM events e
          WHERE e.source IN ('shell','manual') AND e.started_at < ?2
-               AND coalesce(e.ended_at, ?2) > ?1 AND e.started_at < ?3
+               AND coalesce(e.ended_at, ?2) > ?1
+               AND (e.started_at < ?3 OR (e.started_at = ?3 AND e.id < ?4))
          ORDER BY e.started_at DESC, e.id DESC",
     )?;
-    let before = before_ms.unwrap_or(Millis::MAX);
-    let mut rows = stmt.query(rusqlite::params![day.start_ms, day.end_ms, before])?;
+    let (before_ms, before_id) = before.unwrap_or((Millis::MAX, i64::MAX));
+    let mut rows = stmt.query(rusqlite::params![
+        day.start_ms,
+        day.end_ms,
+        before_ms,
+        before_id
+    ])?;
     let mut out: Vec<FeedRow> = Vec::new();
     // The fold key of the last row pushed (its stored app id), while it is hidden.
     let mut run_app: Option<Option<String>> = None;
@@ -102,7 +113,10 @@ pub fn feed(
             && last.hidden_reason == reason
             && run_app.as_ref() == Some(&stored_app)
         {
+            // The fold pages from its oldest row.
             last.started_at_ms = started;
+            last.sort_ms = started;
+            last.event_id = r.get(0)?;
             last.count += 1;
             continue;
         }
@@ -116,11 +130,16 @@ pub fn feed(
             event_id: r.get(0)?,
             started_at_ms: started,
             ended_at_ms: r.get(2)?,
+            sort_ms: started,
             app_id,
             title,
             hidden_reason: reason,
             count: 1,
         });
+    }
+    for r in &mut out {
+        r.started_at_ms = r.started_at_ms.max(day.start_ms);
+        r.ended_at_ms = r.ended_at_ms.map(|e| e.min(day.end_ms));
     }
     Ok(FeedPage {
         rows: out,
@@ -257,8 +276,8 @@ mod tests {
         store
             .conn()
             .execute(
-                "INSERT INTO events (source, started_at, ended_at, afk, afk_reason)
-                 VALUES ('shell', ?1, ?2, 1, 'idle')",
+                "INSERT INTO events (source, app_id, title, started_at, ended_at, afk, afk_reason)
+                 VALUES ('shell', 'locked.app', 'Away secret', ?1, ?2, 1, 'idle')",
                 params![start, end],
             )
             .unwrap();
@@ -293,8 +312,14 @@ mod tests {
         assert!(first.has_earlier);
         assert_eq!(first.rows[0].started_at_ms, D + 249 * MIN);
         assert_eq!(first.rows[199].started_at_ms, D + 50 * MIN);
-        let before = first.rows.last().unwrap().started_at_ms;
-        let rest = feed(&store, &day(), Some(before), FEED_PAGE).unwrap();
+        let last = first.rows.last().unwrap();
+        let rest = feed(
+            &store,
+            &day(),
+            Some((last.sort_ms, last.event_id)),
+            FEED_PAGE,
+        )
+        .unwrap();
         assert_eq!(rest.rows.len(), 50);
         assert!(!rest.has_earlier);
         assert_eq!(rest.rows[0].started_at_ms, D + 49 * MIN);
@@ -435,6 +460,103 @@ mod tests {
                 FeedKind::Visible
             ]
         );
+    }
+
+    #[test]
+    fn rows_across_midnight_are_clipped_to_the_day() {
+        let store = Store::open_in_memory().unwrap();
+        // Started before the day, ended inside it.
+        row(
+            &store,
+            "shell",
+            Some("code"),
+            Some("a"),
+            D - 2 * H,
+            Some(D + H),
+        );
+        // Open, started before the day.
+        let open = row(&store, "shell", Some("code"), Some("b"), D + H, None);
+        // Started inside the day, ended after it.
+        let late = row(
+            &store,
+            "shell",
+            Some("code"),
+            Some("c"),
+            D + 23 * H,
+            Some(D + 26 * H),
+        );
+        let rows = feed(&store, &day(), None, FEED_PAGE).unwrap().rows;
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].event_id, late);
+        assert_eq!(rows[0].ended_at_ms, Some(D + 24 * H));
+        assert_eq!(rows[1].event_id, open);
+        assert_eq!(rows[1].ended_at_ms, None);
+        assert_eq!(rows[2].started_at_ms, D, "start clipped to the day");
+        assert_eq!(
+            rows[2].sort_ms,
+            D - 2 * H,
+            "the cursor keeps the stored start"
+        );
+        assert_eq!(rows[2].ended_at_ms, Some(D + H));
+        // An open row that began yesterday starts at the day's start.
+        let store = Store::open_in_memory().unwrap();
+        row(&store, "shell", Some("code"), Some("d"), D - H, None);
+        let rows = feed(&store, &day(), None, FEED_PAGE).unwrap().rows;
+        assert_eq!((rows[0].started_at_ms, rows[0].ended_at_ms), (D, None));
+    }
+
+    #[test]
+    fn paging_does_not_drop_rows_that_share_a_start() {
+        let store = Store::open_in_memory().unwrap();
+        for i in 0..5 {
+            row(
+                &store,
+                "shell",
+                Some("code"),
+                Some(&format!("t{i}")),
+                D + MIN,
+                Some(D + 2 * MIN),
+            );
+        }
+        let mut seen = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = feed(&store, &day(), cursor, 2).unwrap();
+            seen.extend(page.rows.iter().map(|r| r.event_id));
+            if !page.has_earlier {
+                break;
+            }
+            let last = page.rows.last().unwrap();
+            cursor = Some((last.sort_ms, last.event_id));
+        }
+        assert_eq!(seen, vec![5, 4, 3, 2, 1]);
+    }
+
+    #[test]
+    fn a_folded_row_pages_from_its_oldest_row() {
+        let store = Store::open_in_memory().unwrap();
+        for i in 0..3 {
+            hidden(
+                &store,
+                Some("a"),
+                "hidden_app",
+                D + i * MIN,
+                Some(D + (i + 1) * MIN),
+            );
+        }
+        row(
+            &store,
+            "shell",
+            Some("code"),
+            Some("t"),
+            D + 3 * MIN,
+            Some(D + 4 * MIN),
+        );
+        let page = feed(&store, &day(), None, 2).unwrap();
+        assert_eq!(page.rows.len(), 2);
+        assert!(!page.has_earlier, "the fold is one row");
+        let fold = &page.rows[1];
+        assert_eq!((fold.count, fold.event_id, fold.sort_ms), (3, 1, D));
     }
 
     #[test]

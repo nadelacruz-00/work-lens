@@ -1,10 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { PillButton } from "../components/primitives/PillButton";
 import { copy } from "../copy";
 import { useNow } from "../hooks/useNow";
 import { subscribe } from "../ipc/bridge";
 import { getFailedBatches, getFeed } from "../ipc/commands";
-import type { FailedBatchView, FeedPageView } from "../ipc/types";
+import type { FailedBatchView, FeedCursor, FeedPageView } from "../ipc/types";
 import { useSessionView } from "../state/session";
 import { FailedBatchNotice } from "./FailedBatchNotice";
 import { FeedRow } from "./FeedRow";
@@ -24,8 +24,9 @@ export function Feed({ reviewing = false, fallbackModels = [] }: { reviewing?: b
   const session = useSessionView();
   const recording = session?.phase === "recording";
   const now = useNow(REFRESH_MS);
-  // The `before` bound of each page after the first; the last one is current.
-  const [cursors, setCursors] = useState<number[]>([]);
+  // The cursor of each page after the first; the last one is current.
+  const [cursors, setCursors] = useState<FeedCursor[]>([]);
+  const listId = useId();
   const [page, setPage] = useState<FeedPageView | null>(null);
   const [failed, setFailed] = useState<FailedBatchView[]>([]);
   const [expanded, setExpanded] = useState(false);
@@ -70,7 +71,7 @@ export function Feed({ reviewing = false, fallbackModels = [] }: { reviewing?: b
   }, []);
 
   const rows = page?.rows ?? [];
-  const last = rows.at(-1);
+  const older = page?.cursor ?? null;
   const showList = !reviewing || expanded;
   return (
     <section aria-label={copy.feed.label} className="flex min-w-0 flex-col gap-3">
@@ -78,11 +79,11 @@ export function Feed({ reviewing = false, fallbackModels = [] }: { reviewing?: b
         <FailedBatchNotice key={b.batchId} batch={b} fallbackModels={fallbackModels} onDone={load} />
       ))}
       {reviewing && rows.length > 0 && (
-        <TimelineStrip rows={rows} now={now} expanded={expanded} onToggle={() => setExpanded((e) => !e)} />
+        <TimelineStrip rows={rows} now={now} expanded={expanded} controls={listId} onToggle={() => setExpanded((e) => !e)} />
       )}
       {showList &&
         (rows.length > 0 ? (
-          <ul role="list" className="m-0 list-none p-0">
+          <ul id={listId} role="list" className="m-0 list-none p-0">
             {rows.map((r) => (
               <FeedRow key={`${r.kind}-${r.eventId}`} row={r} now={now} />
             ))}
@@ -97,8 +98,8 @@ export function Feed({ reviewing = false, fallbackModels = [] }: { reviewing?: b
               {copy.feed.showNewer}
             </PillButton>
           )}
-          {page?.hasEarlier && last && (
-            <PillButton variant="quiet" onClick={() => setCursors((c) => [...c, last.startedAtMs])}>
+          {page?.hasEarlier && older && (
+            <PillButton variant="quiet" onClick={() => setCursors((c) => [...c, older])}>
               {copy.feed.showEarlier}
             </PillButton>
           )}

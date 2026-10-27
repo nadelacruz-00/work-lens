@@ -140,9 +140,17 @@ export interface FeedRowView {
   count: number;
 }
 
+/** Where the next older page starts: pass it back to `getFeed`. */
+export interface FeedCursor {
+  beforeMs: number;
+  beforeId: number;
+}
+
 export interface FeedPageView {
   rows: FeedRowView[];
   hasEarlier: boolean;
+  /** Set when `hasEarlier`. */
+  cursor: FeedCursor | null;
 }
 
 export type EvidenceView =

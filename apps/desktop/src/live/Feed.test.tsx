@@ -44,9 +44,16 @@ function visible(i: number): FeedRowView {
 const ROWS_400 = Array.from({ length: 400 }, (_, i) => visible(i));
 
 function paged(all: FeedRowView[]) {
-  return (args?: { beforeMs: number | null }): FeedPageView => {
+  return (args?: { beforeMs: number | null; beforeId?: number | null }): FeedPageView => {
     const older = args?.beforeMs == null ? all : all.filter((r) => r.startedAtMs < (args.beforeMs as number));
-    return { rows: older.slice(0, 200), hasEarlier: older.length > 200 };
+    const rows = older.slice(0, 200);
+    const last = rows.at(-1);
+    const hasEarlier = older.length > 200;
+    return {
+      rows,
+      hasEarlier,
+      cursor: hasEarlier && last ? { beforeMs: last.startedAtMs, beforeId: last.eventId } : null,
+    };
   };
 }
 
@@ -66,7 +73,7 @@ function wrap(children: ReactNode) {
   );
 }
 
-function serve(rows: FeedRowView[] | ((a?: { beforeMs: number | null }) => FeedPageView), phase = "recording") {
+function serve(rows: FeedRowView[] | ((a?: { beforeMs: number | null; beforeId?: number | null }) => FeedPageView), phase = "recording") {
   bridge.handle("get_status", () => session(phase));
   bridge.handle("get_feed", typeof rows === "function" ? rows : paged(rows));
   bridge.handle("get_failed_batches", () => []);
@@ -101,7 +108,10 @@ describe("Feed", () => {
     fireEvent.click(screen.getByRole("button", { name: "Show earlier" }));
     await flush();
     const last = ROWS_400[199] as FeedRowView;
-    expect(bridge.calls.filter((c) => c.cmd === "get_feed").at(-1)).toEqual({ cmd: "get_feed", args: { beforeMs: last.startedAtMs } });
+    expect(bridge.calls.filter((c) => c.cmd === "get_feed").at(-1)).toEqual({
+      cmd: "get_feed",
+      args: { beforeMs: last.startedAtMs, beforeId: last.eventId },
+    });
     const next = within(screen.getByRole("list")).getAllByRole("listitem");
     expect(next).toHaveLength(200);
     expect(within(screen.getByRole("list")).getByText("Window 200")).toBeInTheDocument();
@@ -161,6 +171,8 @@ describe("Feed", () => {
       expect(screen.getByTestId("nav")).toHaveTextContent(`privacy|${anchor}`);
       // Back to Live for the next chip (the feed stays mounted in this harness).
     }
+    // The description is read once: from the chip's description, not also as separate text.
+    expect(screen.queryAllByText(/^Personal and unnamed profiles/)).toHaveLength(0);
     // The no-work-signal chip says why.
     const chip = screen.getByRole("button", { name: /^No work-profile signal/ });
     expect(chip).toHaveAccessibleDescription(
@@ -234,11 +246,30 @@ describe("Feed", () => {
     serve([{ ...visible(0), kind: "captured" }, visible(1)], "idle");
     await mount(<Feed reviewing />);
     expect(screen.queryByRole("list")).toBeNull();
-    const toggle = screen.getByRole("button", { name: "Show the full feed" });
+    // One stable name; the state is aria-expanded, so it is announced once.
+    const toggle = screen.getByRole("button", { name: "Day timeline" });
     expect(toggle).toHaveAttribute("aria-expanded", "false");
     fireEvent.click(toggle);
-    expect(screen.getByRole("button", { name: "Hide the full feed" })).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByRole("button", { name: "Day timeline" })).toHaveAttribute("aria-expanded", "true");
+    const list = screen.getByRole("list");
+    expect(toggle.getAttribute("aria-controls")).toBe(list.id);
+    expect(list.id).not.toBe("");
     expect(screen.getAllByRole("listitem")).toHaveLength(2);
+  });
+
+  it("the timeline strip has a text summary of the day", async () => {
+    serve(
+      [
+        { ...visible(0), kind: "captured", endedAtMs: BASE + 30 * MIN - 0 },
+        { ...visible(1), endedAtMs: BASE - MIN + 5 * MIN },
+        { kind: "away", eventId: 5, startedAtMs: BASE - 20 * MIN, endedAtMs: BASE - 10 * MIN, app: null, title: null, reason: null, count: 1 },
+      ],
+      "idle",
+    );
+    await mount(<Feed reviewing />);
+    const summary = screen.getByText(/^Captured 30m/);
+    expect(summary.className).toContain("sr-only");
+    expect(summary).toHaveTextContent("away 10m");
   });
 
   it("refreshes every 5 s while recording and on summary", async () => {

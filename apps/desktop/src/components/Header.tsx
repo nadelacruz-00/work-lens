@@ -36,7 +36,7 @@ export function Header({ evidenceSlot }: { evidenceSlot?: ReactNode }) {
     <div data-testid="header" data-tauri-drag-region className="flex h-full select-none items-center gap-4 px-4">
       <div data-tauri-drag-region className="flex min-w-0 flex-1 flex-col justify-center gap-0.5">
         <StatusPill />
-        {evidenceSlot && <div className="pointer-events-none truncate font-mono text-[13px] text-text">{evidenceSlot}</div>}
+        {evidenceSlot && <div className="pointer-events-none truncate font-mono text-[13px] text-text empty:hidden has-[>span:empty]:hidden">{evidenceSlot}</div>}
       </div>
       <div data-tauri-drag-region className="flex flex-1 justify-center">
         <span className="pointer-events-none font-mono text-sm text-text">{DATE.format(now)}</span>

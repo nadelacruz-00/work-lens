@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { Chip } from "../components/primitives/Chip";
 import { copy } from "../copy";
 import { fill, formatDuration, hhmm } from "../format";
@@ -34,7 +35,7 @@ const TEXT = "min-w-0 flex-1 truncate";
  * One feed row. Every string from the DTO is a React text node; hidden and away
  * rows never show a title even if the DTO carried one. `now` ends open rows.
  */
-export function FeedRow({ row, now }: { row: FeedRowView; now: number }) {
+function FeedItem({ row, now }: { row: FeedRowView; now: number }) {
   const duration = formatDuration((row.endedAtMs ?? now) - row.startedAtMs);
   const f = copy.feed;
   switch (row.kind) {
@@ -84,3 +85,22 @@ export function FeedRow({ row, now }: { row: FeedRowView; now: number }) {
     }
   }
 }
+
+const sameRow = (a: FeedRowView, b: FeedRowView) =>
+  a.kind === b.kind &&
+  a.eventId === b.eventId &&
+  a.startedAtMs === b.startedAtMs &&
+  a.endedAtMs === b.endedAtMs &&
+  a.app === b.app &&
+  a.title === b.title &&
+  a.reason === b.reason &&
+  a.count === b.count;
+
+/**
+ * Memoised on the row's fields: a refetch gives new objects with the same
+ * data, and only an open row (it ends "now") follows the 5 s clock tick.
+ */
+export const FeedRow = memo(
+  FeedItem,
+  (a, b) => sameRow(a.row, b.row) && (a.row.endedAtMs !== null || a.now === b.now),
+);

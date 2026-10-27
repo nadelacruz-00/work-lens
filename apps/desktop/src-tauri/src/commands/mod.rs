@@ -79,8 +79,12 @@ async fn discard_spilled(core: Core<'_>) -> Result<usize, CommandError> {
 }
 
 #[tauri::command]
-async fn get_feed(core: Core<'_>, before_ms: Option<i64>) -> Result<FeedPageView, CommandError> {
-    feed::get_feed(&core, before_ms).await
+async fn get_feed(
+    core: Core<'_>,
+    before_ms: Option<i64>,
+    before_id: Option<i64>,
+) -> Result<FeedPageView, CommandError> {
+    feed::get_feed(&core, before_ms, before_id).await
 }
 
 #[tauri::command]
@@ -94,8 +98,18 @@ async fn get_failed_batches(core: Core<'_>) -> Result<Vec<FailedBatchView>, Comm
 }
 
 #[tauri::command]
-async fn retry_with_fallback(core: Core<'_>) -> Result<usize, CommandError> {
-    feed::retry_with_fallback(&core).await
+async fn retry_batch(core: Core<'_>, batch_id: i64) -> Result<usize, CommandError> {
+    feed::retry_batch(&core, batch_id).await
+}
+
+#[tauri::command]
+async fn retry_batch_with_fallback(core: Core<'_>, batch_id: i64) -> Result<usize, CommandError> {
+    feed::retry_batch_with_fallback(&core, batch_id).await
+}
+
+#[tauri::command]
+async fn discard_batch(core: Core<'_>, batch_id: i64) -> Result<usize, CommandError> {
+    feed::discard_batch(&core, batch_id).await
 }
 
 #[tauri::command]
@@ -126,7 +140,9 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         get_feed,
         get_evidence,
         get_failed_batches,
-        retry_with_fallback,
+        retry_batch,
+        retry_batch_with_fallback,
+        discard_batch,
         open_link,
         quit_app,
     ]

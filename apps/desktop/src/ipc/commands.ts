@@ -6,6 +6,7 @@ import type {
   ConditionId,
   EvidenceView,
   FailedBatchView,
+  FeedCursor,
   FeedPageView,
   HeaderInfo,
   LinkId,
@@ -39,11 +40,16 @@ export const openLink = (id: LinkId): Promise<void> => call<void>("open_link", {
 /** Shuts the session down (rows closed, frames spilled encrypted), then exits. */
 export const quitApp = (): Promise<void> => call<void>("quit_app");
 
-/** One page (at most 200 rows) of today's feed, newest first; `beforeMs` asks for older rows. */
-export const getFeed = (beforeMs: number | null): Promise<FeedPageView> =>
-  call<FeedPageView>("get_feed", { beforeMs });
+/** One page (at most 200 rows) of today's feed, newest first; `before` is the previous page's cursor. */
+export const getFeed = (before: FeedCursor | null): Promise<FeedPageView> =>
+  call<FeedPageView>("get_feed", { beforeMs: before?.beforeMs ?? null, beforeId: before?.beforeId ?? null });
 export const getEvidence = (): Promise<EvidenceView> => call<EvidenceView>("get_evidence");
 export const getFailedBatches = (): Promise<FailedBatchView[]> =>
   call<FailedBatchView[]>("get_failed_batches");
-/** Tries the first fallback model once, then sends the failed batches again; resolves with the batches sent. */
-export const retryWithFallback = (): Promise<number> => call<number>("retry_with_fallback");
+/** Retry on one "Batch N" notice: that batch only. Resolves with the batches sent (0 or 1). */
+export const retryBatch = (batchId: number): Promise<number> => call<number>("retry_batch", { batchId });
+/** The same, trying the first fallback model for that send. */
+export const retryBatchWithFallback = (batchId: number): Promise<number> =>
+  call<number>("retry_batch_with_fallback", { batchId });
+/** Discards one batch's waiting frames; resolves with the frames discarded. */
+export const discardBatch = (batchId: number): Promise<number> => call<number>("discard_batch", { batchId });
