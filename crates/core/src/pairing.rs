@@ -406,15 +406,35 @@ impl fmt::Debug for ExtensionMessage {
     }
 }
 
-/// True the first time this process sees profile `id` reported from
-/// `reported` with a browser that cannot authorise it (ruling S11: warn
-/// once per pair, not on every event).
-fn first_mismatch(id: i64, reported: &str) -> bool {
-    static SEEN: OnceLock<Mutex<HashSet<(i64, String)>>> = OnceLock::new();
-    SEEN.get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert((id, reported.to_owned()))
+/// The (profile, reported browser) pairs already warned about (ruling S11:
+/// warn once per pair, not on every event). The app uses one set per
+/// process ([`admit`]); a test passes its own to [`admit_with`].
+#[derive(Debug, Default)]
+pub(crate) struct MismatchWarnings(Mutex<HashSet<(i64, String)>>);
+
+impl MismatchWarnings {
+    /// True the first time profile `id` is seen reported from `reported`.
+    fn first(&self, id: i64, reported: &str) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert((id, reported.to_owned()))
+    }
+
+    /// How many pairs were warned about.
+    #[cfg(test)]
+    fn warned(&self) -> usize {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+}
+
+/// The process's set.
+fn process_warnings() -> &'static MismatchWarnings {
+    static SEEN: OnceLock<MismatchWarnings> = OnceLock::new();
+    SEEN.get_or_init(MismatchWarnings::default)
 }
 
 /// What [`admit`] decided for one extension message.
@@ -442,13 +462,23 @@ pub enum Admission {
 /// [`TokenStatus::Approved`] (then `browser` is the bound browser),
 /// `profile` the allow-list name.
 pub fn admit(store: &Store, msg: &ExtensionMessage, at: Millis) -> Result<Admission, PairingError> {
+    admit_with(store, msg, at, process_warnings())
+}
+
+/// [`admit`] with the warn-once set `warnings`.
+pub(crate) fn admit_with(
+    store: &Store,
+    msg: &ExtensionMessage,
+    at: Millis,
+    warnings: &MismatchWarnings,
+) -> Result<Admission, PairingError> {
     let reported = msg.browser.as_deref().unwrap_or_default();
     let row = observe_row(store, reported, &msg.profile, &msg.token, at)?;
     let bound = browser_family(&row.browser);
     let browser =
         (bound.is_some() && bound == browser_family(reported)).then(|| row.browser.clone());
     if row.status == TokenStatus::Approved && browser.is_none() {
-        if first_mismatch(row.id, reported) {
+        if warnings.first(row.id, reported) {
             tracing::warn!(
                 profile_id = row.id,
                 bound = %row.browser,
@@ -831,33 +861,6 @@ mod tests {
         assert_eq!(approved(&store).unwrap()[0].browser, "zen");
     }
 
-    /// Log lines written while `f` runs (this thread only).
-    fn logs_of(f: impl FnOnce()) -> String {
-        use std::io::Write;
-        use std::sync::Mutex;
-
-        #[derive(Clone, Default)]
-        struct Buf(Arc<Mutex<Vec<u8>>>);
-        impl Write for Buf {
-            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(b);
-                Ok(b.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let buf = Buf::default();
-        let writer = buf.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .without_time()
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish();
-        tracing::subscriber::with_default(subscriber, f);
-        String::from_utf8(buf.0.lock().unwrap().clone()).unwrap()
-    }
-
     #[test]
     fn a_family_mismatch_is_warned_once_per_profile_and_reported_browser() {
         let (store, _) = setup();
@@ -868,11 +871,19 @@ mod tests {
             assert!(approve(&store, id, NOW).unwrap());
             ids.push(id);
         }
-        // Reported browsers unique to this test: the set is per process.
+        // This test's own warn-once set: other tests cannot have seen these
+        // pairs, whatever they report.
+        let warnings = MismatchWarnings::default();
         let from = |raw: &str, b: &str| {
-            admit(&store, &msg(Some(b), raw, BrowserKind::Focus, NOW), NOW).unwrap();
+            admit_with(
+                &store,
+                &msg(Some(b), raw, BrowserKind::Focus, NOW),
+                NOW,
+                &warnings,
+            )
+            .unwrap();
         };
-        let out = logs_of(|| {
+        let out = crate::test_logs::logs_of(|| {
             for _ in 0..3 {
                 from(TOKEN, "chromium-s11-a");
             }
@@ -881,12 +892,13 @@ mod tests {
             from(OTHER, "chromium-s11-a");
             from(TOKEN, "firefox");
         });
-        let warnings: Vec<&str> = out
+        let lines: Vec<&str> = out
             .lines()
             .filter(|l| l.contains("cannot authorise windows"))
             .collect();
-        assert_eq!(warnings.len(), 3, "{out}");
-        assert!(warnings.iter().all(|l| l.contains("WARN")), "{out}");
+        assert_eq!(warnings.warned(), 3, "three pairs");
+        assert_eq!(lines.len(), 3, "{out}");
+        assert!(lines.iter().all(|l| l.contains("WARN")), "{out}");
         assert!(!out.contains(TOKEN) && !out.contains(OTHER), "{out}");
         assert!(out.contains(&format!("profile_id={}", ids[1])), "{out}");
     }

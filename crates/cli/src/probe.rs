@@ -191,8 +191,14 @@ fn run_gnome(args: Gnome) -> Result<(), Failure> {
             .map_err(|e| fail(1, format!("cannot connect to {bus_name}: {e}")))?;
         eprintln!("worklens: link status {:?}", platform.status());
         if let Some(tray) = &tray {
-            platform.set_tray(tray).await;
-            eprintln!("worklens: panel status {} requested", tray_name(tray));
+            if platform.set_tray(tray).await {
+                eprintln!("worklens: panel status {} set", tray_name(tray));
+            } else {
+                eprintln!(
+                    "worklens: panel status {} not set (no paired extension)",
+                    tray_name(tray)
+                );
+            }
         }
         Ok::<_, Failure>(run_loop(&platform, &cfg, interrupt).await)
     })?;
@@ -236,6 +242,8 @@ fn event_line(event: &PlatformEvent) -> String {
                 SessionSignal::Unlocked => "Unlocked",
                 SessionSignal::Idle => "Idle",
                 SessionSignal::Active => "Active",
+                SessionSignal::Sleep => "Sleep",
+                SessionSignal::Wake => "Wake",
             }
         ),
         PlatformEvent::ExtensionGone => "event ExtensionGone".to_owned(),

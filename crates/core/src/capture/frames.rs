@@ -266,6 +266,10 @@ pub enum FrameNotice {
     /// A kept frame could not be stored (a store error); its bytes are
     /// gone. Raised by the session's sink, once per failure streak.
     FrameNotStored { event_id: i64, reason: String },
+    /// The disk is full (a store error for which `is_disk_full` holds), in
+    /// addition to the notice for the failed operation; once per failure
+    /// streak. The shell pauses capture as `disk_full`.
+    DiskFull,
 }
 
 /// Why frames were lost.
@@ -340,6 +344,9 @@ pub struct FrameStore {
     stopped: bool,
     /// Summarising has just stopped; taken by the host once.
     stop_signal: bool,
+    /// A [`FrameNotice::DiskFull`] was raised and no spill has succeeded
+    /// since (one notice per failure streak).
+    disk_full_noted: bool,
 }
 
 impl FrameStore {
@@ -366,6 +373,7 @@ impl FrameStore {
             discarded_events: BTreeSet::new(),
             stopped: false,
             stop_signal: false,
+            disk_full_noted: false,
         }
     }
 
@@ -465,6 +473,9 @@ impl FrameStore {
             ],
         )?;
         let id = store.conn().last_insert_rowid();
+        // The row grew the store: a full-disk streak is over (a failure
+        // found below, while sealing, raises a fresh notice).
+        self.disk_full_noted = false;
         let full = self.open.as_mut().is_some_and(|open| {
             open.frames.push(MemFrame {
                 id,
@@ -846,6 +857,7 @@ impl FrameStore {
             Ok(outgoing) => self.dispatch(store, open.id, open.frames, outgoing),
             Err(e) => {
                 tracing::error!(batch_id = open.id, error = %e, "batch not sent; spilling");
+                self.note_disk_full(&e);
                 self.fail_and_spill(store, open.id, open.frames, &format!("not sent: {e}"));
             }
         }
@@ -899,9 +911,13 @@ impl FrameStore {
             let frames = entry.map(|e| e.frames).unwrap_or_default();
             match self.store_success(store, batch_id, attempts, outcome.entries) {
                 // The frames' bytes are dropped here.
-                Ok(()) => drop(frames),
+                Ok(()) => {
+                    self.disk_full_noted = false;
+                    drop(frames);
+                }
                 Err(e) => {
                     tracing::error!(batch_id, error = %e, "batch result not stored; spilling");
+                    self.note_disk_full(&e);
                     self.fail_and_spill(
                         store,
                         batch_id,
@@ -994,11 +1010,24 @@ impl FrameStore {
         }
         if let Err(e) = self.spill(store, batch_id, frames) {
             tracing::error!(batch_id, error = %e, "frames not spilled");
+            self.note_disk_full(&e);
         }
         self.notices.push(FrameNotice::BatchError {
             batch_id,
             reason: reason.to_string(),
         });
+    }
+
+    /// Raises [`FrameNotice::DiskFull`] for a full-disk `e`, once per streak.
+    /// The streak is shared by the session's sink and every path of this
+    /// store, independent of any other failure streak, and ends at the next
+    /// write that grows storage (a frame row, a stored result, a spill). An
+    /// in-place state update (`sending`) does not end it.
+    pub fn note_disk_full(&mut self, e: &StoreError) {
+        if e.is_disk_full() && !self.disk_full_noted {
+            self.disk_full_noted = true;
+            self.notices.push(FrameNotice::DiskFull);
+        }
     }
 
     /// Spills `frames` of `batch_id` encrypted (spec 4d: only rows still
@@ -1090,6 +1119,7 @@ impl FrameStore {
                 reason: LossReason::EncryptionFailed,
             });
         }
+        self.disk_full_noted = false;
         if spilled > 0 {
             self.notices.push(FrameNotice::Spilled {
                 batch_id,

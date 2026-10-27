@@ -431,6 +431,7 @@ impl FrameSink for Storage {
                         reason: e.to_string(),
                     });
                 }
+                self.frames.note_disk_full(&e);
             }
         }
     }

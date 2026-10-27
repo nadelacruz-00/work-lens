@@ -9,6 +9,7 @@ pub mod introspect;
 mod keystore;
 mod pair_file;
 pub mod protocol;
+mod sleep;
 #[cfg(feature = "test-util")]
 pub mod testing;
 

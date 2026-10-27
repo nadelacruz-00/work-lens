@@ -574,6 +574,112 @@ async fn a_frame_the_store_cannot_take_raises_one_notice_per_streak() {
     );
 }
 
+#[tokio::test]
+async fn full_database_raises_one_disk_full_notice() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("worklens.db")).unwrap();
+    let h = harness_with(store, |_| {});
+    h.session.start().await.unwrap();
+    h.focus(win("code", "main.rs", 1, T0)).await;
+    // A real SQLITE_FULL: the page budget is the current size plus one, and
+    // each frame insert tries to grow the file by a megabyte.
+    h.session
+        .with_store(|s| {
+            s.conn()
+                .execute_batch("CREATE TABLE filler(b BLOB);")
+                .unwrap();
+            let pages: i64 = s
+                .conn()
+                .query_row("PRAGMA page_count", [], |r| r.get(0))
+                .unwrap();
+            s.conn()
+                .query_row(
+                    &format!("PRAGMA max_page_count = {}", pages + 1),
+                    [],
+                    |_| Ok(()),
+                )
+                .unwrap();
+            s.conn()
+                .execute_batch(
+                    "CREATE TRIGGER grow BEFORE INSERT ON frames
+                     BEGIN INSERT INTO filler VALUES (zeroblob(1000000)); END;",
+                )
+                .unwrap();
+        })
+        .await;
+    h.advance(1_500).await;
+    h.advance(MIN).await;
+    assert_eq!(h.capturer.calls(), 2, "two failing frame stores");
+    let notices = h.session.take_notices().await;
+    let disk_full = notices
+        .iter()
+        .filter(|n| matches!(n, FrameNotice::DiskFull))
+        .count();
+    assert_eq!(disk_full, 1, "{notices:?}");
+    assert_eq!(not_stored(&notices), 1, "the existing notice stays");
+}
+
+#[tokio::test]
+async fn a_busy_streak_does_not_hide_a_later_disk_full() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("worklens.db")).unwrap();
+    let h = harness_with(store, |_| {});
+    h.session.start().await.unwrap();
+    h.focus(win("code", "main.rs", 1, T0)).await;
+    h.session
+        .with_store(|s| {
+            s.conn()
+                .execute_batch(
+                    "CREATE TRIGGER no_frames BEFORE INSERT ON frames
+                     BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+                )
+                .unwrap();
+        })
+        .await;
+    h.advance(1_500).await;
+    let notices = h.session.take_notices().await;
+    assert_eq!(not_stored(&notices), 1);
+    assert!(!notices.iter().any(|n| matches!(n, FrameNotice::DiskFull)));
+
+    // Same failure streak (no frame stored since), now the disk fills up.
+    h.session
+        .with_store(|s| {
+            s.conn()
+                .execute_batch("DROP TRIGGER no_frames; CREATE TABLE filler(b BLOB);")
+                .unwrap();
+            let pages: i64 = s
+                .conn()
+                .query_row("PRAGMA page_count", [], |r| r.get(0))
+                .unwrap();
+            s.conn()
+                .query_row(
+                    &format!("PRAGMA max_page_count = {}", pages + 1),
+                    [],
+                    |_| Ok(()),
+                )
+                .unwrap();
+            s.conn()
+                .execute_batch(
+                    "CREATE TRIGGER grow BEFORE INSERT ON frames
+                     BEGIN INSERT INTO filler VALUES (zeroblob(1000000)); END;",
+                )
+                .unwrap();
+        })
+        .await;
+    h.advance(MIN).await;
+    let notices = h.session.take_notices().await;
+    assert_eq!(
+        not_stored(&notices),
+        0,
+        "the generic streak is not repeated"
+    );
+    let n = notices
+        .iter()
+        .filter(|n| matches!(n, FrameNotice::DiskFull))
+        .count();
+    assert_eq!(n, 1, "{notices:?}");
+}
+
 /// S4 final review I1, end to end: the work browser window is allowed, then
 /// focus moves to a personal window after the settle tick checked the gate
 /// but before the platform captured, and its FocusChanged is not routed

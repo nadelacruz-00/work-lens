@@ -120,27 +120,8 @@ async fn an_approved_profile_is_stored_and_allows_its_browsers_window() {
 
 #[tokio::test]
 async fn an_approved_profiles_message_from_another_browser_family_is_dropped() {
-    #[derive(Clone, Default)]
-    struct Buf(Arc<StdMutex<Vec<u8>>>);
-    impl std::io::Write for Buf {
-        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(b);
-            Ok(b.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let buf = Buf::default();
-    let writer = buf.clone();
     // The test runs on one thread (current-thread runtime).
-    let _logs = tracing::subscriber::set_default(
-        tracing_subscriber::fmt()
-            .without_time()
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish(),
-    );
+    let logs = crate::test_logs::LogCapture::start();
 
     let h = harness();
     paired(&h, "chromium", TOKEN).await;
@@ -166,7 +147,7 @@ async fn an_approved_profiles_message_from_another_browser_family_is_dropped() {
     h.advance(2 * MIN).await;
     assert_eq!(h.capturer.calls(), 0);
     h.assert_privacy().await;
-    let out = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    let out = logs.text();
     assert_eq!(
         out.lines()
             .filter(|l| l.contains("cannot authorise windows"))

@@ -315,3 +315,36 @@ async fn unhiding_an_app_records_and_captures_it_again() {
     assert!(!h.shell_rows().await.last().unwrap().hidden);
     h.assert_privacy().await;
 }
+
+#[tokio::test]
+async fn disk_full_pause_reason_round_trips() {
+    let h = harness();
+    assert_eq!(PauseReason::DiskFull.as_str(), "disk_full");
+    h.session.pause_capture(PauseReason::DiskFull).await;
+    h.session.pause_capture(PauseReason::SpendingCap).await;
+    assert_eq!(
+        h.session.status().await.capture_paused,
+        vec![PauseReason::SpendingCap, PauseReason::DiskFull]
+    );
+    h.session.resume_capture(PauseReason::DiskFull).await;
+    assert_eq!(
+        h.session.status().await.capture_paused,
+        vec![PauseReason::SpendingCap],
+        "only disk_full is cleared"
+    );
+    assert_eq!(h.keys.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn memory_frames_counts_the_frames_held_until_they_spill() {
+    let h = harness_with(Store::open_in_memory().unwrap(), |d| {
+        d.frames.batch_frames = 2;
+    });
+    assert_eq!(h.session.memory_frames().await, 0);
+    h.session.start().await.unwrap();
+    h.focus(win("code", "main.rs", 1, T0)).await;
+    h.advance(1_500).await; // one frame in the open batch
+    assert_eq!(h.session.memory_frames().await, 1);
+    assert_eq!(h.session.shutdown().await.unwrap(), 1);
+    assert_eq!(h.session.memory_frames().await, 0, "spilled at exit");
+}

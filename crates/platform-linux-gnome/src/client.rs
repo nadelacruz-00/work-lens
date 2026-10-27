@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 use worklens_core::BoxFuture;
 use worklens_core::secret::Secret;
@@ -34,6 +34,7 @@ use crate::pair_file::{default_pair_file_from_env, ensure_pair_file};
 use crate::protocol::{
     self, BUS_NAME, INTERFACE, INTERFACE_VERSION, OBJECT_PATH, SHELL_NAME, method, signal, wire,
 };
+use crate::sleep;
 
 /// Longer than the extension's 30 s window-pick timeout.
 const METHOD_TIMEOUT: Duration = Duration::from_secs(40);
@@ -41,12 +42,16 @@ const METHOD_TIMEOUT: Duration = Duration::from_secs(40);
 pub const DEFAULT_RELINK_INTERVAL: Duration = Duration::from_secs(5);
 /// Events buffered for a slow (or not yet attached) consumer.
 const QUEUE: usize = 256;
+/// Signals held back while a relink runs.
+const PENDING_CAP: usize = 512;
 
 /// Which bus to talk to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BusTarget {
     /// The user's session bus (production).
     Session,
+    /// The system bus (logind).
+    System,
     /// A bus at this address (tests use a private `dbus-daemon`).
     Address(String),
 }
@@ -60,6 +65,10 @@ pub struct GnomeConfig {
     /// At most one on-demand relink (from a capture or pick) per interval.
     /// Production uses [`DEFAULT_RELINK_INTERVAL`]; tests shorten it.
     pub relink_interval: Duration,
+    /// Where logind lives, for `PrepareForSleep`. `None` (from [`Self::new`])
+    /// subscribes to nothing; tests pass the private bus here so nothing
+    /// reaches the real system bus.
+    pub system_bus: Option<BusTarget>,
 }
 
 impl GnomeConfig {
@@ -69,6 +78,7 @@ impl GnomeConfig {
             pair_file,
             bus,
             relink_interval: DEFAULT_RELINK_INTERVAL,
+            system_bus: None,
         }
     }
 
@@ -76,7 +86,9 @@ impl GnomeConfig {
     /// (`$XDG_DATA_HOME` or `~/.local/share` + `gnome-shell/worklens/pair`).
     /// `None` when neither `XDG_DATA_HOME` nor `HOME` is usable.
     pub fn session_default() -> Option<Self> {
-        Some(Self::new(default_pair_file_from_env()?, BusTarget::Session))
+        let mut config = Self::new(default_pair_file_from_env()?, BusTarget::Session);
+        config.system_bus = Some(BusTarget::System);
+        Some(config)
     }
 }
 
@@ -150,14 +162,142 @@ struct Shared {
     /// Serialises (re)pairing; held across `GetInfo`/`Pair` so captures wait
     /// for a pairing in progress instead of failing.
     relink: tokio::sync::Mutex<()>,
-    events: mpsc::Sender<PlatformEvent>,
+    events: Arc<EventQueue>,
     tray: mpsc::Sender<TrayAction>,
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        // Ends the event stream once the platform's tasks are gone.
+        self.events.close();
+    }
+}
+
+struct QueueInner {
+    items: VecDeque<PlatformEvent>,
+    /// A `Focus` was dropped and the queue has not drained since.
+    overflowing: bool,
+    closed: bool,
+    /// The consumer's stream was dropped: nothing is queued any more.
+    detached: bool,
+}
+
+/// The event queue. Capacity [`QUEUE`], but session and liveness events
+/// (`Session`, `ExtensionGone`, `ExtensionBack`, `Link`) are never dropped:
+/// when full, the oldest queued `Focus` makes room, and with none queued
+/// the event is enqueued anyway. Only `Focus` is ever lost.
+pub(crate) struct EventQueue {
+    inner: Mutex<QueueInner>,
+    notify: Notify,
+}
+
+impl EventQueue {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(QueueInner {
+                items: VecDeque::new(),
+                overflowing: false,
+                closed: false,
+                detached: false,
+            }),
+            notify: Notify::new(),
+        }
+    }
+
+    pub(crate) fn push(&self, event: PlatformEvent) {
+        let mut q = lock(&self.inner);
+        if q.detached {
+            return;
+        }
+        if q.items.len() >= QUEUE
+            && let Some(at) = q
+                .items
+                .iter()
+                .position(|e| matches!(e, PlatformEvent::Focus(_)))
+        {
+            q.items.remove(at);
+            self.note_overflow(&mut q);
+        }
+        // With no Focus queued the event is enqueued anyway: a liveness
+        // event is never lost, and the newest Focus is never lost either
+        // (the queue then exceeds the cap by at most that one Focus; a later
+        // Focus replaces it).
+        q.items.push_back(event);
+        drop(q);
+        self.notify.notify_one();
+    }
+
+    /// One warning per overflow streak, never a payload.
+    fn note_overflow(&self, q: &mut QueueInner) {
+        if !std::mem::replace(&mut q.overflowing, true) {
+            tracing::warn!("platform event queue full; dropping the oldest focus events");
+        }
+    }
+
+    fn pop(&self) -> Option<PlatformEvent> {
+        let mut q = lock(&self.inner);
+        let item = q.items.pop_front();
+        if q.items.len() < QUEUE {
+            q.overflowing = false;
+        }
+        item
+    }
+
+    fn close(&self) {
+        lock(&self.inner).closed = true;
+        self.notify.notify_one();
+    }
+
+    fn is_closed(&self) -> bool {
+        lock(&self.inner).closed
+    }
+}
+
+impl Drop for EventStream {
+    fn drop(&mut self) {
+        let mut q = lock(&self.queue.inner);
+        q.detached = true;
+        q.items.clear();
+    }
+}
+
+/// The queue's single consumer.
+struct EventStream {
+    queue: Arc<EventQueue>,
+    wait: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+}
+
+impl futures_core::Stream for EventStream {
+    type Item = PlatformEvent;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<PlatformEvent>> {
+        let this = self.get_mut();
+        loop {
+            if let Some(event) = this.queue.pop() {
+                this.wait = None;
+                return Poll::Ready(Some(event));
+            }
+            if this.queue.is_closed() {
+                return Poll::Ready(None);
+            }
+            let queue = this.queue.clone();
+            let wait = this
+                .wait
+                .get_or_insert_with(|| Box::pin(async move { queue.notify.notified().await }));
+            // `notify_one` stores a permit, so a push between the pop above
+            // and this poll is not missed.
+            match wait.as_mut().poll(cx) {
+                Poll::Ready(()) => this.wait = None,
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
 }
 
 /// The GNOME backend.
 pub struct GnomePlatform {
     shared: Arc<Shared>,
-    events: Mutex<Option<mpsc::Receiver<PlatformEvent>>>,
+    events: Mutex<bool>,
     tray: Mutex<Option<mpsc::Receiver<TrayAction>>>,
     /// Dropped with the platform, which aborts the tasks.
     _tasks: Tasks,
@@ -185,11 +325,7 @@ impl GnomePlatform {
     /// capture errors and `ExtensionGone`/`ExtensionBack` events. Must be
     /// called inside a tokio runtime.
     pub async fn connect(config: GnomeConfig) -> Result<Self, CaptureError> {
-        let builder = match &config.bus {
-            BusTarget::Session => zbus::connection::Builder::session(),
-            BusTarget::Address(address) => zbus::connection::Builder::address(address.as_str()),
-        }
-        .map_err(|e| backend("D-Bus address", e))?;
+        let builder = bus_builder(&config.bus).map_err(|e| backend("D-Bus address", e))?;
         let conn = builder
             .method_timeout(METHOD_TIMEOUT)
             .build()
@@ -216,7 +352,8 @@ impl GnomePlatform {
         .await
         .map_err(|e| backend("D-Bus subscribe", e))?;
 
-        let (events_tx, events_rx) = mpsc::channel(QUEUE);
+        let events = Arc::new(EventQueue::new());
+        let system_bus = config.system_bus.clone();
         let (tray_tx, tray_rx) = mpsc::channel(QUEUE);
         let shared = Arc::new(Shared {
             conn,
@@ -234,7 +371,7 @@ impl GnomePlatform {
                 back_pending: false,
             }),
             relink: tokio::sync::Mutex::new(()),
-            events: events_tx,
+            events,
             tray: tray_tx,
         });
 
@@ -246,12 +383,17 @@ impl GnomePlatform {
         tasks.spawn(pump_signals(shared.clone(), signals));
         tasks.spawn(forward_owner_changes(ext_owner, control_tx.clone()));
         tasks.spawn(forward_owner_changes(shell_owner, control_tx));
+        if let Some(target) = &system_bus
+            && let Some((conn, stream)) = sleep::subscribe(target).await
+        {
+            tasks.spawn(sleep::pump(conn, stream, shared.events.clone()));
+        }
         shared.relink().await;
         tasks.spawn(supervise(shared.clone(), control_rx));
 
         Ok(Self {
             shared,
-            events: Mutex::new(Some(events_rx)),
+            events: Mutex::new(false),
             tray: Mutex::new(Some(tray_rx)),
             _tasks: tasks,
             keystore: SecretServiceKeystore::new(),
@@ -287,6 +429,15 @@ impl Drop for Tasks {
     }
 }
 
+/// A connection builder for `target`.
+pub(crate) fn bus_builder(target: &BusTarget) -> zbus::Result<zbus::connection::Builder<'_>> {
+    match target {
+        BusTarget::Session => zbus::connection::Builder::session(),
+        BusTarget::System => zbus::connection::Builder::system(),
+        BusTarget::Address(address) => zbus::connection::Builder::address(address.as_str()),
+    }
+}
+
 /// A stream of `NameOwnerChanged` for one name.
 async fn owner_changes(conn: &Connection, name: &str) -> Result<MessageStream, CaptureError> {
     let rule = MatchRule::builder()
@@ -319,7 +470,7 @@ async fn forward_owner_changes(
     }
 }
 
-async fn next_message(stream: &mut MessageStream) -> Option<zbus::Result<Message>> {
+pub(crate) async fn next_message(stream: &mut MessageStream) -> Option<zbus::Result<Message>> {
     std::future::poll_fn(|cx| futures_core::Stream::poll_next(Pin::new(&mut *stream), cx)).await
 }
 
@@ -388,8 +539,11 @@ fn owner_action(
 /// is checked against the owner it settled on.
 async fn pump_signals(shared: Arc<Shared>, mut stream: MessageStream) {
     let mut pending: VecDeque<Message> = VecDeque::new();
+    // One warning per relink, not per dropped message.
+    let mut warned = false;
     loop {
         if pending.is_empty() {
+            warned = false;
             match next_message(&mut stream).await {
                 Some(Ok(msg)) => pending.push_back(msg),
                 Some(Err(_)) => {}
@@ -405,7 +559,7 @@ async fn pump_signals(shared: Arc<Shared>, mut stream: MessageStream) {
                 }
             }
             msg = next_message(&mut stream) => match msg {
-                Some(Ok(msg)) => pending.push_back(msg),
+                Some(Ok(msg)) => hold(&mut pending, msg, &mut warned),
                 Some(Err(_)) => {}
                 None => return,
             },
@@ -413,11 +567,34 @@ async fn pump_signals(shared: Arc<Shared>, mut stream: MessageStream) {
     }
 }
 
+/// Holds `msg` for the end of a relink, keeping at most [`PENDING_CAP`]:
+/// on overflow the oldest `FocusChanged` goes, else the oldest message that
+/// is not a session signal (lock and idle state are kept), else the oldest.
+fn hold(pending: &mut VecDeque<Message>, msg: Message, warned: &mut bool) {
+    fn member_is(m: &Message, f: impl Fn(&str) -> bool) -> bool {
+        m.header().member().is_some_and(|m| f(m.as_str()))
+    }
+    if pending.len() >= PENDING_CAP {
+        let at = pending
+            .iter()
+            .position(|m| member_is(m, |n| n == signal::FOCUS_CHANGED))
+            .or_else(|| {
+                pending
+                    .iter()
+                    .position(|m| member_is(m, |n| protocol::session_signal(n).is_none()))
+            })
+            .unwrap_or(0);
+        pending.remove(at);
+        if !std::mem::replace(warned, true) {
+            tracing::warn!("signals held during a relink exceed the buffer; dropping the oldest");
+        }
+    }
+    pending.push_back(msg);
+}
+
 impl Shared {
     fn emit(&self, event: PlatformEvent) {
-        if let Err(mpsc::error::TrySendError::Full(_)) = self.events.try_send(event) {
-            tracing::warn!("platform event queue full; dropping an event");
-        }
+        self.events.push(event);
     }
 
     fn dispatch_signal(&self, msg: &Message) {
@@ -815,7 +992,18 @@ fn take_stream<T: Send + 'static>(
 impl Platform for GnomePlatform {
     /// Single consumer: the first call takes the stream.
     fn events(&self) -> BoxStream<'static, PlatformEvent> {
-        take_stream(&self.events, "events")
+        if std::mem::replace(&mut *lock(&self.events), true) {
+            tracing::warn!("events stream already taken; returning an empty stream");
+            return Box::pin(ChannelStream(mpsc::channel(1).1));
+        }
+        Box::pin(EventStream {
+            queue: self.shared.events.clone(),
+            wait: None,
+        })
+    }
+
+    fn relink(&self) -> BoxFuture<'_, ()> {
+        Box::pin(self.shared.relink())
     }
 
     fn capture_focused<'a>(
@@ -891,7 +1079,7 @@ impl Platform for GnomePlatform {
         }
     }
 
-    fn set_tray<'a>(&'a self, state: &'a TrayState) -> BoxFuture<'a, ()> {
+    fn set_tray<'a>(&'a self, state: &'a TrayState) -> BoxFuture<'a, bool> {
         Box::pin(async move {
             let shared = &self.shared;
             let (status, label) = protocol::tray_status(state);
@@ -904,13 +1092,19 @@ impl Platform for GnomePlatform {
                 })
                 .await;
             match result {
-                Ok(()) => {}
+                Ok(()) => true,
                 Err(
                     e @ (CaptureError::ExtensionGone
                     | CaptureError::ExtensionTooOld { .. }
                     | CaptureError::NotPaired),
-                ) => tracing::debug!("tray not updated: {e}"),
-                Err(e) => tracing::warn!("SetStatus failed: {e}"),
+                ) => {
+                    tracing::debug!("tray not updated: {e}");
+                    false
+                }
+                Err(e) => {
+                    tracing::warn!("SetStatus failed: {e}");
+                    false
+                }
             }
         })
     }
@@ -926,6 +1120,189 @@ mod tests {
     use super::*;
     use LinkStatus::{ExtensionGone, ExtensionTooOld, NotPaired, Paired};
     use OwnerAction::{Gone, Ignore, Relink};
+
+    fn held(member: &str, n: u32) -> Message {
+        Message::signal("/x", "org.example.I", member)
+            .unwrap()
+            .build(&n)
+            .unwrap()
+    }
+
+    fn held_n(m: &Message) -> u32 {
+        m.body().deserialize::<u32>().unwrap()
+    }
+
+    fn held_member(m: &Message) -> String {
+        m.header().member().unwrap().to_string()
+    }
+
+    fn focus_ev(n: usize) -> PlatformEvent {
+        PlatformEvent::Focus(worklens_platform::FocusEvent {
+            wm_class: None,
+            title: Some(format!("w{n}")),
+            pid: None,
+            window_id: None,
+            hidden: false,
+            hidden_reason: None,
+            ts_ms: n as i64,
+        })
+    }
+
+    fn titles(q: &EventQueue) -> Vec<String> {
+        lock(&q.inner)
+            .items
+            .iter()
+            .filter_map(|e| match e {
+                PlatformEvent::Focus(f) => f.title.clone(),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn queue_len(q: &EventQueue) -> usize {
+        lock(&q.inner).items.len()
+    }
+
+    #[test]
+    fn hold_keeps_the_newest_512_focus_messages() {
+        let mut pending = VecDeque::new();
+        let mut warned = false;
+        for n in 0..600 {
+            hold(&mut pending, held(signal::FOCUS_CHANGED, n), &mut warned);
+        }
+        assert_eq!(pending.len(), 512);
+        let kept: Vec<u32> = pending.iter().map(held_n).collect();
+        assert_eq!(kept, (88..600).collect::<Vec<_>>());
+        assert!(warned);
+    }
+
+    #[test]
+    fn hold_evicts_the_oldest_focus_before_anything_else() {
+        let mut pending = VecDeque::new();
+        let mut warned = false;
+        hold(&mut pending, held(signal::LOCKED, 0), &mut warned);
+        for n in 1..512 {
+            hold(&mut pending, held(signal::FOCUS_CHANGED, n), &mut warned);
+        }
+        hold(&mut pending, held(signal::IDLE, 512), &mut warned);
+        assert_eq!(pending.len(), 512);
+        assert_eq!(held_n(&pending[0]), 0, "Locked survives");
+        assert_eq!(held_n(&pending[1]), 2, "oldest focus (1) went");
+    }
+
+    #[test]
+    fn hold_without_focus_evicts_the_oldest_non_session_message_first() {
+        let mut pending = VecDeque::new();
+        let mut warned = false;
+        hold(&mut pending, held(signal::LOCKED, 0), &mut warned);
+        hold(&mut pending, held(signal::MENU_ACTION, 1), &mut warned);
+        for n in 2..512 {
+            hold(&mut pending, held(signal::UNLOCKED, n), &mut warned);
+        }
+        hold(&mut pending, held(signal::ACTIVE, 512), &mut warned);
+        assert_eq!(pending.len(), 512);
+        assert_eq!(held_member(&pending[0]), signal::LOCKED);
+        assert!(
+            pending.iter().all(|m| held_n(m) != 1),
+            "the MenuAction was evicted, no session signal"
+        );
+    }
+
+    #[test]
+    fn hold_with_only_session_signals_evicts_the_oldest() {
+        let mut pending = VecDeque::new();
+        let mut warned = false;
+        for n in 0..512 {
+            hold(&mut pending, held(signal::IDLE, n), &mut warned);
+        }
+        hold(&mut pending, held(signal::ACTIVE, 512), &mut warned);
+        assert_eq!(pending.len(), 512);
+        assert_eq!(held_n(&pending[0]), 1);
+        assert_eq!(held_n(&pending[511]), 512);
+    }
+
+    #[test]
+    fn hold_warns_once_per_relink() {
+        let mut pending = VecDeque::new();
+        let mut warned = false;
+        for n in 0..511 {
+            hold(&mut pending, held(signal::FOCUS_CHANGED, n), &mut warned);
+        }
+        assert!(!warned);
+        hold(&mut pending, held(signal::FOCUS_CHANGED, 511), &mut warned);
+        assert!(!warned, "at the cap, nothing dropped yet");
+        hold(&mut pending, held(signal::FOCUS_CHANGED, 512), &mut warned);
+        assert!(warned);
+        // Later overflows keep the flag (the pump resets it per relink).
+        hold(&mut pending, held(signal::FOCUS_CHANGED, 513), &mut warned);
+        assert!(warned);
+    }
+
+    #[test]
+    fn a_full_queue_of_focus_drops_the_oldest_focus() {
+        let q = EventQueue::new();
+        for n in 0..300 {
+            q.push(focus_ev(n));
+        }
+        assert_eq!(queue_len(&q), 256);
+        assert_eq!(
+            titles(&q),
+            (44..300).map(|n| format!("w{n}")).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn link_events_are_never_dropped_and_keep_their_order() {
+        use worklens_platform::LinkStatus as L;
+        let q = EventQueue::new();
+        for n in 0..300 {
+            q.push(PlatformEvent::Link(L::TooOld { need: 1, found: n }));
+        }
+        assert_eq!(queue_len(&q), 300);
+        let found: Vec<u32> = lock(&q.inner)
+            .items
+            .iter()
+            .map(|e| match e {
+                PlatformEvent::Link(L::TooOld { found, .. }) => *found,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(found, (0..300).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn the_newest_focus_is_kept_even_when_only_liveness_events_fill_the_queue() {
+        let q = EventQueue::new();
+        for _ in 0..256 {
+            q.push(PlatformEvent::Session(
+                worklens_platform::SessionSignal::Idle,
+            ));
+        }
+        q.push(focus_ev(1));
+        assert_eq!(titles(&q), ["w1"]);
+        assert_eq!(queue_len(&q), 257);
+        // A later Focus replaces the excess one: at most one over the cap.
+        q.push(focus_ev(2));
+        assert_eq!(titles(&q), ["w2"]);
+        assert_eq!(queue_len(&q), 257);
+    }
+
+    #[test]
+    fn a_dropped_stream_detaches_the_queue() {
+        let q = Arc::new(EventQueue::new());
+        q.push(focus_ev(0));
+        let stream = EventStream {
+            queue: q.clone(),
+            wait: None,
+        };
+        drop(stream);
+        assert_eq!(queue_len(&q), 0);
+        for n in 0..1000 {
+            q.push(focus_ev(n));
+            q.push(PlatformEvent::ExtensionGone);
+        }
+        assert_eq!(queue_len(&q), 0, "nothing accumulates without a consumer");
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_repair_that_finds_a_new_owner_checks_its_version_before_pairing() {

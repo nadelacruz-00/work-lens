@@ -38,6 +38,10 @@ pub enum SessionSignal {
     Unlocked,
     Idle,
     Active,
+    /// The machine is about to sleep (logind `PrepareForSleep(true)`).
+    Sleep,
+    /// The machine woke (logind `PrepareForSleep(false)`).
+    Wake,
 }
 
 /// The settled link to a present backend helper (the GNOME Shell extension).
