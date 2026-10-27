@@ -12,6 +12,7 @@ use crate::ui::{
     EvidenceView, FailedBatchView, FeedPageView, HeaderInfo, PairingState, SessionView,
 };
 
+pub mod calendar;
 pub mod day;
 pub mod feed;
 pub mod notices;
@@ -94,6 +95,15 @@ async fn get_costs(
 #[tauri::command]
 async fn set_spend_cap(core: Core<'_>, usd: f64) -> Result<crate::costs::CostsView, CommandError> {
     crate::costs::set_spend_cap(&core, usd).await
+}
+
+#[tauri::command]
+async fn get_calendar(
+    core: Core<'_>,
+    mode: calendar::GridMode,
+    anchor: String,
+) -> Result<calendar::CalendarView, CommandError> {
+    calendar::get_calendar(&core, mode, anchor).await
 }
 
 #[tauri::command]
@@ -379,6 +389,7 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         discard_spilled,
         get_feed,
         get_costs,
+        get_calendar,
         set_spend_cap,
         get_evidence,
         get_failed_batches,

@@ -125,6 +125,12 @@ describe("commands", () => {
     ]);
   });
 
+  it("getCalendar calls get_calendar with the mode and anchor", async () => {
+    mock.handle("get_calendar", () => null);
+    await commands.getCalendar("month", "2025-10-24");
+    expect(mock.calls).toEqual([{ cmd: "get_calendar", args: { mode: "month", anchor: "2025-10-24" } }]);
+  });
+
   it("a rejected command surfaces the CommandError", async () => {
     mock.handle("start_session", () => {
       throw { code: "degraded", message: "Recording needs the WorkLens GNOME Shell extension." };

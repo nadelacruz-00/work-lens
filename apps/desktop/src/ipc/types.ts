@@ -388,3 +388,45 @@ export interface CostsView {
   bars: CostBar[];
   rows: CostRowView[];
 }
+
+export type GridMode = "week" | "month";
+
+export interface AwayBlockView {
+  startMs: number;
+  endMs: number;
+}
+
+export interface ProjectMinutesView {
+  /** `null` for Unassigned. */
+  projectId: number | null;
+  name: string;
+  minutes: number;
+}
+
+export interface DaySummaryView {
+  /** `YYYY-MM-DD`, local. */
+  day: string;
+  workMinutes: number;
+  hiddenMinutes: number;
+  away: AwayBlockView[];
+  projects: ProjectMinutesView[];
+}
+
+export interface OverworkView {
+  kind: "week" | "day";
+  minutes: number;
+  /** `YYYY-MM-DD` of the long day; `null` for a week. */
+  day: string | null;
+}
+
+/** The anchor's week or month: per-day figures, the week's total against capacity, the notice and project totals. */
+export interface CalendarView {
+  mode: GridMode;
+  /** Today, `YYYY-MM-DD` local. */
+  today: string;
+  days: DaySummaryView[];
+  weekMinutes: number;
+  capacityHours: number;
+  overwork: OverworkView | null;
+  projects: ProjectMinutesView[];
+}

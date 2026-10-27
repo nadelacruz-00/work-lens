@@ -36,3 +36,21 @@ export function formatDuration(ms: number): string {
 /** Fills `{name}` placeholders of a copy template. */
 export const fill = (template: string, values: Record<string, string | number>): string =>
   template.replace(/\{(\w+)\}/g, (_, k: string) => String(values[k] ?? ""));
+
+/** Hours with at most one decimal, no trailing `.0`: `41`, `32.5`. */
+export function hoursLabel(minutes: number): string {
+  const h = Math.round((Math.max(0, minutes) / 60) * 10) / 10;
+  return String(h);
+}
+
+/** `YYYY-MM-DD` as a local date at noon (safe across DST edges). */
+export function parseDay(day: string): Date {
+  const [y = 1970, m = 1, d = 1] = day.split("-").map(Number);
+  return new Date(y, m - 1, d, 12);
+}
+
+/** A local date as `YYYY-MM-DD`. */
+export function dayString(d: Date): string {
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}

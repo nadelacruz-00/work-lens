@@ -1,0 +1,54 @@
+import { render, screen } from "@testing-library/react";
+import { describe, expect, it } from "vitest";
+import { daySummary } from "../test/calendar-fixture";
+import { CapacityRing } from "./CapacityRing";
+import { MonthGrid } from "./MonthGrid";
+import { ProjectBreakdown } from "./ProjectBreakdown";
+import { WeekGrid } from "./WeekGrid";
+
+describe("calendar parts", () => {
+  it("ring has an accessible name", () => {
+    render(<CapacityRing minutes={1950} capacityHours={40} />);
+    const ring = screen.getByRole("img", { name: "32.5 h of 40 h tracked this week" });
+    expect(ring).toHaveTextContent("32.5 h");
+    expect(ring).toHaveTextContent("of 40 h");
+    expect(ring.querySelector("[data-fill]")).not.toBeNull();
+  });
+
+  it("ring caps its arc at full when over capacity", () => {
+    const { container } = render(<CapacityRing minutes={3000} capacityHours={40} />);
+    const arc = container.querySelector("[data-fill]");
+    expect(arc?.getAttribute("stroke-dashoffset")).toBe("0");
+  });
+
+  it("away block label", () => {
+    const start = new Date(2025, 9, 22, 12, 0).getTime();
+    const day = daySummary("2025-10-22", 300, { away: [{ startMs: start, endMs: start + 25 * 60_000 }] });
+    render(<WeekGrid days={[day]} today="2025-10-22" />);
+    const block = screen.getByText("away 25 min");
+    expect(block.closest("[data-away]")?.className).toContain("wl-stripes");
+  });
+
+  it("breakdown bars are proportional", () => {
+    const { container } = render(
+      <ProjectBreakdown
+        projects={[
+          { projectId: 1, name: "Client A", minutes: 400 },
+          { projectId: 2, name: "Project B", minutes: 100 },
+        ]}
+      />,
+    );
+    const bars = [...container.querySelectorAll<HTMLElement>("[data-bar]")];
+    expect(bars.map((b) => b.style.width)).toEqual(["100%", "25%"]);
+    expect(screen.getByText("Client A")).toBeInTheDocument();
+    expect(screen.getByText("6h 40m")).toBeInTheDocument();
+  });
+
+  it("month grid starts on Monday", () => {
+    // 2025-10-01 is a Wednesday: two blank cells lead.
+    const days = Array.from({ length: 31 }, (_, i) => daySummary(`2025-10-${String(i + 1).padStart(2, "0")}`));
+    const { container } = render(<MonthGrid days={days} today="2025-10-24" />);
+    expect(container.querySelectorAll("[data-blank]")).toHaveLength(2);
+    expect(container.querySelectorAll("[data-day-cell]")).toHaveLength(31);
+  });
+});

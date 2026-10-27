@@ -4,6 +4,7 @@
 import { call } from "./bridge";
 import type {
   BatchProgress,
+  CalendarView,
   CaptureSettingsView,
   ChartRange,
   ConditionId,
@@ -14,6 +15,7 @@ import type {
   FailedBatchView,
   FeedCursor,
   FeedPageView,
+  GridMode,
   GroupKind,
   HeaderInfo,
   HelperStatus,
@@ -146,3 +148,7 @@ export const getSetup = (includeHelper: boolean): Promise<SetupState> => call<Se
 export const getCosts = (range: ChartRange): Promise<CostsView> => call<CostsView>("get_costs", { range });
 /** Saves the monthly cap (a `validation` error carries the inline copy) and pauses or resumes recording at once. */
 export const setSpendCap = (usd: number): Promise<CostsView> => call<CostsView>("set_spend_cap", { usd });
+
+/** The week or month around `anchor` (a local `YYYY-MM-DD`); rejects `validation` for anything else. */
+export const getCalendar = (mode: GridMode, anchor: string): Promise<CalendarView> =>
+  call<CalendarView>("get_calendar", { mode, anchor });

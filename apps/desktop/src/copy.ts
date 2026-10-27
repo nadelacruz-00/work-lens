@@ -413,6 +413,25 @@ export const copy = {
     },
     openOpenRouter: "Open OpenRouter",
   },
+  // Workload & Calendar (views/Calendar.tsx, calendar/*.tsx). `{h}` is hours with at most one
+  // decimal ("32.5"), `{capacity}` whole hours, `{n}` whole minutes.
+  calendar: {
+    grid: { label: "Calendar grid", week: "Week", month: "Month" },
+    previous: "Previous",
+    next: "Next",
+    ring: { label: "{h} h of {capacity} h tracked this week", centre: "{h} h", of: "of {capacity} h" },
+    firstWeek: "No tracked days yet \u00b7 this week fills in as you record",
+    overwork: {
+      week: "Over capacity: {h} h tracked this week against {capacity} h",
+      day: "Long day: {h} h on {weekday}",
+    },
+    away: "away {n} min",
+    dayColumn: "{weekday} {date}, {tracked} tracked",
+    projects: "Projects",
+    noProjects: "No project time in this range.",
+    loadFailed: "Couldn't read the calendar.",
+    retry: "Retry",
+  },
   // Settings sections (settings/*.tsx). `{usage}` and `{limit}` have two decimals.
   settings: {
     openrouter: {
