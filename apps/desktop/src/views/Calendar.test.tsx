@@ -11,15 +11,21 @@ vi.mock("../ipc/bridge");
 
 let bridge: BridgeMock;
 const flush = () => act(async () => {});
+let today = "2025-10-24";
 const calls = () => bridge.calls.filter((c) => c.cmd === "get_calendar");
 
 beforeEach(() => {
+  today = "2025-10-24";
   mockWidth(1400);
   bridge = installBridgeMock();
   bridge.handle("get_notices", () => ({ seq: 0, active: [] }));
   bridge.handle("get_calendar", () => calendarView());
+  bridge.handle("get_day_overview", () => ({ today, hasDraft: false, yesterday: null }));
 });
-afterEach(() => bridge.reset());
+afterEach(() => {
+  bridge.reset();
+  vi.useRealTimers();
+});
 
 async function mount() {
   const out = render(
@@ -94,6 +100,7 @@ describe("Calendar", () => {
   it("arrows move the anchor by a week", async () => {
     await mount();
     const first = (calls()[0]?.args as { anchor: string }).anchor;
+    expect(first).toBe("2025-10-24");
     fireEvent.click(screen.getByRole("button", { name: "Next" }));
     await flush();
     const next = (calls().at(-1)?.args as { anchor: string }).anchor;
@@ -102,5 +109,35 @@ describe("Calendar", () => {
     fireEvent.click(screen.getByRole("button", { name: "Previous" }));
     await flush();
     expect((calls().at(-1)?.args as { anchor: string }).anchor).toBe(first);
+  });
+
+  it("the first anchor is the backend's today, not the browser's", async () => {
+    today = "2031-03-09";
+    await mount();
+    expect(calls()[0]?.args).toMatchObject({ mode: "week", anchor: "2031-03-09" });
+  });
+
+  it("reloads on session and summary events", async () => {
+    await mount();
+    const n = calls().length;
+    act(() => bridge.emit("session", {}));
+    await flush();
+    expect(calls()).toHaveLength(n + 1);
+    act(() => bridge.emit("summary", {}));
+    await flush();
+    expect(calls()).toHaveLength(n + 2);
+  });
+
+  it("a view left open across midnight moves to the new day", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    await mount();
+    bridge.handle("get_calendar", (a) => calendarView({ today: a.anchor }));
+    today = "2025-10-25";
+    await act(async () => {
+      vi.advanceTimersByTime(60_000);
+    });
+    await flush();
+    expect(calls().at(-1)?.args).toMatchObject({ anchor: "2025-10-25" });
+    expect(document.querySelector("[data-today]")).toHaveAttribute("data-day", "2025-10-25");
   });
 });

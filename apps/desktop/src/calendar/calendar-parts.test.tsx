@@ -29,6 +29,23 @@ describe("calendar parts", () => {
     expect(block.closest("[data-away]")?.className).toContain("wl-stripes");
   });
 
+  it("work and away blocks are positioned by time on one day timeline", () => {
+    const at = (h: number, m = 0) => new Date(2025, 9, 22, h, m).getTime();
+    const day = daySummary("2025-10-22", 120, {
+      work: [{ startMs: at(9), endMs: at(11) }],
+      away: [{ startMs: at(12), endMs: at(12, 25) }],
+    });
+    const { container } = render(<WeekGrid days={[day]} today="2025-10-22" />);
+    const lines = container.querySelectorAll("[data-timeline]");
+    expect(lines).toHaveLength(1);
+    const work = lines[0]?.querySelector<HTMLElement>("[data-work]");
+    const away = lines[0]?.querySelector<HTMLElement>("[data-away]");
+    expect(parseFloat(work?.style.top ?? "")).toBeCloseTo(37.5, 1);
+    expect(parseFloat(work?.style.height ?? "")).toBeCloseTo(8.33, 1);
+    expect(parseFloat(away?.style.top ?? "")).toBeCloseTo(50, 1);
+    expect(parseFloat(away?.style.height ?? "")).toBeCloseTo(1.74, 1);
+  });
+
   it("breakdown bars are proportional", () => {
     const { container } = render(
       <ProjectBreakdown

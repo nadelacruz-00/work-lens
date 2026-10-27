@@ -4,8 +4,8 @@ import type { ProjectMinutesView } from "../ipc/types";
 
 /** Horizontal bars, one per project, sized against the longest; mono minutes at the end. */
 export function ProjectBreakdown({ projects }: { projects: ProjectMinutesView[] }) {
-  const max = Math.max(...projects.map((p) => p.minutes), 0);
   if (projects.length === 0) return <p className="text-sm text-muted">{copy.calendar.noProjects}</p>;
+  const max = Math.max(...projects.map((p) => p.minutes), 0);
   return (
     <ul className="flex min-w-0 flex-col gap-3">
       {projects.map((p) => (

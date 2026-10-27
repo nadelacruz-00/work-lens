@@ -6,6 +6,7 @@ export const daySummary = (day: string, workMinutes = 0, over: Partial<DaySummar
   day,
   workMinutes,
   hiddenMinutes: 0,
+  work: [],
   away: [],
   projects: workMinutes > 0 ? [{ projectId: 1, name: "Client A", minutes: workMinutes }] : [],
   ...over,

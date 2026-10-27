@@ -19,6 +19,13 @@ pub struct AwayBlock {
     pub end_ms: Millis,
 }
 
+/// A stretch of tracked work, clipped to the day.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkBlock {
+    pub start_ms: Millis,
+    pub end_ms: Millis,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectMinutes {
     /// `None` for Unassigned.
@@ -32,20 +39,24 @@ pub struct DaySummary {
     pub day: NaiveDate,
     pub work_minutes: i64,
     pub hidden_minutes: i64,
+    /// Merged work stretches (visible shell and manual rows), clipped to the
+    /// day and, for an open row, to now.
+    pub work: Vec<WorkBlock>,
     pub away: Vec<AwayBlock>,
     pub projects: Vec<ProjectMinutes>,
 }
 
 /// The summary of `day`. Minutes come from `pass2::build_input` (work is the
-/// union of each project's visible spans, so overlapping rows count once);
-/// away blocks are the away rows clipped to the day, an open one ending at
-/// `now_ms`.
+/// union of each project's visible spans, so overlapping rows count once)
+/// with every open row counted up to `now_ms`, as `render_day` shows it;
+/// pass2 itself sees open rows as empty. Away and work blocks are the rows
+/// clipped to the day, an open one ending at `now_ms`.
 pub fn day_summary(
     store: &Store,
     day: &DayRange,
     now_ms: Millis,
 ) -> Result<DaySummary, StoreError> {
-    let input = pass2::build_input(store, day, Vec::new(), None)?;
+    let input = input_with_open_rows(store, day, now_ms)?;
     let projects = input
         .project_summaries
         .iter()
@@ -60,43 +71,73 @@ pub fn day_summary(
         day: day.day,
         work_minutes: input.work_minutes(),
         hidden_minutes: input.hidden_minutes,
-        away: away_blocks(store, day, now_ms)?,
+        work: spans(store, day, now_ms, false)?
+            .into_iter()
+            .map(|(start_ms, end_ms)| WorkBlock { start_ms, end_ms })
+            .collect(),
+        away: spans(store, day, now_ms, true)?
+            .into_iter()
+            .map(|(start_ms, end_ms)| AwayBlock { start_ms, end_ms })
+            .collect(),
         projects,
     })
 }
 
-/// Away rows overlapping the day, oldest first, clipped to it. A row that
-/// ended exactly at the day's start belongs to the day before.
-fn away_blocks(
+/// `pass2::build_input` over the day as if every open row had ended at
+/// `now_ms` (never before its own start), so an open row is attributed to
+/// its project by the same rules as a closed one. The rows are closed inside
+/// a savepoint that is always rolled back: the store is unchanged.
+fn input_with_open_rows(
     store: &Store,
     day: &DayRange,
     now_ms: Millis,
-) -> Result<Vec<AwayBlock>, StoreError> {
+) -> Result<pass2::Pass2Input, StoreError> {
+    let conn = store.conn();
+    conn.execute_batch("SAVEPOINT calendar_open_rows")?;
+    let built = conn
+        .execute(
+            "UPDATE events SET ended_at = max(?1, started_at) WHERE ended_at IS NULL",
+            params![now_ms],
+        )
+        .map_err(StoreError::from)
+        .and_then(|_| pass2::build_input(store, day, Vec::new(), None));
+    conn.execute_batch("ROLLBACK TO calendar_open_rows; RELEASE calendar_open_rows")?;
+    built
+}
+
+/// Merged `(start, end)` stretches of the day's rows, oldest first, clipped
+/// to the day: away rows when `away`, else visible (not hidden, not away)
+/// shell and manual rows. A row that ended exactly at the day's start belongs
+/// to the day before; an open row ends at `now_ms`.
+fn spans(
+    store: &Store,
+    day: &DayRange,
+    now_ms: Millis,
+    away: bool,
+) -> Result<Vec<(Millis, Millis)>, StoreError> {
     let mut stmt = store.conn().prepare(
         "SELECT started_at, ended_at FROM events
-         WHERE afk = 1 AND hidden = 0 AND source != 'browser'
+         WHERE hidden = 0 AND afk = ?4 AND source != 'browser'
            AND started_at < ?2 AND coalesce(ended_at, ?3) > ?1
          ORDER BY started_at, id",
     )?;
-    let rows = stmt.query_map(params![day.start_ms, day.end_ms, now_ms], |r| {
+    let rows = stmt.query_map(params![day.start_ms, day.end_ms, now_ms, away], |r| {
         Ok((r.get::<_, Millis>(0)?, r.get::<_, Option<Millis>>(1)?))
     })?;
-    let mut out = Vec::<AwayBlock>::new();
+    let mut out: Vec<(Millis, Millis)> = Vec::new();
     for row in rows {
         let (start, end) = row?;
-        let block = AwayBlock {
-            start_ms: start.max(day.start_ms),
-            end_ms: end.unwrap_or(now_ms).min(day.end_ms),
-        };
-        if block.end_ms <= block.start_ms {
+        let (start, end) = (
+            start.max(day.start_ms),
+            end.unwrap_or(now_ms).min(day.end_ms),
+        );
+        if end <= start {
             continue;
         }
         // Overlapping rows (a stale open row) show as one block.
         match out.last_mut() {
-            Some(last) if block.start_ms <= last.end_ms => {
-                last.end_ms = last.end_ms.max(block.end_ms);
-            }
-            _ => out.push(block),
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => out.push((start, end)),
         }
     }
     Ok(out)
@@ -294,5 +335,70 @@ mod tests {
         assert_eq!(total, 20 * 510);
         let weekend = day_summary(&store, &range(5), D + 40 * 24 * H).unwrap();
         assert_eq!(weekend.work_minutes, 0);
+    }
+
+    #[test]
+    fn an_open_row_counts_up_to_now_like_render_day() {
+        let clock = FakeClock::new(D + 10 * H + 30 * MIN);
+        let store = Store::open_in_memory().unwrap();
+        raw(&store, "code", D + 8 * H, Some(D + 9 * H), false);
+        raw(&store, "term", D + 9 * H, None, false);
+        let s = day_summary(&store, &range(0), clock.now_ms()).unwrap();
+        let text = render_day(&store, Some(s.day), 0, &clock).unwrap();
+        assert_eq!(
+            text,
+            "08:00\u{2013}09:00  code  t\n09:00\u{2013}10:30  term  t\n"
+        );
+        assert_eq!(s.work_minutes, 60 + 90);
+        assert_eq!(s.projects[0].minutes, 150);
+        // The store is untouched: the row is still open.
+        let open: i64 = store
+            .conn()
+            .query_row(
+                "SELECT count(*) FROM events WHERE ended_at IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(open, 1);
+        // Past the day's end the open row stops at midnight.
+        let next = day_summary(&store, &range(0), D + 40 * H).unwrap();
+        assert_eq!(next.work_minutes, 60 + 15 * 60);
+        // An open row started after "now" adds nothing.
+        let early = day_summary(&store, &range(0), D + 8 * H).unwrap();
+        assert_eq!(early.work_minutes, 60);
+    }
+
+    #[test]
+    fn work_blocks_merge_and_clip_to_the_day() {
+        let store = Store::open_in_memory().unwrap();
+        raw(&store, "a", D - 2 * H, Some(D + H), false);
+        raw(&store, "b", D + 30 * MIN, Some(D + 2 * H), false);
+        raw(&store, "c", D + 2 * H, Some(D + 3 * H), false);
+        raw(&store, "d", D + 5 * H, Some(D + 6 * H), false);
+        raw(&store, "away", D + 3 * H, Some(D + 5 * H), true);
+        store
+            .conn()
+            .execute(
+                "INSERT INTO events (source, started_at, ended_at, hidden, hidden_reason)
+                 VALUES ('shell', ?1, ?2, 1, 'hidden_app')",
+                params![D + 7 * H, D + 8 * H],
+            )
+            .unwrap();
+        raw(&store, "open", D + 23 * H, None, false);
+        let s = day_summary(&store, &range(0), D + 23 * H + 30 * MIN).unwrap();
+        let blocks: Vec<(Millis, Millis)> = s.work.iter().map(|b| (b.start_ms, b.end_ms)).collect();
+        assert_eq!(
+            blocks,
+            vec![
+                (D, D + 3 * H),
+                (D + 5 * H, D + 6 * H),
+                (D + 23 * H, D + 23 * H + 30 * MIN),
+            ]
+        );
+        assert_eq!(s.away.len(), 1);
+        // Ended exactly at midnight: not on the next day.
+        let next = day_summary(&store, &range(1), D + 30 * H).unwrap();
+        assert!(next.work.iter().all(|b| b.start_ms >= D + 24 * H));
     }
 }

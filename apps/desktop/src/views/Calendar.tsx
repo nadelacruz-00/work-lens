@@ -8,7 +8,8 @@ import { Segmented } from "../components/primitives/Segmented";
 import { SurfaceCard } from "../components/primitives/SurfaceCard";
 import { copy } from "../copy";
 import { dayString, fill, hoursLabel, parseDay } from "../format";
-import { getCalendar } from "../ipc/commands";
+import { subscribe } from "../ipc/bridge";
+import { getCalendar, getDayOverview } from "../ipc/commands";
 import type { CalendarView, GridMode } from "../ipc/types";
 import { useCommand } from "../notices/NoticeHost";
 
@@ -44,12 +45,17 @@ function rangeTitle(view: CalendarView): string {
 export function Calendar() {
   const command = useCommand();
   const [mode, setMode] = useState<GridMode>("week");
-  const [anchor, setAnchor] = useState(() => dayString(new Date()));
+  // Local "today" comes from the backend's zone; null until it answers.
+  const [anchor, setAnchor] = useState<string | null>(null);
   const [view, setView] = useState<CalendarView | null>(null);
   const [failed, setFailed] = useState(false);
   const latest = useRef(0);
+  const anchorRef = useRef<string | null>(null);
+  const todayRef = useRef<string | null>(null);
+  anchorRef.current = anchor;
 
   const load = useCallback(() => {
+    if (anchor === null) return;
     const ticket = ++latest.current;
     void getCalendar(mode, anchor)
       .then((v) => {
@@ -65,6 +71,57 @@ export function Calendar() {
   }, [mode, anchor, command]);
   useEffect(load, [load]);
 
+  // Today from the backend: the first anchor, and again every minute so a view left open
+  // across midnight moves on (a view the user navigated away from only reloads).
+  const syncToday = useCallback(
+    (first: boolean) => {
+      getDayOverview()
+        .then((o) => {
+          const prev = todayRef.current;
+          todayRef.current = o.today;
+          if (first || anchorRef.current === null) setAnchor((a) => a ?? o.today);
+          else if (prev !== null && prev !== o.today) {
+            if (anchorRef.current === prev) setAnchor(o.today);
+            else load();
+          }
+        })
+        .catch((e) => {
+          if (first) {
+            setFailed(true);
+            void command(Promise.reject(e));
+          }
+        });
+    },
+    [command, load],
+  );
+  const syncRef = useRef(syncToday);
+  syncRef.current = syncToday;
+  useEffect(() => {
+    syncRef.current(true);
+    const timer = setInterval(() => syncRef.current(false), 60_000);
+    return () => clearInterval(timer);
+  }, []);
+
+  // Recording and summaries change the figures.
+  const loadRef = useRef(load);
+  loadRef.current = load;
+  useEffect(() => {
+    let active = true;
+    const unlisten: (() => void)[] = [];
+    for (const event of ["session", "summary"]) {
+      subscribe(event, () => loadRef.current())
+        .then((u) => {
+          if (active) unlisten.push(u);
+          else u();
+        })
+        .catch(() => undefined);
+    }
+    return () => {
+      active = false;
+      unlisten.forEach((u) => u());
+    };
+  }, []);
+
   if (!view) {
     return (
       <div className="flex min-w-0 max-w-[960px] flex-col gap-6">
@@ -72,7 +129,11 @@ export function Calendar() {
         {failed ? (
           <div className="flex flex-wrap items-center gap-3 text-sm text-text">
             <span>{c.loadFailed}</span>
-            <PillButton variant="quiet" className="h-8 px-3" onClick={load}>
+            <PillButton
+              variant="quiet"
+              className="h-8 px-3"
+              onClick={() => (anchor === null ? syncToday(true) : load())}
+            >
               {c.retry}
             </PillButton>
           </div>
@@ -107,7 +168,7 @@ export function Calendar() {
                 variant="secondary"
                 className="size-8 px-0"
                 aria-label={c.previous}
-                onClick={() => setAnchor((a) => step(a, mode, -1))}
+                onClick={() => setAnchor((a) => (a === null ? a : step(a, mode, -1)))}
               >
                 <span aria-hidden="true">{"‹"}</span>
               </PillButton>
@@ -116,7 +177,7 @@ export function Calendar() {
                 variant="secondary"
                 className="size-8 px-0"
                 aria-label={c.next}
-                onClick={() => setAnchor((a) => step(a, mode, 1))}
+                onClick={() => setAnchor((a) => (a === null ? a : step(a, mode, 1)))}
               >
                 <span aria-hidden="true">{"›"}</span>
               </PillButton>

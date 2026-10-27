@@ -31,6 +31,13 @@ pub struct AwayBlockView {
 
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct WorkBlockView {
+    pub start_ms: i64,
+    pub end_ms: i64,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct ProjectMinutesView {
     /// `None` for Unassigned.
     pub project_id: Option<i64>,
@@ -45,6 +52,8 @@ pub struct DaySummaryView {
     pub day: String,
     pub work_minutes: i64,
     pub hidden_minutes: i64,
+    /// Merged work stretches, clipped to the day (an open row to now).
+    pub work: Vec<WorkBlockView>,
     pub away: Vec<AwayBlockView>,
     pub projects: Vec<ProjectMinutesView>,
 }
@@ -82,6 +91,14 @@ fn day_view(s: &DaySummary) -> DaySummaryView {
         day: s.day.format(FMT).to_string(),
         work_minutes: s.work_minutes,
         hidden_minutes: s.hidden_minutes,
+        work: s
+            .work
+            .iter()
+            .map(|w| WorkBlockView {
+                start_ms: w.start_ms,
+                end_ms: w.end_ms,
+            })
+            .collect(),
         away: s
             .away
             .iter()
@@ -250,6 +267,13 @@ mod tests {
             .expect("week");
         assert_eq!(v.days.len(), 7);
         assert_eq!(v.days[0].day, "2027-01-11");
+        assert_eq!(
+            v.days[0].work,
+            vec![WorkBlockView {
+                start_ms: MON + 8 * H,
+                end_ms: MON + 17 * H
+            }]
+        );
         assert_eq!((v.week_minutes, v.capacity_hours), (41 * 60, 40));
         assert_eq!(
             v.overwork,

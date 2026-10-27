@@ -396,6 +396,11 @@ export interface AwayBlockView {
   endMs: number;
 }
 
+export interface WorkBlockView {
+  startMs: number;
+  endMs: number;
+}
+
 export interface ProjectMinutesView {
   /** `null` for Unassigned. */
   projectId: number | null;
@@ -408,6 +413,8 @@ export interface DaySummaryView {
   day: string;
   workMinutes: number;
   hiddenMinutes: number;
+  /** Merged work stretches, clipped to the day. */
+  work: WorkBlockView[];
   away: AwayBlockView[];
   projects: ProjectMinutesView[];
 }

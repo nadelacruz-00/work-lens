@@ -5,16 +5,27 @@ import type { DaySummaryView } from "../ipc/types";
 const WEEKDAY = new Intl.DateTimeFormat("en-GB", { weekday: "short" });
 const WEEKDAY_LONG = new Intl.DateTimeFormat("en-GB", { weekday: "long" });
 const DAY_MONTH = new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short" });
-/** A day's work block is drawn against this many minutes (12 h); longer days fill the column. */
-const BLOCK_SCALE_MIN = 720;
-const BLOCK_HEIGHT = 120;
+/** The shared vertical timeline: 12 px an hour, midnight at the top. */
+const TIMELINE_HEIGHT = 288;
+const GUIDES = [6, 12, 18];
+
+/** Where `[startMs, endMs)` sits on the day's timeline, in percent of its height. */
+function place(day: string, startMs: number, endMs: number): { top: string; height: string } {
+  const date = parseDay(day);
+  const from = new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
+  const to = new Date(date.getFullYear(), date.getMonth(), date.getDate() + 1).getTime();
+  const span = to - from;
+  const top = Math.min(100, Math.max(0, ((startMs - from) / span) * 100));
+  const bottom = Math.min(100, Math.max(0, ((endMs - from) / span) * 100));
+  return { top: `${top}%`, height: `${Math.max(0, bottom - top)}%` };
+}
 
 /** The weekday name of `YYYY-MM-DD`, long form. */
 export const weekdayName = (day: string) => WEEKDAY_LONG.format(parseDay(day));
 
 /**
- * Seven day columns, Monday first: the date, the day's tracked time in mono, one work block sized by
- * the minutes and the day's away stretches as hairline-striped blocks labelled with their length.
+ * Seven day columns, Monday first, on one shared vertical timeline (midnight at the top): the date,
+ * work blocks and hairline-striped away blocks placed by time, and the day's tracked time in mono.
  */
 export function WeekGrid({ days, today }: { days: DaySummaryView[]; today: string }) {
   const c = copy.calendar;
@@ -39,25 +50,40 @@ export function WeekGrid({ days, today }: { days: DaySummaryView[]; today: strin
               <span className="text-xs font-semibold text-muted">{WEEKDAY.format(date)}</span>
               <span className="font-mono text-[13px] text-text">{DAY_MONTH.format(date)}</span>
             </div>
-            <div className="flex items-end" style={{ height: BLOCK_HEIGHT }}>
-              {d.workMinutes > 0 ? (
+            <div data-timeline className="relative" style={{ height: TIMELINE_HEIGHT }}>
+              {GUIDES.map((h) => (
                 <div
-                  data-work
-                  className="w-full rounded-[3px] bg-accent"
-                  style={{ height: `${Math.min(100, Math.max(4, (d.workMinutes / BLOCK_SCALE_MIN) * 100))}%` }}
+                  key={h}
+                  aria-hidden="true"
+                  className="absolute inset-x-0 border-t border-hairline"
+                  style={{ top: `${(h / 24) * 100}%` }}
                 />
-              ) : null}
+              ))}
+              {d.work.map((w) => (
+                <div
+                  key={`w${w.startMs}`}
+                  data-work
+                  aria-hidden="true"
+                  className="absolute inset-x-0 min-h-px rounded-[3px] bg-accent"
+                  style={place(d.day, w.startMs, w.endMs)}
+                />
+              ))}
+              {d.away.map((a) => {
+                const label = fill(c.away, { n: Math.round((a.endMs - a.startMs) / 60_000) });
+                return (
+                  <div
+                    key={`a${a.startMs}`}
+                    data-away
+                    title={label}
+                    className="wl-stripes absolute inset-x-0 min-h-px rounded-[3px] border border-hairline"
+                    style={place(d.day, a.startMs, a.endMs)}
+                  >
+                    <span className="absolute left-1 top-0 whitespace-nowrap font-mono text-xs text-muted">{label}</span>
+                  </div>
+                );
+              })}
             </div>
-            <span className="font-mono text-[13px] text-text">{d.workMinutes > 0 ? tracked : "–"}</span>
-            {d.away.map((a) => (
-              <div
-                key={a.startMs}
-                data-away
-                className="wl-stripes rounded-[3px] border border-hairline px-1 py-1 font-mono text-xs text-muted"
-              >
-                {fill(c.away, { n: Math.round((a.endMs - a.startMs) / 60_000) })}
-              </div>
-            ))}
+            <span className="font-mono text-[13px] text-text">{d.workMinutes > 0 ? tracked : "\u2013"}</span>
           </li>
         );
       })}
