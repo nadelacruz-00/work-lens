@@ -219,11 +219,18 @@ pub async fn poll_once(core: &AppCore) {
     sync_status_notices(core).await;
 }
 
-/// Every 2 s: [`poll_once`], until the app quits.
+/// Every 2 s: [`poll_once`], then the tray state when it changed
+/// (`tray::sync_tray`), until the app quits.
 pub async fn run_poll(core: Arc<AppCore>) {
+    let mut tray = None;
+    crate::tray::sync_tray(&core, &mut tray).await;
     while !core.is_quitting() {
         core.sleeper.sleep_ms(POLL_MS).await;
+        if core.is_quitting() {
+            break;
+        }
         poll_once(&core).await;
+        crate::tray::sync_tray(&core, &mut tray).await;
     }
 }
 

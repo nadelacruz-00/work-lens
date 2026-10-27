@@ -7,4 +7,9 @@ describe("tauri.conf.json", () => {
     expect(main?.minWidth).toBe(1024);
     expect(main?.minHeight).toBe(700);
   });
+
+  it("the main window has no decorations: the header is the titlebar", () => {
+    const main = conf.app.windows.find((w) => w.label === "main");
+    expect(main?.decorations).toBe(false);
+  });
 });

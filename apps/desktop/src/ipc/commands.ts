@@ -33,3 +33,5 @@ export const noticeAction = (id: ConditionId): Promise<void> => call<void>("noti
 export const discardSpilled = (): Promise<number> => call<number>("discard_spilled");
 /** Opens a fixed, compiled-in URL; the webview never passes one. */
 export const openLink = (id: LinkId): Promise<void> => call<void>("open_link", { id });
+/** Shuts the session down (rows closed, frames spilled encrypted), then exits. */
+export const quitApp = (): Promise<void> => call<void>("quit_app");

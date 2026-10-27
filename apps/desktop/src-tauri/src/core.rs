@@ -121,6 +121,11 @@ pub struct AppCore {
     /// Held across read → store → replace in `save_settings`.
     settings_gate: tokio::sync::Mutex<()>,
     quitting: AtomicBool,
+    /// Set once `Session::shutdown` has returned (see [`Self::shutdown_once`]).
+    shut_down: AtomicBool,
+    /// Bumped by every hide and show of the main window, so a delayed hide
+    /// (the first-close toast) is dropped when anything happened meanwhile.
+    window_gen: AtomicU64,
     disk_watch: OnceLock<DiskWatch>,
 }
 
@@ -216,6 +221,8 @@ impl AppCore {
             pairing_gate: tokio::sync::Mutex::new(0),
             settings_gate: tokio::sync::Mutex::new(()),
             quitting: AtomicBool::new(false),
+            shut_down: AtomicBool::new(false),
+            window_gen: AtomicU64::new(0),
             disk_watch: OnceLock::new(),
         });
         Ok((core, recovery))
@@ -460,6 +467,43 @@ impl AppCore {
 
     pub fn is_quitting(&self) -> bool {
         self.quitting.load(Ordering::SeqCst)
+    }
+
+    /// Whether [`Self::shutdown_once`] has finished.
+    pub fn is_shut_down(&self) -> bool {
+        self.shut_down.load(Ordering::SeqCst)
+    }
+
+    /// The app is exiting: sets `quitting` (the poll and the timers end),
+    /// cancels a running Stop (its token, for a Stop that has not reached
+    /// the session yet; `Session::shutdown` cancels and awaits one that
+    /// has), then runs `Session::shutdown` (closes the open rows, spills the
+    /// frames held in memory, encrypted). Only the first caller does this
+    /// and gets `true`; later callers return `false` at once. A shutdown
+    /// error is logged by code.
+    pub async fn shutdown_once(&self) -> bool {
+        if self.quitting.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        if self.cancel_stop() {
+            tracing::info!("exit: Stop & Summarize cancelled");
+        }
+        match self.session.shutdown().await {
+            Ok(spilled) => tracing::info!(spilled, "session shut down"),
+            Err(e) => tracing::error!(code = session_error_code(&e), "shutdown failed"),
+        }
+        self.shut_down.store(true, Ordering::SeqCst);
+        true
+    }
+
+    /// The current window generation.
+    pub(crate) fn window_gen(&self) -> u64 {
+        self.window_gen.load(Ordering::SeqCst)
+    }
+
+    /// Starts a new window generation (a hide or a show happened).
+    pub(crate) fn bump_window_gen(&self) {
+        self.window_gen.fetch_add(1, Ordering::SeqCst);
     }
 
     /// A session error from a pump or command: a full disk raises

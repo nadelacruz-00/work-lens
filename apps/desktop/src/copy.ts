@@ -25,6 +25,32 @@ export const copy = {
   session: {
     linking: "Connecting extension…",
   },
+  // The titlebar header (Header.tsx, StatusPill.tsx, CostPill.tsx).
+  header: {
+    status: {
+      recording: "Recording · {h}h {m}m",
+      paused: "Paused",
+      pausedUntil: "Paused until {time}",
+      idle: "Idle",
+      summarizing: "Summarising",
+      degraded: "Degraded",
+    },
+    // `{usd}` has two decimals; `{tokens}` is "950" or "128k".
+    cost: "${usd} · {tokens} tokens",
+    settings: "Settings",
+    minimise: "Minimise",
+    close: "Close",
+  },
+  // Closing the window (Rust window.rs owns the toast text; mirrored here).
+  window: {
+    closeToast: "WorkLens keeps recording in the background",
+    quit: {
+      title: "Stop session and quit?",
+      body: "Recording stops now. Frames not yet summarised stay encrypted until you open WorkLens again.",
+      confirm: "Stop and quit",
+      cancel: "Keep recording",
+    },
+  },
   notices: {
     // One entry per notice condition (notices/conditions.ts). `{need}`, `{count}`,
     // `{from}` and `{to}` are filled in; the dash is an en dash.

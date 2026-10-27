@@ -11,6 +11,7 @@ use crate::core::AppCore;
 use crate::error::{CommandError, llm_error_code};
 use crate::notices::Condition;
 use crate::ui::{HeaderInfo, PairingState, SessionView, SummaryEvent, UiEvent};
+use crate::window::WindowControl;
 
 pub async fn get_status(core: &AppCore) -> Result<SessionView, CommandError> {
     Ok(core.refresh_status().await)
@@ -126,6 +127,13 @@ pub async fn get_header(core: &AppCore) -> Result<HeaderInfo, CommandError> {
 
 pub async fn get_pairing_state(core: &AppCore) -> Result<PairingState, CommandError> {
     core.emit_pairing().await
+}
+
+/// "Stop and quit" (the no-tray modal): shuts the session down, then exits
+/// 0 (`window::quit`).
+pub async fn quit_app(core: &Arc<AppCore>, win: &dyn WindowControl) -> Result<(), CommandError> {
+    crate::window::quit(core, win).await;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -245,6 +253,16 @@ mod tests {
         let summary = t.sink.summaries().remove(0);
         assert_eq!((summary.source, summary.outcome), ("stop", "cancelled"));
         assert!(eventually(|| t.core.cached_status().phase == "idle").await);
+    }
+
+    #[tokio::test]
+    async fn quit_app_exits_zero_after_shutdown() {
+        let t = TestCore::build();
+        start_session(&t.core).await.expect("start");
+        let w = crate::testing::FakeWindow::watching(&t.core);
+        quit_app(&t.core, w.as_ref()).await.expect("quit");
+        assert_eq!(w.exits(), vec![(0, true)]);
+        assert_eq!(get_status(&t.core).await.expect("status").phase, "idle");
     }
 
     #[tokio::test]

@@ -76,6 +76,11 @@ async fn discard_spilled(core: Core<'_>) -> Result<usize, CommandError> {
 }
 
 #[tauri::command]
+async fn quit_app(app: tauri::AppHandle, core: Core<'_>) -> Result<(), CommandError> {
+    session::quit_app(&core, &crate::window::TauriWindow(app)).await
+}
+
+#[tauri::command]
 async fn open_link(app: tauri::AppHandle, id: notices::LinkId) -> Result<(), CommandError> {
     notices::open_link(&app, id).await
 }
@@ -96,5 +101,6 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         notice_action,
         discard_spilled,
         open_link,
+        quit_app,
     ]
 }

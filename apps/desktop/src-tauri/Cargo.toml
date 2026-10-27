@@ -20,7 +20,7 @@ serde.workspace = true
 serde_json.workspace = true
 worklens-core = { workspace = true, features = ["tokio"] }
 worklens-platform.workspace = true
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time", "macros", "process"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time", "macros", "process", "signal"] }
 futures-util = "0.3"
 tracing.workspace = true
 chrono = { version = "0.4.45", features = ["clock"] }

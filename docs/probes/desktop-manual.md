@@ -1,0 +1,208 @@
+chrome_wayland=pending chrome_xwayland=pending double_click_maximise=pending edge_resize=pending
+close_routing=pending no_tray_modal=pending exit_paths=pending tray=pending own_wm_class=pending
+startup=pending dialogs=pending modal_focus=pending layout=pending screenshots=pending
+reduced_motion=pending idle_cpu_pct=pending orca=pending inspector_release=pending
+
+# Desktop shell manual checklist
+
+Lines 1 to 4 of this file are the results of the checks below. Each one needs a real GNOME session, a screen, the WorkLens GNOME Shell extension and a browser, so none of it runs in the test suite (the tests cover the same logic against fakes). Replace each `pending` with `pass`, `fail` or a value, and put notes under [Results](#results).
+
+Related probes, run in the same session:
+
+- [gnome-capture.md](gnome-capture.md): the extension, capture and the panel against the probe. Its line 2, `tauri_dev=`, is recorded from step 1 below.
+- [browser-latency.md](browser-latency.md): browser event latency. Run it as written there and record `browser_focus_latency_ms=` on line 3 of gnome-capture.md.
+
+## Before you start
+
+Prerequisites: GNOME Shell on Wayland, the WorkLens extension installed, enabled and showing `State: ACTIVE` (gnome-capture.md, step 1), the WebKitGTK and Tauri build dependencies, and a Rust toolchain. Commands run from the repository root unless a step says otherwise. `npm` below means `COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack npm@10.9.2`.
+
+Build once:
+
+```
+cargo build -p worklens-cli --release
+cd apps/desktop
+COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack npm@10.9.2 ci
+COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack npm@10.9.2 run tauri build -- --no-bundle
+cd ../..
+```
+
+The release app is `target/release/worklens-desktop` (if your build names it differently, `ls target/release` and use the WorkLens binary). The debug app is started with `npm run tauri dev` in `apps/desktop`.
+
+The dialog checks in section 2 use a throwaway data directory under `/tmp` (`XDG_DATA_HOME=/tmp/...`) so they never touch your real WorkLens data. Do not use one for the other sections: the app finds the extension's pair file under `XDG_DATA_HOME` too, so with a throwaway one it cannot pair and stays degraded. Quit WorkLens before starting a second copy: only one instance runs per login (it holds a socket in `$XDG_RUNTIME_DIR/worklens`).
+
+To find the app's process: `pid=$(pgrep -n -x worklens-desktop)`. The webview runs in child processes: `pgrep -d, -P "$pid"`.
+
+## 1. Startup and window creation
+
+1. In `apps/desktop`, run `COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack npm@10.9.2 run tauri dev`. One window titled WorkLens opens at about 1440 by 900, with no system title bar: the WorkLens header (status pill, date, cost pill, gear, minimise and close glyphs) is the top of the window. No maximise glyph. Record `tauri_dev=pass` (or `fail` with the error) on line 2 of gnome-capture.md, and `startup=` here.
+2. The status pill reads "Connecting extension…" for up to 2 seconds, then "Idle".
+3. Shut it down with the close glyph (idle: the app quits; see section 4).
+
+## 2. Pre-webview dialogs
+
+Each of these shows a small native dialog before any WorkLens window exists, and the process exits when you dismiss it (the dialog's own callback exits). Record `dialogs=` as pass only if all three behave.
+
+1. **Already running.** Start `target/release/worklens-desktop`, wait for its window, then start a second `target/release/worklens-desktop` in another terminal. The second shows "WorkLens is already running." and no window. Click OK, then `echo $?` in that terminal prints `0`. The first instance is unaffected. Quit the first one.
+2. **Couldn't start.** With WorkLens not running:
+
+   ```
+   mkdir -p /tmp/wl-locked/worklens
+   chmod 000 /tmp/wl-locked/worklens
+   XDG_DATA_HOME=/tmp/wl-locked target/release/worklens-desktop; echo "exit=$?"
+   chmod 700 /tmp/wl-locked/worklens && rm -r /tmp/wl-locked
+   ```
+
+   The dialog starts with "WorkLens couldn't start:" followed by the reason. After OK the terminal prints `exit=1`.
+3. **Database too new.** With WorkLens not running (needs the `sqlite3` command):
+
+   ```
+   XDG_DATA_HOME=/tmp/wl-new target/release/worklens-desktop
+   ```
+
+   Quit it with the close glyph once its window shows (this creates the database), then:
+
+   ```
+   sqlite3 /tmp/wl-new/worklens/worklens.db 'PRAGMA user_version = 99;'
+   XDG_DATA_HOME=/tmp/wl-new target/release/worklens-desktop; echo "exit=$?"
+   rm -r /tmp/wl-new
+   ```
+
+   The dialog reads "Update WorkLens or restore worklens.db.bak-" followed by a number. After OK the terminal prints `exit=1`.
+
+## 3. Window chrome
+
+Do this whole section twice: on Wayland (the default) and on Xwayland, by starting the app with `GDK_BACKEND=x11 target/release/worklens-desktop`. Record `chrome_wayland=` and `chrome_xwayland=`.
+
+1. **Drag.** Press and drag on an empty part of the header: the window moves. Also drag starting on the date text, on the status pill text and on the cost pill text: each moves the window. Pressing a glyph (gear, minimise, close) never starts a drag.
+2. **Double-click maximise.** Double-click an empty part of the header: the window maximises; double-click again: it restores. Record `double_click_maximise=`. If it does not toggle on this WebKitGTK, record `fail` and the WebKitGTK version (`pkg-config --modversion webkit2gtk-4.1`): the fix is a double-click handler on the header calling `toggleMaximize()`.
+3. **Edge resize.** The app calls `getCurrentWindow().startResizeDragging(direction)` (`@tauri-apps/api` 2.12.4; directions `North`, `South`, `East`, `West`, `NorthEast`, `NorthWest`, `SouthEast`, `SouthWest`) from 6 px zones on the window's edges and corners. Hover each of the four edges and four corners: the cursor changes to the matching resize arrow, and dragging resizes from that edge or corner. The window never goes below 1024 by 700. Record `edge_resize=` (note any zone that does not work, and whether it differs between Wayland and Xwayland).
+4. **Super+drag.** Hold Super and drag anywhere in the window: GNOME moves it. Super+Up and Super+Left/Right tile it as for any window.
+5. **Minimise.** The minimise glyph minimises; the window comes back from the dash or Alt+Tab.
+
+## 4. Close routing and exit paths
+
+The first-close toast shows once per machine; WorkLens remembers it in its settings. To see it again, quit WorkLens and reset the flag (needs the `sqlite3` command):
+
+```
+sqlite3 ~/.local/share/worklens/worklens.db "UPDATE settings SET value = json_set(value, '$.closeToastShown', json('false')) WHERE key = 'app';"
+```
+
+Then start `target/release/worklens-desktop`. Record `close_routing=` for steps 1 to 4.
+
+1. **While recording, first close.** Start a recording (Ctrl+Shift+S). Press the close glyph. A toast "WorkLens keeps recording in the background" appears, and about 1.5 seconds later the window hides. The panel icon still shows recording, and its menu's first line reads "WorkLens · Recording" and the elapsed time. `pgrep -x worklens-desktop` still prints a process id.
+2. **Reopen, close again.** Open the panel menu and pick "Open WorkLens": the window comes back, focused. Close it again with Alt+F4: it hides at once, no toast. Open it again and press Ctrl+W: it hides at once. Glyph, Alt+F4 and Ctrl+W behave the same.
+3. **While summarising.** Reopen the window, record a few minutes of work, then Stop & Summarize (Ctrl+Shift+S) and close the window while the status pill reads "Summarising": the window hides; the draft still arrives (reopen and look).
+4. **While idle.** With nothing recording (status pill "Idle"), close the window with the glyph, then start the app again and use Alt+F4, then again with Ctrl+W: each time the process ends (`pgrep -x worklens-desktop` prints nothing) and the panel says WorkLens is not running.
+5. **No tray: the modal.** Start a recording, then `gnome-extensions disable worklens@nadelacruz-00.github.io`. The status bar reads "Extension not running" and the status pill "Degraded". Close the window (glyph): a dialog "Stop session and quit?" appears, with the text "Recording stops now. Frames not yet summarised stay encrypted until you open WorkLens again." and the buttons "Keep recording" and "Stop and quit". "Keep recording" closes the dialog and the window stays. Close again and pick "Stop and quit": the app exits. Run `gnome-extensions enable worklens@nadelacruz-00.github.io` afterwards. On the next launch a "frames waiting encrypted" notice may show; that is expected. Record `no_tray_modal=`.
+6. **Other exits.** Each of these must end the recording cleanly, with no "Frames from … were lost" notice on the next launch. Record `exit_paths=`.
+   - The panel menu's Quit while recording.
+   - `kill -TERM "$(pgrep -n -x worklens-desktop)"` while recording.
+   - Ctrl+C in the terminal running `npm run tauri dev`, while recording.
+   - Logging out of GNOME while recording.
+
+## 5. GNOME tray against the real app
+
+The probe exercised the panel with a fake status (gnome-capture.md item 11). Here the app drives it. Record `tray=`.
+
+1. **Menu.** Click the WorkLens panel icon. The menu has five items, top to bottom: the status line (greyed out), Pause or Resume, Stop & Summarize, Open WorkLens, Quit.
+2. **Idle.** With nothing recording: the idle icon.
+3. **Recording.** Start a recording: the recording icon; the status line reads "WorkLens · Recording 0m", then "WorkLens · Recording 1m" a minute later (it changes at most once a minute, a few seconds after the minute turns).
+4. **Paused.** Pick Pause in the menu: the paused icon, "WorkLens · Paused", and the item now reads Resume. The app's status pill reads "Paused". Pick Resume: back to recording; switch to a browser tab and check the browser activity is recorded again.
+5. **Degraded.** While recording, lock the login keyring (Passwords and Keys, right-click Login, Lock): the status bar reads "Keystore locked; capture paused" and the panel shows the degraded icon. Unlock it again: back to the recording icon within a few seconds.
+6. **Summarising.** Pick Stop & Summarize: the status line reads "WorkLens · Summarising" until the draft arrives, then the idle icon.
+7. **Open.** Hide the window (close while recording), then pick Open WorkLens: it shows and takes focus.
+8. **Quit.** Pick Quit while recording: the app exits.
+9. **CPU while hidden.** Start a recording, hide the window, then for 5 minutes:
+
+   ```
+   pid=$(pgrep -n -x worklens-desktop); top -d 5 -p "$pid,$(pgrep -d, -P "$pid")"
+   ```
+
+   Every WorkLens process stays under 1 % CPU on average (the status dot stops pulsing while hidden). Record the highest average as `idle_cpu_pct=`.
+
+## 6. WorkLens's own window is never recorded
+
+WorkLens must hide its own window from its timeline and its captures, matched by its window class (Wayland app id). Record `own_wm_class=`.
+
+1. Start the app and click into its window. Then open Looking Glass (Alt+F2, type `lg`, Enter) and run `global.display.focus_window.get_wm_class()` (Looking Glass does not take the window focus, so this names the WorkLens window). It must print exactly `com.nadelacruz.worklens`. If it prints anything else, record the real value here: the extension only hides windows of class `com.nadelacruz.worklens`, so otherwise WorkLens appears in its own timeline and screenshots.
+2. Quit WorkLens, start it again, then start `target/release/worklens probe gnome --minutes 2 --print-events` in a terminal (the probe takes over the pairing from the app; restart the app afterwards). Click into the WorkLens window: the probe prints `event Focus hidden=true reason=self`.
+
+## 7. Modal focus
+
+Use the "Stop session and quit?" dialog from section 4 step 5 (extension disabled, recording). Record `modal_focus=`.
+
+1. **Focus returns to the opener.** Press Tab until the "Costs" item in the side navigation has the focus ring, then press Ctrl+W. The dialog opens. Press Escape: the dialog closes and the focus ring is back on "Costs".
+2. **Tab and Escape with focus on the page.** Open the dialog, then click on an empty part of the dialog's card so nothing inside has focus. Tab moves focus to a dialog button, and repeated Tab and Shift+Tab stay inside the dialog. Escape closes it.
+3. **Backdrop click.** Open the dialog, Tab to "Stop and quit", then click the dimmed backdrop: the dialog stays and the focus stays on its button.
+4. **Background unreachable.** With the dialog open, Tab through all of it: focus never reaches the header glyphs, the side navigation or the page. Clicking the header glyphs or the navigation does nothing.
+
+## 8. Layout and screenshots
+
+Size the window exactly from Looking Glass (focus WorkLens, Alt+F2, `lg`, Enter):
+
+```
+global.display.focus_window.move_resize_frame(true, 40, 40, 1440, 900)
+```
+
+Repeat with 1150 and 1024 as the width. Record `layout=` and `screenshots=`.
+
+1. **Status bar under the header.** With a notice showing (for example the extension disabled: "Extension not running"), the status bar sits directly under the header, full width, above the navigation and the page.
+2. **1440 px.** The side navigation shows names (Live Workspace, Privacy, Costs, Calendar) and the version at the bottom.
+3. **1150 px.** The navigation is the 56 px icon rail; hovering an icon shows its name.
+4. **1024 px.** The icon rail, and the page content stacks into one column.
+5. **Screenshots.** Take one window screenshot at each of 1440, 1150 and 1024 px (Alt+Print Screen, or the screenshot tool's window mode), with a recording running and no private content visible. Attach the three to the S6a pull request.
+
+## 9. Motion, accessibility and the inspector
+
+1. **Reduced motion.** While recording, the status dot in the header pulses slowly. Turn on Settings, Accessibility, Reduce Animation (or `gsettings set org.gnome.desktop.interface enable-animations false`): the dot stops pulsing and stays solid, without restarting the app. Turn it back on (`gsettings set org.gnome.desktop.interface enable-animations true`): the pulse returns. Record `reduced_motion=`; a `fail` means WebKitGTK does not pass the setting to `prefers-reduced-motion`.
+2. **Orca.** Start Orca (Super+Alt+S). Disable the extension (`gnome-extensions disable worklens@nadelacruz-00.github.io`): Orca reads "Extension not running" without the focus moving. Enable it again: the bar clears. Stop Orca with Super+Alt+S. Record `orca=`.
+3. **Inspector only in debug builds.** In `npm run tauri dev` (debug), Ctrl+Shift+C or the context menu's Inspect Element opens the web inspector. In `target/release/worklens-desktop` (release), Ctrl+Shift+C does not open an inspector (it is the Copy for Email shortcut there) and the context menu has no Inspect Element. Record `inspector_release=`.
+
+## Results
+
+Fill in lines 1 to 4 at the top, then copy this table and the environment block into your notes (or below), one row per check. Result is `pass`, `fail` or `n/a`.
+
+```
+date:
+uname -r:
+gnome-shell --version:
+webkit2gtk version (pkg-config --modversion webkit2gtk-4.1):
+extension version (gnome-extensions info worklens@nadelacruz-00.github.io | grep -i version):
+WorkLens commit (git rev-parse --short HEAD):
+```
+
+| Section | Check | Wayland | Xwayland | Note |
+|---------|-------|---------|----------|------|
+| 1 | Window opens without system title bar |  | n/a |  |
+| 2 | Already running, exit 0 |  | n/a |  |
+| 2 | Couldn't start, exit 1 |  | n/a |  |
+| 2 | Database too new, exit 1 |  | n/a |  |
+| 3 | Drag (empty header, date, pills) |  |  |  |
+| 3 | Glyphs never drag |  |  |  |
+| 3 | Double-click maximise and restore |  |  |  |
+| 3 | Edge resize, 4 edges and 4 corners |  |  |  |
+| 3 | Super+drag and tiling |  |  |  |
+| 3 | Minimise |  |  |  |
+| 4 | Recording: first close toasts, then hides |  | n/a |  |
+| 4 | Recording: glyph, Alt+F4, Ctrl+W hide at once |  | n/a |  |
+| 4 | Summarising: close hides, draft arrives |  | n/a |  |
+| 4 | Idle: glyph, Alt+F4, Ctrl+W quit |  | n/a |  |
+| 4 | No extension: modal, Keep recording, Stop and quit |  | n/a |  |
+| 4 | Tray Quit, SIGTERM, Ctrl+C, logout: no lost frames |  | n/a |  |
+| 5 | Menu has five items |  | n/a |  |
+| 5 | Icons: idle, recording, paused, degraded |  | n/a |  |
+| 5 | Labels: Recording time, Paused, Summarising |  | n/a |  |
+| 5 | Pause, Resume, Stop & Summarize, Open, Quit act |  | n/a |  |
+| 5 | Hidden while recording: CPU under 1 % for 5 min |  | n/a |  |
+| 6 | wm_class is com.nadelacruz.worklens (else the value) |  | n/a |  |
+| 6 | Probe prints reason=self for the WorkLens window |  | n/a |  |
+| 7 | Focus returns to the opener |  | n/a |  |
+| 7 | Tab and Escape with nothing focused in the dialog |  | n/a |  |
+| 7 | Backdrop click keeps focus in the dialog |  | n/a |  |
+| 7 | Background unreachable while the dialog is open |  | n/a |  |
+| 8 | Status bar directly under the header |  | n/a |  |
+| 8 | 1440 full navigation, 1150 rail, 1024 rail and stacked |  | n/a |  |
+| 8 | Three screenshots attached to the PR |  | n/a |  |
+| 9 | Reduce Animation stops the pulse |  | n/a |  |
+| 9 | Orca reads the status bar |  | n/a |  |
+| 9 | Inspector only in the debug build |  | n/a |  |

@@ -18,8 +18,9 @@
 //!    checks (`notices::sources::launch_checks`: lost frames, keystore,
 //!    API key, frames waiting).
 //! 7. The pumps (platform, IPC), the phase watcher (resync on every
-//!    Paused → Recording), the poll, the linking timeout and the notice
-//!    timers (keystore probe, disk recheck, spill retry).
+//!    Paused → Recording), the poll (and the tray state), the linking
+//!    timeout, the notice timers (keystore probe, disk recheck, spill
+//!    retry), the tray actions and SIGTERM/SIGINT (an orderly quit).
 //! 8. The main window (`"create": false` in `tauri.conf.json`).
 //!
 //! Any [`StartupFailure`] shows its copy in a non-blocking dialog whose
@@ -203,9 +204,25 @@ pub async fn launch_core(
     Ok((core, recovery))
 }
 
-/// Launch step 7: the pumps, the poll and the linking timeout.
-fn spawn_tasks(core: &Arc<AppCore>, db_dir: PathBuf) {
+/// Launch step 7: the pumps, the poll (it also pushes the tray state), the
+/// linking timeout, the tray actions and the termination signals.
+fn spawn_tasks(core: &Arc<AppCore>, db_dir: PathBuf, app: &tauri::AppHandle) {
     use tauri::async_runtime::spawn;
+    let win: Arc<dyn crate::window::WindowControl> =
+        Arc::new(crate::window::TauriWindow(app.clone()));
+    spawn(crate::tray::run_tray(
+        core.clone(),
+        core.platform.tray_actions(),
+        win.clone(),
+    ));
+    #[cfg(unix)]
+    spawn(crate::window::quit_on_signal(
+        core.clone(),
+        win,
+        crate::window::terminate_signal(),
+    ));
+    #[cfg(not(unix))]
+    drop(win);
     spawn(crate::pumps::run_platform_events(
         core.clone(),
         core.platform.events(),
@@ -261,7 +278,7 @@ async fn launch(app: tauri::AppHandle) -> Result<Arc<AppCore>, StartupFailure> {
     let parts = CoreParts {
         store: storage.store,
         platform,
-        ui: Arc::new(crate::ui::TauriSink(app)),
+        ui: Arc::new(crate::ui::TauriSink(app.clone())),
         clock: Arc::new(worklens_core::time::SystemClock),
         sleeper: Arc::new(worklens_core::llm::TokioSleeper),
         llm: Arc::new(crate::llm::LlmHandle::new()),
@@ -278,7 +295,7 @@ async fn launch(app: tauri::AppHandle) -> Result<Arc<AppCore>, StartupFailure> {
     if let Some(listener) = listener {
         tauri::async_runtime::spawn(crate::pumps::run_ipc(core.clone(), listener.incoming()));
     }
-    spawn_tasks(&core, db_dir);
+    spawn_tasks(&core, db_dir, &app);
     Ok(core)
 }
 

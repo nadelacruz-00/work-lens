@@ -245,6 +245,54 @@ impl Platform for FakePlatform {
     }
 }
 
+/// A [`crate::window::WindowControl`] that records its calls. `exits` pairs
+/// each exit code with whether the watched core had finished its shutdown
+/// at that moment.
+#[derive(Default)]
+pub struct FakeWindow {
+    hides: AtomicUsize,
+    shows: AtomicUsize,
+    exits: Mutex<Vec<(i32, bool)>>,
+    core: Mutex<Option<std::sync::Weak<AppCore>>>,
+}
+
+impl FakeWindow {
+    /// A window whose exits record `core.is_shut_down()`.
+    pub fn watching(core: &Arc<AppCore>) -> Arc<Self> {
+        let w = Arc::new(Self::default());
+        *lock(&w.core) = Some(Arc::downgrade(core));
+        w
+    }
+    pub fn hides(&self) -> usize {
+        self.hides.load(Ordering::SeqCst)
+    }
+    pub fn shows(&self) -> usize {
+        self.shows.load(Ordering::SeqCst)
+    }
+    /// `(code, shut down before the exit)` per `exit` call.
+    pub fn exits(&self) -> Vec<(i32, bool)> {
+        lock(&self.exits).clone()
+    }
+}
+
+impl crate::window::WindowControl for FakeWindow {
+    fn hide(&self) -> Result<(), String> {
+        self.hides.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+    fn show_and_focus(&self) -> Result<(), String> {
+        self.shows.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+    fn exit(&self, code: i32) {
+        let shut_down = lock(&self.core)
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .is_some_and(|c| c.is_shut_down());
+        lock(&self.exits).push((code, shut_down));
+    }
+}
+
 /// Records every [`UiEvent`].
 #[derive(Default)]
 pub struct RecordingSink {
@@ -281,6 +329,25 @@ impl RecordingSink {
             .into_iter()
             .filter_map(|e| match e {
                 UiEvent::Pairing(v) => Some(v),
+                _ => None,
+            })
+            .collect()
+    }
+    pub fn toasts(&self) -> Vec<String> {
+        self.events()
+            .into_iter()
+            .filter_map(|e| match e {
+                UiEvent::Toast(t) => Some(t),
+                _ => None,
+            })
+            .collect()
+    }
+    /// The payloads of every `WindowHidden` event, in order.
+    pub fn window_hidden(&self) -> Vec<bool> {
+        self.events()
+            .into_iter()
+            .filter_map(|e| match e {
+                UiEvent::WindowHidden(h) => Some(h),
                 _ => None,
             })
             .collect()
