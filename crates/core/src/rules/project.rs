@@ -248,6 +248,28 @@ pub fn resolve_project(rules: &[CompiledRule], facts: &EventFacts<'_>) -> Option
     None
 }
 
+/// Every project, ordered by id.
+pub fn list_projects(store: &Store) -> Result<Vec<crate::eod::model::Project>, StoreError> {
+    let mut stmt = store
+        .conn()
+        .prepare("SELECT id, name FROM projects ORDER BY id")?;
+    let rows = stmt.query_map([], |r| {
+        Ok(crate::eod::model::Project {
+            id: r.get(0)?,
+            name: r.get(1)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+/// Stores a project named `name` and returns its id.
+pub fn insert_project(store: &Store, name: &str) -> Result<i64, StoreError> {
+    store
+        .conn()
+        .execute("INSERT INTO projects(name) VALUES (?1)", [name])?;
+    Ok(store.conn().last_insert_rowid())
+}
+
 /// Validate and store a rule; invalid patterns are never stored.
 pub fn insert_rule(
     store: &Store,
@@ -446,6 +468,20 @@ mod tests {
             .unwrap();
         let id = s.conn().last_insert_rowid();
         (s, id)
+    }
+
+    #[test]
+    fn projects_insert_and_list_by_id() {
+        let s = Store::open_in_memory().unwrap();
+        assert!(list_projects(&s).unwrap().is_empty());
+        let a = insert_project(&s, "Client A").unwrap();
+        let b = insert_project(&s, "Project B").unwrap();
+        let names: Vec<(i64, String)> = list_projects(&s)
+            .unwrap()
+            .into_iter()
+            .map(|p| (p.id, p.name))
+            .collect();
+        assert_eq!(names, vec![(a, "Client A".into()), (b, "Project B".into())]);
     }
 
     #[test]

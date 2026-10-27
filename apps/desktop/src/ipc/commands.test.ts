@@ -71,6 +71,60 @@ describe("commands", () => {
     ]);
   });
 
+  it("studio commands call their snake_case names with the Rust argument keys", async () => {
+    for (const cmd of [
+      "get_studio",
+      "get_client_sections",
+      "get_personal",
+      "save_draft",
+      "regenerate",
+      "cancel_regenerate",
+      "set_yesterday_ref",
+      "reset_yesterday_ref",
+      "copy_for_email",
+      "export_markdown",
+      "mark_as_sent",
+      "unmark_today",
+      "summary_progress",
+      "assign_title",
+    ]) {
+      mock.handle(cmd, () => null);
+    }
+    const item = { text: "Shipped", projectId: 1 };
+    await commands.getStudio();
+    await commands.getClientSections(7, "project");
+    await commands.getPersonal(7);
+    await commands.saveDraft(7, [item], [], []);
+    await commands.regenerate([3, 4]);
+    await commands.regenerate(null);
+    await commands.cancelRegenerate();
+    await commands.setYesterdayRef("Done: x");
+    await commands.resetYesterdayRef();
+    await commands.copyForEmail(7, "personal", "status");
+    await commands.exportMarkdown(7, "client", "project", "/tmp/r.md");
+    await commands.markAsSent(7);
+    await commands.unmarkToday();
+    await commands.summaryProgress();
+    await commands.assignTitle("Quarterly plan", 2);
+    expect(mock.calls).toEqual([
+      { cmd: "get_studio" },
+      { cmd: "get_client_sections", args: { draftId: 7, group: "project" } },
+      { cmd: "get_personal", args: { draftId: 7 } },
+      { cmd: "save_draft", args: { draftId: 7, done: [item], inProgress: [], upNext: [] } },
+      { cmd: "regenerate", args: { sessions: [3, 4] } },
+      { cmd: "regenerate", args: { sessions: null } },
+      { cmd: "cancel_regenerate" },
+      { cmd: "set_yesterday_ref", args: { text: "Done: x" } },
+      { cmd: "reset_yesterday_ref" },
+      { cmd: "copy_for_email", args: { draftId: 7, view: "personal", group: "status" } },
+      { cmd: "export_markdown", args: { draftId: 7, view: "client", group: "project", path: "/tmp/r.md" } },
+      { cmd: "mark_as_sent", args: { draftId: 7 } },
+      { cmd: "unmark_today" },
+      { cmd: "summary_progress" },
+      { cmd: "assign_title", args: { title: "Quarterly plan", projectId: 2 } },
+    ]);
+  });
+
   it("a rejected command surfaces the CommandError", async () => {
     mock.handle("start_session", () => {
       throw { code: "degraded", message: "Recording needs the WorkLens GNOME Shell extension." };

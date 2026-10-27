@@ -87,6 +87,15 @@ pub fn latest_draft(store: &Store, day: NaiveDate) -> Result<Option<StoredDraft>
     )
 }
 
+/// The draft row `draft_id`, if any.
+pub fn draft_by_id(store: &Store, draft_id: i64) -> Result<Option<StoredDraft>, StoreError> {
+    query_one(
+        store,
+        &format!("SELECT {COLS} FROM eod_drafts WHERE id = ?1"),
+        [draft_id],
+    )
+}
+
 /// Mark `draft_id` finalized at `at_ms` and clear `finalized_at` on every other
 /// row of the same day, atomically. Returns `Ok(false)` when the id is unknown.
 pub fn finalize(store: &Store, draft_id: i64, at_ms: Millis) -> Result<bool, StoreError> {
@@ -337,6 +346,21 @@ mod tests {
         assert_eq!(l.created_at_ms, 100);
         assert_eq!(l.finalized_at_ms, None);
         assert_eq!(l.day, d("2026-10-22"));
+    }
+
+    #[test]
+    fn draft_by_id_reads_one_row() {
+        let s = Store::open_in_memory().unwrap();
+        assert!(draft_by_id(&s, 1).unwrap().is_none());
+        let a = add(&s, "2026-10-22", "a", 100);
+        let b = add(&s, "2026-10-21", "b", 200);
+        let got = draft_by_id(&s, b).unwrap().unwrap();
+        assert_eq!(
+            (got.id, got.day, got.created_at_ms),
+            (b, d("2026-10-21"), 200)
+        );
+        assert_eq!(got.draft, draft("b"));
+        assert_eq!(draft_by_id(&s, a).unwrap().unwrap().draft, draft("a"));
     }
 
     #[test]

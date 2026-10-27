@@ -16,6 +16,7 @@ pub mod day;
 pub mod feed;
 pub mod notices;
 pub mod session;
+pub mod studio;
 
 type Core<'a> = State<'a, Arc<AppCore>>;
 
@@ -133,6 +134,97 @@ async fn open_link(app: tauri::AppHandle, id: notices::LinkId) -> Result<(), Com
     notices::open_link(&app, id).await
 }
 
+#[tauri::command]
+async fn get_studio(core: Core<'_>) -> Result<studio::StudioView, CommandError> {
+    studio::get_studio(&core).await
+}
+
+#[tauri::command]
+async fn get_client_sections(
+    core: Core<'_>,
+    draft_id: i64,
+    group: studio::GroupKind,
+) -> Result<Vec<studio::SectionView>, CommandError> {
+    studio::get_client_sections(&core, draft_id, group).await
+}
+
+#[tauri::command]
+async fn get_personal(core: Core<'_>, draft_id: i64) -> Result<studio::PersonalView, CommandError> {
+    studio::get_personal(&core, draft_id).await
+}
+
+#[tauri::command]
+async fn save_draft(
+    core: Core<'_>,
+    draft_id: i64,
+    done: Vec<studio::ItemView>,
+    in_progress: Vec<studio::ItemView>,
+    up_next: Vec<studio::ItemView>,
+) -> Result<(), CommandError> {
+    studio::save_draft(&core, draft_id, done, in_progress, up_next).await
+}
+
+#[tauri::command]
+async fn regenerate(core: Core<'_>, sessions: Option<Vec<i64>>) -> Result<(), CommandError> {
+    studio::regenerate(&core, sessions).await
+}
+
+#[tauri::command]
+async fn cancel_regenerate(core: Core<'_>) -> Result<(), CommandError> {
+    studio::cancel_regenerate(&core).await
+}
+
+#[tauri::command]
+async fn set_yesterday_ref(core: Core<'_>, text: String) -> Result<(), CommandError> {
+    studio::set_yesterday_ref(&core, text).await
+}
+
+#[tauri::command]
+async fn reset_yesterday_ref(core: Core<'_>) -> Result<(), CommandError> {
+    studio::reset_yesterday_ref(&core).await
+}
+
+#[tauri::command]
+async fn copy_for_email(
+    core: Core<'_>,
+    draft_id: i64,
+    view: studio::ViewKind,
+    group: studio::GroupKind,
+) -> Result<studio::CopyResult, CommandError> {
+    studio::copy_for_email(&core, draft_id, view, group).await
+}
+
+#[tauri::command]
+async fn export_markdown(
+    core: Core<'_>,
+    draft_id: i64,
+    view: studio::ViewKind,
+    group: studio::GroupKind,
+    path: std::path::PathBuf,
+) -> Result<(), CommandError> {
+    studio::export_markdown(&core, draft_id, view, group, path).await
+}
+
+#[tauri::command]
+async fn mark_as_sent(core: Core<'_>, draft_id: i64) -> Result<(), CommandError> {
+    studio::mark_as_sent(&core, draft_id).await
+}
+
+#[tauri::command]
+async fn unmark_today(core: Core<'_>) -> Result<(), CommandError> {
+    studio::unmark_today(&core).await
+}
+
+#[tauri::command]
+async fn summary_progress(core: Core<'_>) -> Result<Option<studio::ProgressView>, CommandError> {
+    studio::summary_progress(&core).await
+}
+
+#[tauri::command]
+async fn assign_title(core: Core<'_>, title: String, project_id: i64) -> Result<(), CommandError> {
+    studio::assign_title(&core, title, project_id).await
+}
+
 /// Every command the webview may invoke (later tasks append).
 pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
     tauri::generate_handler![
@@ -156,6 +248,20 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         discard_batch,
         add_manual_task,
         get_day_overview,
+        get_studio,
+        get_client_sections,
+        get_personal,
+        save_draft,
+        regenerate,
+        cancel_regenerate,
+        set_yesterday_ref,
+        reset_yesterday_ref,
+        copy_for_email,
+        export_markdown,
+        mark_as_sent,
+        unmark_today,
+        summary_progress,
+        assign_title,
         open_link,
         quit_app,
     ]

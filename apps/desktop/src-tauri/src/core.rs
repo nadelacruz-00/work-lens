@@ -17,6 +17,11 @@
 //!   from the command until that task has its outcome, and while it is the
 //!   cached phase reads `summarizing` whatever the session says (the session
 //!   only turns `summarizing` once the task reaches it).
+//! * Regenerate (Report Studio) runs on its own task too; the `regen` slot
+//!   (std) holds its token and a done signal. `regen_gate` (async)
+//!   serialises "cancel and await the running one → check idle → occupy
+//!   the slot", so two quick clicks leave one run. Start and the exit
+//!   cancel the running one through its token.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -38,6 +43,7 @@ use worklens_core::time::{Clock, DayRange, Millis};
 use worklens_platform::Platform;
 
 use crate::adapter::{KeystoreFrameKeys, PlatformCapturer};
+use crate::clipboard::Clipboard;
 use crate::error::{CommandError, session_error_code};
 use crate::llm::{LlmHandle, SettingsSender};
 use crate::notices::disk::DiskWatch;
@@ -89,6 +95,28 @@ struct StopSlot {
     cancel: CancelToken,
 }
 
+struct RegenSlot {
+    id: u64,
+    cancel: CancelToken,
+    /// Turns true when the regenerate's task has finished.
+    done: tokio::sync::watch::Receiver<bool>,
+}
+
+/// Signals a Regenerate's end to [`AppCore::cancel_regenerate`] waiters.
+pub(crate) struct RegenDone(tokio::sync::watch::Sender<bool>);
+
+impl RegenDone {
+    pub(crate) fn finish(self) {
+        self.0.send_replace(true);
+    }
+}
+
+/// Completes once the regenerate behind `done` has finished (its task
+/// ended or its sender was dropped).
+pub(crate) async fn regenerate_finished(mut done: tokio::sync::watch::Receiver<bool>) {
+    let _ = done.wait_for(|d| *d).await;
+}
+
 #[derive(Default)]
 struct Helper {
     /// Live host connections and the browser each one reported.
@@ -138,6 +166,13 @@ pub struct AppCore {
     last_focus: Mutex<Option<ShellFocus>>,
     stop: Mutex<Option<StopSlot>>,
     next_stop: AtomicU64,
+    regen: Mutex<Option<RegenSlot>>,
+    next_regen: AtomicU64,
+    /// Held from a Regenerate's cancel-and-await of the previous one until
+    /// its own slot is taken.
+    regen_gate: tokio::sync::Mutex<()>,
+    /// Copy for Email's clipboard, once launch installed it.
+    clipboard: OnceLock<Arc<dyn Clipboard>>,
     pairing_gate: tokio::sync::Mutex<u64>,
     /// Held across read → store → replace in `save_settings`.
     settings_gate: tokio::sync::Mutex<()>,
@@ -251,6 +286,10 @@ impl AppCore {
             last_focus: Mutex::new(None),
             stop: Mutex::new(None),
             next_stop: AtomicU64::new(0),
+            regen: Mutex::new(None),
+            next_regen: AtomicU64::new(0),
+            regen_gate: tokio::sync::Mutex::new(()),
+            clipboard: OnceLock::new(),
             pairing_gate: tokio::sync::Mutex::new(0),
             settings_gate: tokio::sync::Mutex::new(()),
             quitting: AtomicBool::new(false),
@@ -528,6 +567,57 @@ impl AppCore {
         }
     }
 
+    /// Serialises Regenerate's cancel-await-occupy (see the module docs).
+    pub(crate) async fn regen_gate(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.regen_gate.lock().await
+    }
+
+    /// Occupies the regenerate slot with a fresh token (the caller holds
+    /// [`Self::regen_gate`] and has awaited the previous run).
+    pub(crate) fn begin_regenerate(&self) -> (u64, CancelToken, RegenDone) {
+        let id = self.next_regen.fetch_add(1, Ordering::SeqCst);
+        let cancel = CancelToken::new();
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        *lock(&self.regen) = Some(RegenSlot {
+            id,
+            cancel: cancel.clone(),
+            done: rx,
+        });
+        (id, cancel, RegenDone(tx))
+    }
+
+    /// Frees the regenerate slot of run `id`.
+    pub(crate) fn end_regenerate(&self, id: u64) {
+        let mut slot = lock(&self.regen);
+        if slot.as_ref().is_some_and(|s| s.id == id) {
+            *slot = None;
+        }
+    }
+
+    /// Cancels the running Regenerate; its done signal to await, or `None`
+    /// when none runs.
+    pub(crate) fn cancel_regenerate(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
+        lock(&self.regen).as_ref().map(|s| {
+            s.cancel.cancel();
+            s.done.clone()
+        })
+    }
+
+    /// Whether a Regenerate is running.
+    pub fn regenerating(&self) -> bool {
+        lock(&self.regen).is_some()
+    }
+
+    /// Copy for Email's clipboard; the first install wins.
+    pub fn install_clipboard(&self, clipboard: Arc<dyn Clipboard>) {
+        let _ = self.clipboard.set(clipboard);
+    }
+
+    /// The installed clipboard (`None` before launch installed one).
+    pub fn clipboard(&self) -> Option<Arc<dyn Clipboard>> {
+        self.clipboard.get().cloned()
+    }
+
     /// Where the disk recheck measures; the first install wins.
     pub fn install_disk_watch(&self, watch: DiskWatch) {
         let _ = self.disk_watch.set(watch);
@@ -556,7 +646,9 @@ impl AppCore {
     /// The app is exiting: sets `quitting` (the poll and the timers end),
     /// cancels a running Stop (its token, for a Stop that has not reached
     /// the session yet; `Session::shutdown` cancels and awaits one that
-    /// has), then runs `Session::shutdown` (closes the open rows, spills the
+    /// has) and a running Regenerate (its token; it is awaited before the
+    /// session shuts down, so it writes nothing afterwards), then runs
+    /// `Session::shutdown` (closes the open rows, spills the
     /// frames held in memory, encrypted), waiting at most
     /// [`SHUTDOWN_CEILING_MS`] (then it logs and gives up, so an exit never
     /// hangs on a keyring or disk that does not answer). Only the first
@@ -569,8 +661,17 @@ impl AppCore {
         if self.cancel_stop() {
             tracing::info!("exit: Stop & Summarize cancelled");
         }
+        let regen = self.cancel_regenerate();
+        if regen.is_some() {
+            tracing::info!("exit: Regenerate cancelled");
+        }
         use futures_util::future::{Either, select};
-        let shutdown = std::pin::pin!(self.session.shutdown());
+        let shutdown = std::pin::pin!(async {
+            if let Some(done) = regen {
+                regenerate_finished(done).await;
+            }
+            self.session.shutdown().await
+        });
         let ceiling = self.sleeper.sleep_ms(SHUTDOWN_CEILING_MS);
         match select(shutdown, ceiling).await {
             Either::Left((Ok(spilled), _)) => tracing::info!(spilled, "session shut down"),

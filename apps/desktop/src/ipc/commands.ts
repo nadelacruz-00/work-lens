@@ -3,17 +3,25 @@
 // command's `CommandError`.
 import { call } from "./bridge";
 import type {
+  BatchProgress,
   ConditionId,
+  CopyResult,
   DayOverview,
   EvidenceView,
   FailedBatchView,
   FeedCursor,
   FeedPageView,
+  GroupKind,
   HeaderInfo,
+  ItemView,
   LinkId,
   NoticeSnapshot,
   PairingState,
+  PersonalView,
+  SectionView,
   SessionView,
+  StudioView,
+  ViewKind,
 } from "./types";
 
 export const getStatus = (): Promise<SessionView> => call<SessionView>("get_status");
@@ -59,3 +67,28 @@ export const discardBatch = (batchId: number): Promise<number> => call<number>("
 export const addManualTask = (title: string, minutes: number): Promise<number> =>
   call<number>("add_manual_task", { title, minutes });
 export const getDayOverview = (): Promise<DayOverview> => call<DayOverview>("get_day_overview");
+
+// Report Studio.
+export const getStudio = (): Promise<StudioView> => call<StudioView>("get_studio");
+/** The Client view's sections; plain strings for text nodes. */
+export const getClientSections = (draftId: number, group: GroupKind): Promise<SectionView[]> =>
+  call<SectionView[]>("get_client_sections", { draftId, group });
+export const getPersonal = (draftId: number): Promise<PersonalView> => call<PersonalView>("get_personal", { draftId });
+export const saveDraft = (draftId: number, done: ItemView[], inProgress: ItemView[], upNext: ItemView[]): Promise<void> =>
+  call<void>("save_draft", { draftId, done, inProgress, upNext });
+/** Pass 2 again on today; `sessions` is the Merge Day choice (null: every session). */
+export const regenerate = (sessions: number[] | null): Promise<void> => call<void>("regenerate", { sessions });
+export const cancelRegenerate = (): Promise<void> => call<void>("cancel_regenerate");
+export const setYesterdayRef = (text: string): Promise<void> => call<void>("set_yesterday_ref", { text });
+export const resetYesterdayRef = (): Promise<void> => call<void>("reset_yesterday_ref");
+/** Rust writes the clipboard; `copied: false` carries the text for the fallback panel. */
+export const copyForEmail = (draftId: number, view: ViewKind, group: GroupKind): Promise<CopyResult> =>
+  call<CopyResult>("copy_for_email", { draftId, view, group });
+export const exportMarkdown = (draftId: number, view: ViewKind, group: GroupKind, path: string): Promise<void> =>
+  call<void>("export_markdown", { draftId, view, group, path });
+export const markAsSent = (draftId: number): Promise<void> => call<void>("mark_as_sent", { draftId });
+export const unmarkToday = (): Promise<void> => call<void>("unmark_today");
+/** Null unless summarising. */
+export const summaryProgress = (): Promise<BatchProgress | null> => call<BatchProgress | null>("summary_progress");
+export const assignTitle = (title: string, projectId: number): Promise<void> =>
+  call<void>("assign_title", { title, projectId });

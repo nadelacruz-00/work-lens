@@ -59,4 +59,41 @@ describe("StudioRail", () => {
     await flush();
     expect(bridge.calls.filter((c) => c.cmd === "start_session")).toHaveLength(1);
   });
+
+  it("progress line reads batch k of n and Cancel calls cancel_summary", async () => {
+    vi.useFakeTimers();
+    try {
+      let progress: { resolved: number; total: number } | null = { resolved: 3, total: 7 };
+      bridge.handle("summary_progress", () => progress);
+      bridge.handle("cancel_summary", () => null);
+      await mount(<StudioRail mode="recording" />, sessionView({ phase: "summarizing", startedAtMs: 1 }));
+      const line = screen.getByText("Summarising · batch 3 of 7");
+      expect(line.closest("[aria-live]")).toHaveAttribute("aria-live", "polite");
+      expect(screen.queryByText("Draft appears when you stop")).toBeNull();
+      progress = { resolved: 7, total: 7 };
+      await act(async () => {
+        vi.advanceTimersByTime(1000);
+      });
+      expect(screen.getByText("Summarising · writing the draft")).toBeInTheDocument();
+      const polls = bridge.calls.filter((c) => c.cmd === "summary_progress").length;
+      expect(polls).toBe(2);
+      fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+      await flush();
+      expect(bridge.calls.filter((c) => c.cmd === "cancel_summary")).toHaveLength(1);
+      progress = null;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a failed summary with no draft shows the notice in the empty rail", async () => {
+    bridge.handle("regenerate", () => null);
+    await mount(
+      <StudioRail mode="recording" summary={{ source: "stop", outcome: "failed", draftId: null, error: "server" }} />,
+    );
+    expect(screen.getByText("Couldn't summarise. Your events are safe.")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await flush();
+    expect(bridge.calls.filter((c) => c.cmd === "regenerate")).toEqual([{ cmd: "regenerate", args: { sessions: null } }]);
+  });
 });

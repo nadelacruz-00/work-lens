@@ -179,3 +179,86 @@ export interface DayOverview {
   hasDraft: boolean;
   yesterday: YesterdayLine | null;
 }
+
+// Report Studio (commands/studio.rs).
+
+export type ViewKind = "client" | "personal";
+export type GroupKind = "status" | "project";
+
+export interface ItemView {
+  text: string;
+  projectId: number | null;
+}
+
+export interface ProjectRef {
+  id: number;
+  name: string;
+}
+
+export interface DraftView {
+  id: number;
+  createdAtMs: number;
+  finalizedAtMs: number | null;
+  done: ItemView[];
+  inProgress: ItemView[];
+  upNext: ItemView[];
+  /** Every project, by id. */
+  projects: ProjectRef[];
+}
+
+export interface YesterdayRefView {
+  text: string;
+  source: "override" | "finalized";
+  /** Set when the source is the finalized report. */
+  finalizedAtMs: number | null;
+}
+
+export interface SessionSpan {
+  id: number;
+  startedAtMs: number;
+  endedAtMs: number | null;
+}
+
+export interface StudioView {
+  /** YYYY-MM-DD, local. */
+  day: string;
+  /** Today's latest draft. */
+  draft: DraftView | null;
+  regenerating: boolean;
+  yesterdayRef: YesterdayRefView | null;
+  /** Today's recording sessions, oldest first (Merge Day). */
+  sessions: SessionSpan[];
+}
+
+export interface SectionView {
+  heading: string;
+  bullets: string[];
+}
+
+export interface PersonalProjectView {
+  /** null for Unassigned. */
+  id: number | null;
+  name: string;
+  minutes: number;
+  /** Whole percent of the work minutes. */
+  percent: number;
+}
+
+export interface PersonalView {
+  projects: PersonalProjectView[];
+  unassignedTitles: string[];
+  hiddenMinutes: number;
+  awayMinutes: number;
+  workMinutes: number;
+}
+
+export interface CopyResult {
+  copied: boolean;
+  /** The plain text to copy by hand when the clipboard failed. */
+  text: string | null;
+}
+
+export interface BatchProgress {
+  resolved: number;
+  total: number;
+}

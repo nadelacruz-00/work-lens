@@ -7,6 +7,7 @@ import { SessionCard } from "../live/SessionCard";
 import { useDayOverview, workspaceMode } from "../live/workspaceMode";
 import { useSessionView } from "../state/session";
 import { StudioRail } from "../studio/StudioRail";
+import { useLastSummary } from "../studio/useLastSummary";
 
 /**
  * Recording: session 320 px | feed | studio rail 280 px, the offline task
@@ -19,6 +20,8 @@ export function LiveWorkspace() {
   const session = useSessionView();
   const { mode: layout } = useNav();
   const overview = useDayOverview(session?.rev ?? null);
+  // Kept here: the rail remounts when the mode changes.
+  const summary = useLastSummary();
   const taskRef = useRef<HTMLInputElement>(null);
   const [feedRefresh, setFeedRefresh] = useState(0);
   const heading = <h1 className="sr-only">{copy.shell.views.live}</h1>;
@@ -34,7 +37,14 @@ export function LiveWorkspace() {
 
   const mode = workspaceMode(session, overview.hasDraft);
   const stacked = layout === "stacked";
-  const rail = <StudioRail mode={mode} yesterday={overview.yesterday} onAddTask={() => taskRef.current?.focus()} />;
+  const rail = (
+    <StudioRail
+      mode={mode}
+      yesterday={overview.yesterday}
+      summary={summary}
+      onAddTask={() => taskRef.current?.focus()}
+    />
+  );
   const left = (
     <div className="flex flex-col gap-4">
       <SessionCard />

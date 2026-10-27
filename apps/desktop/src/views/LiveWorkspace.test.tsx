@@ -16,6 +16,16 @@ async function mount(hasDraft = false, view = sessionView()) {
   bridge.handle("get_day_overview", () => ({ today: "2025-10-24", hasDraft, yesterday: null }));
   bridge.handle("get_feed", () => ({ rows: [], hasEarlier: false, cursor: null }));
   bridge.handle("get_failed_batches", () => []);
+  bridge.handle("get_studio", () => ({
+    day: "2025-10-24",
+    draft: hasDraft
+      ? { id: 7, createdAtMs: 1, finalizedAtMs: null, done: [{ text: "Shipped", projectId: null }], inProgress: [], upNext: [], projects: [] }
+      : null,
+    regenerating: false,
+    yesterdayRef: null,
+    sessions: [],
+  }));
+  bridge.handle("get_client_sections", () => [{ heading: "Completed", bullets: ["Shipped"] }]);
   const out = render(
     <NavProvider>
       <NoticeHost>
@@ -62,6 +72,11 @@ describe("LiveWorkspace", () => {
     mockWidth(1440);
     const { container } = await mount(true);
     expect(container.querySelector("[data-layout]")).toHaveAttribute("data-mode", "reviewing");
+    await flush();
+    const studio = screen.getByRole("region", { name: "Report Studio" });
+    expect(studio).toHaveTextContent("Shipped");
+    expect(screen.getByRole("button", { name: "Copy for Email" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Regenerate" })).toBeInTheDocument();
   });
 
   it("add while idle reloads the feed", async () => {
