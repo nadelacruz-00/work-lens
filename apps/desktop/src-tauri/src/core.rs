@@ -10,6 +10,10 @@
 //! * `pairing_gate` (async) does the same for the pairing lists and
 //!   `version`; `settings_gate` (async) serialises `save_settings` (read →
 //!   store → replace), taken before the session mutex.
+//! * `spend_cap_gate` (async) serialises `check_spend_cap` (read the cap and
+//!   this month's spend → pause or resume). Order: `spend_cap_gate` →
+//!   `status_gate` → the session mutex; it is never taken while
+//!   `status_gate`, `regen_gate` or `settings_gate` is held.
 //! * Every std mutex (`status`, `helper`, `last_focus`, `stop`,
 //!   `started_at`, `cli`, `sticky_hidden`) is held only for a copy in or out, never across an await,
 //!   and never while another of them is taken.
