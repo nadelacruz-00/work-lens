@@ -208,14 +208,27 @@ fn notice_kind(n: &FrameNotice) -> &'static str {
 }
 
 /// One poll: drains the session's notices (pull-only) into conditions,
-/// recounts the waiting frames and refreshes the status.
+/// recounts the waiting frames and refreshes the status. Once the app is
+/// quitting, no step calls into the (shutting-down) session.
 pub async fn poll_once(core: &AppCore) {
+    if core.is_quitting() {
+        return;
+    }
     for n in core.session.take_notices().await {
         tracing::debug!(notice = notice_kind(&n), "frame notice");
         map_frame_notice(core, &n).await;
     }
+    if core.is_quitting() {
+        return;
+    }
     sync_frames_waiting(core).await;
+    if core.is_quitting() {
+        return;
+    }
     core.refresh_status().await;
+    if core.is_quitting() {
+        return;
+    }
     sync_status_notices(core).await;
 }
 
@@ -230,6 +243,9 @@ pub async fn run_poll(core: Arc<AppCore>) {
             break;
         }
         poll_once(&core).await;
+        if core.is_quitting() {
+            break;
+        }
         crate::tray::sync_tray(&core, &mut tray).await;
     }
 }
@@ -460,6 +476,23 @@ mod tests {
         assert!(crate::testing::eventually(|| t.core.cached_status().phase == "recording").await);
         crate::testing::settle().await;
         assert_eq!(t.host.resyncs(), before + 1);
+    }
+
+    #[tokio::test]
+    async fn poll_does_not_touch_a_session_that_is_shutting_down() {
+        // Never started: the shutdown waits on the keystore for the frame key.
+        let t = TestCore::build();
+        t.platform.counting_keystore().set_held(true);
+        let core = t.core.clone();
+        let shutdown = tokio::spawn(async move { core.shutdown_once().await });
+        assert!(crate::testing::eventually(|| t.core.is_quitting()).await);
+        // A change a poll would publish.
+        t.core.end_linking();
+        t.sink.clear();
+        poll_once(&t.core).await;
+        assert!(t.sink.events().is_empty(), "{:?}", t.sink.events());
+        t.platform.counting_keystore().set_held(false);
+        assert!(shutdown.await.expect("join"));
     }
 
     #[tokio::test]

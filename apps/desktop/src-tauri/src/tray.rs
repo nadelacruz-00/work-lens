@@ -17,6 +17,9 @@ use crate::ui::SessionView;
 use crate::window::WindowControl;
 use crate::zone::Zone;
 
+/// The longest the poll waits for `set_tray` (a hung gnome-shell).
+pub const SET_TRAY_TIMEOUT_MS: u64 = 2_000;
+
 /// The tray state of `view` at `now_ms`; `zone` formats "Paused until HH:MM".
 pub fn tray_state(view: &SessionView, now_ms: Millis, zone: &Zone) -> TrayState {
     let capped = !view.capture_paused.is_empty();
@@ -53,12 +56,30 @@ fn elapsed(ms: Millis) -> String {
     }
 }
 
-/// Pushes the tray state when it differs from `last` (the last one pushed).
+/// Pushes the tray state when it differs from `last` (the last one pushed),
+/// waiting at most [`SET_TRAY_TIMEOUT_MS`] so a hung gnome-shell cannot stall
+/// the poll (and the notices it keeps current).
 pub async fn sync_tray(core: &AppCore, last: &mut Option<TrayState>) {
     let next = tray_state(&core.cached_status(), core.clock.now_ms(), &core.zone);
     if last.as_ref() != Some(&next) {
-        core.platform.set_tray(&next).await;
-        *last = Some(next);
+        use futures_util::future::{Either, select};
+        let pushed = {
+            let push = std::pin::pin!(core.platform.set_tray(&next));
+            matches!(
+                select(push, core.sleeper.sleep_ms(SET_TRAY_TIMEOUT_MS)).await,
+                Either::Left(_)
+            )
+        };
+        if pushed {
+            *last = Some(next);
+        } else {
+            // Not recorded as pushed: the next poll tries again.
+            tracing::warn!(
+                code = "tray_timeout",
+                timeout_ms = SET_TRAY_TIMEOUT_MS,
+                "the panel did not answer"
+            );
+        }
     }
 }
 
@@ -238,6 +259,34 @@ mod tests {
         t.platform.send_tray(Quit);
         assert!(eventually(|| !w.exits().is_empty()).await);
         assert_eq!(w.exits(), vec![(0, true)], "exit 0 after the shutdown");
+    }
+
+    #[tokio::test]
+    async fn a_hung_set_tray_times_out_after_two_seconds() {
+        let t = TestCore::build();
+        t.platform.set_tray_hangs(true);
+        let core = t.core.clone();
+        let task = tokio::spawn(async move {
+            let mut last = None;
+            sync_tray(&core, &mut last).await;
+            last
+        });
+        assert!(eventually(|| t.platform.tray_states().len() == 1).await);
+        settle().await;
+        t.timer.advance_ms(SET_TRAY_TIMEOUT_MS as i64 - 1);
+        settle().await;
+        assert!(!task.is_finished(), "still waiting");
+        t.timer.advance_ms(1);
+        assert!(
+            eventually(|| task.is_finished()).await,
+            "returns at the timeout"
+        );
+        let last = task.await.expect("sync_tray");
+        assert_eq!(last, None, "not recorded as pushed: the next poll retries");
+        t.platform.set_tray_hangs(false);
+        let mut last = None;
+        sync_tray(&t.core, &mut last).await;
+        assert_eq!(last, Some(TrayState::Idle));
     }
 
     #[tokio::test]

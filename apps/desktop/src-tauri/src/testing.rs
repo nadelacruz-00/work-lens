@@ -44,9 +44,15 @@ pub struct CountingKeystore {
     locked: AtomicBool,
     broken: AtomicBool,
     gets: AtomicUsize,
+    /// While true, `get` waits (a keyring that never answers).
+    held: tokio::sync::watch::Sender<bool>,
 }
 
 impl CountingKeystore {
+    /// While held, every `get` waits until released.
+    pub fn set_held(&self, held: bool) {
+        self.held.send_replace(held);
+    }
     /// `get` calls so far (every answer counts, failed ones too).
     pub fn gets(&self) -> usize {
         self.gets.load(Ordering::SeqCst)
@@ -83,6 +89,8 @@ impl Keystore for CountingKeystore {
     ) -> BoxFuture<'_, Result<Option<Secret<Vec<u8>>>, KeystoreError>> {
         Box::pin(async move {
             self.gets.fetch_add(1, Ordering::SeqCst);
+            let mut held = self.held.subscribe();
+            let _ = held.wait_for(|h| !*h).await;
             self.check()?;
             let found = self.inner.get(item).await;
             tokio::task::yield_now().await;
@@ -125,6 +133,7 @@ pub struct FakePlatform {
     keystore: CountingKeystore,
     relinks: AtomicUsize,
     picks: Mutex<VecDeque<Result<String, CaptureError>>>,
+    tray_hangs: AtomicBool,
 }
 
 impl Default for FakePlatform {
@@ -153,6 +162,7 @@ impl FakePlatform {
             keystore: CountingKeystore::default(),
             relinks: AtomicUsize::new(0),
             picks: Mutex::default(),
+            tray_hangs: AtomicBool::new(false),
         }
     }
 
@@ -182,6 +192,11 @@ impl FakePlatform {
     /// Every `set_tray` state, in call order.
     pub fn tray_states(&self) -> Vec<TrayState> {
         lock(&self.tray_states).clone()
+    }
+    /// While true, `set_tray` records the state and never returns (a hung
+    /// gnome-shell).
+    pub fn set_tray_hangs(&self, hangs: bool) {
+        self.tray_hangs.store(hangs, Ordering::SeqCst);
     }
     pub fn relink_count(&self) -> usize {
         self.relinks.load(Ordering::SeqCst)
@@ -234,7 +249,12 @@ impl Platform for FakePlatform {
     }
     fn set_tray<'a>(&'a self, state: &'a TrayState) -> BoxFuture<'a, ()> {
         lock(&self.tray_states).push(state.clone());
-        Box::pin(async {})
+        let hangs = self.tray_hangs.load(Ordering::SeqCst);
+        Box::pin(async move {
+            if hangs {
+                std::future::pending::<()>().await;
+            }
+        })
     }
     fn tray_actions(&self) -> BoxStream<'static, TrayAction> {
         drain(lock(&self.tray_rx).take())

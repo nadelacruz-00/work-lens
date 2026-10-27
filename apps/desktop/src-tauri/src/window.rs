@@ -20,8 +20,9 @@
 //! `RunEvent::ExitRequested` ([`exit_request`]), `RunEvent::Exit`
 //! ([`on_exit`]) and SIGTERM/SIGINT ([`quit_on_signal`]).
 
-use std::future::Future;
 use std::sync::Arc;
+
+use futures_util::{Stream, StreamExt};
 
 use worklens_core::session::Phase;
 
@@ -67,8 +68,7 @@ pub trait WindowControl: Send + Sync {
 /// The close router; the caller already called `prevent_close()`. See the
 /// module docs for the table.
 pub async fn on_close_requested(core: &Arc<AppCore>, win: Arc<dyn WindowControl>) {
-    let phase = core.cached_phase();
-    let tray_host = !core.cached_status().degraded;
+    let (phase, tray_host) = close_inputs(core);
     let action = route_close(phase, tray_host);
     tracing::info!(
         phase = phase.as_str(),
@@ -97,11 +97,26 @@ pub async fn on_close_requested(core: &Arc<AppCore>, win: Arc<dyn WindowControl>
     }
 }
 
+/// The router's inputs: the cached phase, read as recording while a Start
+/// is in flight (its cache refresh has not happened yet), and whether there
+/// is a tray to hide to.
+fn close_inputs(core: &AppCore) -> (Phase, bool) {
+    let cached = core.cached_phase();
+    let phase = if cached == Phase::Idle && core.start_in_flight() {
+        Phase::Recording
+    } else {
+        cached
+    };
+    (phase, !core.cached_status().degraded)
+}
+
 /// Hides to the tray. The first time ever (`close_toast_shown` unset) the
-/// toast shows, the flag is saved, and the window goes [`CLOSE_TOAST_MS`]
-/// later, unless it was hidden or shown again meanwhile (a second close
-/// hides at once). A failed flag save is an error (the caller hides).
-async fn hide_to_tray(core: &AppCore, win: &dyn WindowControl) -> Result<(), &'static str> {
+/// toast shows, the flag is saved, and [`CLOSE_TOAST_MS`] later the router
+/// runs again on the state at that moment (hide; quit if the session ended
+/// meanwhile; ask if the tray went away), unless the window was hidden or
+/// shown again meanwhile (a second close hides at once). A failed flag
+/// save is an error (the caller hides).
+async fn hide_to_tray(core: &Arc<AppCore>, win: &dyn WindowControl) -> Result<(), &'static str> {
     if core.settings.get().close_toast_shown {
         hide_now(core, win);
         return Ok(());
@@ -113,7 +128,15 @@ async fn hide_to_tray(core: &AppCore, win: &dyn WindowControl) -> Result<(), &'s
     let generation = core.window_gen();
     core.sleeper.sleep_ms(CLOSE_TOAST_MS).await;
     if core.window_gen() == generation {
-        hide_now(core, win);
+        let (phase, tray_host) = close_inputs(core);
+        match route_close(phase, tray_host) {
+            CloseAction::Hide => hide_now(core, win),
+            CloseAction::Quit => {
+                tracing::info!("the session ended during the toast: quitting");
+                quit(core, win).await;
+            }
+            CloseAction::AskStopAndQuit => core.ui.emit(UiEvent::CloseRequested),
+        }
     } else {
         tracing::debug!("delayed hide dropped: the window changed meanwhile");
     }
@@ -185,35 +208,53 @@ pub async fn on_exit(core: &AppCore) {
     }
 }
 
-/// Waits for `signal` (SIGTERM or SIGINT in production), then [`quit`]s.
+/// On the first of `signals` (SIGTERM or SIGINT in production), [`quit`]s;
+/// a second signal while that quit is still shutting down calls `hard_exit`
+/// (production: `std::process::exit(130)`), so a stuck exit can always be
+/// forced.
 pub async fn quit_on_signal(
     core: Arc<AppCore>,
     win: Arc<dyn WindowControl>,
-    signal: impl Future<Output = ()>,
+    mut signals: impl Stream<Item = ()> + Unpin,
+    hard_exit: impl FnOnce(),
 ) {
-    signal.await;
+    if signals.next().await.is_none() {
+        return;
+    }
     tracing::info!("termination signal: quitting");
-    quit(&core, win.as_ref()).await;
+    use futures_util::future::{Either, select};
+    let quitting = std::pin::pin!(quit(&core, win.as_ref()));
+    match select(quitting, signals.next()).await {
+        Either::Left(((), _)) => {}
+        Either::Right((Some(()), _)) => {
+            tracing::warn!("second termination signal: exiting now");
+            hard_exit();
+        }
+        Either::Right((None, quitting)) => quitting.await,
+    }
 }
 
-/// The first SIGTERM or SIGINT. Never resolves when the handlers cannot be
-/// installed (logged).
+/// Every SIGTERM and SIGINT. Empty when the handlers cannot be installed
+/// (logged).
 #[cfg(unix)]
-pub async fn terminate_signal() {
+pub fn terminate_signals() -> worklens_platform::BoxStream<'static, ()> {
+    use futures_util::stream;
     use tokio::signal::unix::{SignalKind, signal};
     match (
         signal(SignalKind::terminate()),
         signal(SignalKind::interrupt()),
     ) {
-        (Ok(mut term), Ok(mut int)) => {
-            tokio::select! {
-                _ = term.recv() => {}
-                _ = int.recv() => {}
-            }
+        (Ok(term), Ok(int)) => {
+            let term = stream::unfold(
+                term,
+                |mut s| async move { s.recv().await.map(|()| ((), s)) },
+            );
+            let int = stream::unfold(int, |mut s| async move { s.recv().await.map(|()| ((), s)) });
+            Box::pin(stream::select(term, int))
         }
         (Err(e), _) | (_, Err(e)) => {
             tracing::warn!(error = %e, "signal handlers not installed");
-            std::future::pending::<()>().await;
+            Box::pin(stream::empty())
         }
     }
 }
@@ -579,15 +620,132 @@ mod tests {
     async fn signal_quits_after_shutdown() {
         let t = recording().await;
         let (w, dyn_w) = win(&t);
-        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-        let task = tokio::spawn(quit_on_signal(t.core.clone(), dyn_w, async move {
-            let _ = rx.await;
-        }));
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let hard = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = hard.clone();
+        let task = tokio::spawn(quit_on_signal(
+            t.core.clone(),
+            dyn_w,
+            signal_stream(rx),
+            move || flag.store(true, std::sync::atomic::Ordering::SeqCst),
+        ));
         settle().await;
         assert!(w.exits().is_empty(), "nothing before the signal");
         assert!(!t.core.is_quitting());
         tx.send(()).expect("signal");
         task.await.expect("signal task");
         assert_eq!(w.exits(), vec![(0, true)]);
+        assert!(!hard.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    fn signal_stream(
+        rx: tokio::sync::mpsc::UnboundedReceiver<()>,
+    ) -> worklens_platform::BoxStream<'static, ()> {
+        Box::pin(futures_util::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|v| (v, rx))
+        }))
+    }
+
+    #[tokio::test]
+    async fn a_hanging_shutdown_exits_after_the_ceiling() {
+        // Idle and never started: the shutdown asks the keystore for the
+        // frame key, and the keystore never answers.
+        let t = TestCore::build();
+        t.platform.counting_keystore().set_held(true);
+        let (w, _) = win(&t);
+        let core = t.core.clone();
+        let w2 = w.clone();
+        let task = tokio::spawn(async move { quit(&core, w2.as_ref()).await });
+        assert!(eventually(|| t.platform.counting_keystore().gets() == 1).await);
+        settle().await;
+        t.timer
+            .advance_ms(crate::core::SHUTDOWN_CEILING_MS as i64 - 1);
+        settle().await;
+        assert!(w.exits().is_empty(), "still waiting for the shutdown");
+        t.timer.advance_ms(1);
+        assert!(
+            eventually(|| !w.exits().is_empty()).await,
+            "the ceiling ends the wait"
+        );
+        assert_eq!(w.exits(), vec![(0, true)], "exit 0 at the ceiling");
+        t.platform.counting_keystore().set_held(false);
+        task.await.expect("quit");
+    }
+
+    #[tokio::test]
+    async fn a_second_signal_exits_at_once() {
+        let t = TestCore::build();
+        t.platform.counting_keystore().set_held(true);
+        let (w, dyn_w) = win(&t);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let hard = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = hard.clone();
+        let task = tokio::spawn(quit_on_signal(
+            t.core.clone(),
+            dyn_w,
+            signal_stream(rx),
+            move || flag.store(true, std::sync::atomic::Ordering::SeqCst),
+        ));
+        tx.send(()).expect("first signal");
+        assert!(eventually(|| t.platform.counting_keystore().gets() == 1).await);
+        settle().await;
+        assert!(
+            t.core.is_quitting() && !t.core.is_shut_down(),
+            "shutting down"
+        );
+        assert!(!hard.load(std::sync::atomic::Ordering::SeqCst));
+        tx.send(()).expect("second signal");
+        assert!(
+            eventually(|| hard.load(std::sync::atomic::Ordering::SeqCst)).await,
+            "the second signal ends the process"
+        );
+        assert!(w.exits().is_empty(), "not through the orderly exit");
+        t.platform.counting_keystore().set_held(false);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn close_during_an_in_flight_start_hides() {
+        let t = TestCore::build();
+        toast_already_shown(&t).await;
+        // The start waits on the keystore for the frame key.
+        t.platform.counting_keystore().set_held(true);
+        let core = t.core.clone();
+        let start = tokio::spawn(async move { session::start_session(&core).await });
+        assert!(eventually(|| t.platform.counting_keystore().gets() == 1).await);
+        assert_eq!(
+            t.core.cached_phase(),
+            Phase::Idle,
+            "the cache is not refreshed yet"
+        );
+        let (w, dyn_w) = win(&t);
+        let core = t.core.clone();
+        let close = tokio::spawn(async move { on_close_requested(&core, dyn_w).await });
+        assert!(eventually(|| w.hides() > 0 || t.core.is_quitting()).await);
+        assert_eq!(w.hides(), 1, "hidden, never quit");
+        assert!(w.exits().is_empty());
+        assert!(!t.core.is_quitting());
+        close.await.expect("close");
+        t.platform.counting_keystore().set_held(false);
+        start.await.expect("join").expect("start");
+        assert_eq!(t.core.refresh_status().await.phase, "recording");
+    }
+
+    #[tokio::test]
+    async fn the_delayed_hide_follows_the_router_when_the_session_ended() {
+        let t = recording().await;
+        let (w, dyn_w) = win(&t);
+        let core = t.core.clone();
+        let first = tokio::spawn({
+            let dyn_w = dyn_w.clone();
+            async move { on_close_requested(&core, dyn_w).await }
+        });
+        assert!(eventually(|| !t.sink.toasts().is_empty()).await);
+        session::stop_and_summarize(&t.core).await.expect("stop");
+        assert!(eventually(|| t.core.cached_phase() == Phase::Idle).await);
+        t.timer.advance_ms(CLOSE_TOAST_MS as i64);
+        first.await.expect("first close");
+        assert_eq!(w.hides(), 0, "idle by then: not hidden");
+        assert_eq!(w.exits(), vec![(0, true)], "the idle rule: quit");
     }
 }

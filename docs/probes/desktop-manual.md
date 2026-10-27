@@ -1,7 +1,7 @@
 chrome_wayland=pending chrome_xwayland=pending double_click_maximise=pending edge_resize=pending
 close_routing=pending no_tray_modal=pending exit_paths=pending tray=pending own_wm_class=pending
 startup=pending dialogs=pending modal_focus=pending layout=pending screenshots=pending
-reduced_motion=pending idle_cpu_pct=pending orca=pending inspector_release=pending
+reduced_motion=pending idle_cpu_pct=pending orca=pending inspector_release=pending browser_latency=pending
 
 # Desktop shell manual checklist
 
@@ -10,7 +10,7 @@ Lines 1 to 4 of this file are the results of the checks below. Each one needs a 
 Related probes, run in the same session:
 
 - [gnome-capture.md](gnome-capture.md): the extension, capture and the panel against the probe. Its line 2, `tauri_dev=`, is recorded from step 1 below.
-- [browser-latency.md](browser-latency.md): browser event latency. Run it as written there and record `browser_focus_latency_ms=` on line 3 of gnome-capture.md.
+- [browser-latency.md](browser-latency.md): browser event latency, run as section 10 below.
 
 ## Before you start
 
@@ -28,7 +28,7 @@ cd ../..
 
 The release app is `target/release/worklens-desktop` (if your build names it differently, `ls target/release` and use the WorkLens binary). The debug app is started with `npm run tauri dev` in `apps/desktop`.
 
-The dialog checks in section 2 use a throwaway data directory under `/tmp` (`XDG_DATA_HOME=/tmp/...`) so they never touch your real WorkLens data. Do not use one for the other sections: the app finds the extension's pair file under `XDG_DATA_HOME` too, so with a throwaway one it cannot pair and stays degraded. Quit WorkLens before starting a second copy: only one instance runs per login (it holds a socket in `$XDG_RUNTIME_DIR/worklens`).
+**Throwaway data directory.** The dialog checks in section 2, and only those, run WorkLens with a throwaway data directory: a new directory under `/tmp`, passed as `XDG_DATA_HOME=/tmp/<name>`, that you delete at the end of the step. That keeps them away from your real WorkLens data in `~/.local/share/worklens`. Every other section uses your normal data directory (no `XDG_DATA_HOME`): the app also finds the extension's pair file under `XDG_DATA_HOME`, so with a throwaway one it cannot pair and stays degraded. Quit WorkLens before starting a second copy: only one instance runs per login (it holds a socket in `$XDG_RUNTIME_DIR/worklens`).
 
 To find the app's process: `pid=$(pgrep -n -x worklens-desktop)`. The webview runs in child processes: `pgrep -d, -P "$pid"`.
 
@@ -43,7 +43,7 @@ To find the app's process: `pid=$(pgrep -n -x worklens-desktop)`. The webview ru
 Each of these shows a small native dialog before any WorkLens window exists, and the process exits when you dismiss it (the dialog's own callback exits). Record `dialogs=` as pass only if all three behave.
 
 1. **Already running.** Start `target/release/worklens-desktop`, wait for its window, then start a second `target/release/worklens-desktop` in another terminal. The second shows "WorkLens is already running." and no window. Click OK, then `echo $?` in that terminal prints `0`. The first instance is unaffected. Quit the first one.
-2. **Couldn't start.** With WorkLens not running:
+2. **Couldn't start.** With WorkLens not running, in a throwaway data directory whose `worklens` folder cannot be opened:
 
    ```
    mkdir -p /tmp/wl-locked/worklens
@@ -53,7 +53,7 @@ Each of these shows a small native dialog before any WorkLens window exists, and
    ```
 
    The dialog starts with "WorkLens couldn't start:" followed by the reason. After OK the terminal prints `exit=1`.
-3. **Database too new.** With WorkLens not running (needs the `sqlite3` command):
+3. **Database too new.** With WorkLens not running (needs the `sqlite3` command), in a throwaway data directory (never your real database):
 
    ```
    XDG_DATA_HOME=/tmp/wl-new target/release/worklens-desktop
@@ -81,20 +81,24 @@ Do this whole section twice: on Wayland (the default) and on Xwayland, by starti
 
 ## 4. Close routing and exit paths
 
-The first-close toast shows once per machine; WorkLens remembers it in its settings. To see it again, quit WorkLens and reset the flag (needs the `sqlite3` command):
+The first-close toast shows once per machine; WorkLens remembers it in its settings. If you have already seen it, you can re-arm it by editing your real database (needs the `sqlite3` command).
+
+> **Warning:** this edits your real WorkLens database. Quit WorkLens first (`pgrep -x worklens-desktop` must print nothing), back the database up, and only then run the update. If anything looks wrong afterwards, quit WorkLens and copy the backup back over `worklens.db`.
 
 ```
+pgrep -x worklens-desktop || echo "not running: OK"
+cp ~/.local/share/worklens/worklens.db ~/.local/share/worklens/worklens.db.manual-backup
 sqlite3 ~/.local/share/worklens/worklens.db "UPDATE settings SET value = json_set(value, '$.closeToastShown', json('false')) WHERE key = 'app';"
 ```
 
-Then start `target/release/worklens-desktop`. Record `close_routing=` for steps 1 to 4.
+Then start `target/release/worklens-desktop`. When the section is done you can delete `worklens.db.manual-backup`. Record `close_routing=` for steps 1 to 4.
 
 1. **While recording, first close.** Start a recording (Ctrl+Shift+S). Press the close glyph. A toast "WorkLens keeps recording in the background" appears, and about 1.5 seconds later the window hides. The panel icon still shows recording, and its menu's first line reads "WorkLens · Recording" and the elapsed time. `pgrep -x worklens-desktop` still prints a process id.
 2. **Reopen, close again.** Open the panel menu and pick "Open WorkLens": the window comes back, focused. Close it again with Alt+F4: it hides at once, no toast. Open it again and press Ctrl+W: it hides at once. Glyph, Alt+F4 and Ctrl+W behave the same.
 3. **While summarising.** Reopen the window, record a few minutes of work, then Stop & Summarize (Ctrl+Shift+S) and close the window while the status pill reads "Summarising": the window hides; the draft still arrives (reopen and look).
 4. **While idle.** With nothing recording (status pill "Idle"), close the window with the glyph, then start the app again and use Alt+F4, then again with Ctrl+W: each time the process ends (`pgrep -x worklens-desktop` prints nothing) and the panel says WorkLens is not running.
 5. **No tray: the modal.** Start a recording, then `gnome-extensions disable worklens@nadelacruz-00.github.io`. The status bar reads "Extension not running" and the status pill "Degraded". Close the window (glyph): a dialog "Stop session and quit?" appears, with the text "Recording stops now. Frames not yet summarised stay encrypted until you open WorkLens again." and the buttons "Keep recording" and "Stop and quit". "Keep recording" closes the dialog and the window stays. Close again and pick "Stop and quit": the app exits. Run `gnome-extensions enable worklens@nadelacruz-00.github.io` afterwards. On the next launch a "frames waiting encrypted" notice may show; that is expected. Record `no_tray_modal=`.
-6. **Other exits.** Each of these must end the recording cleanly, with no "Frames from … were lost" notice on the next launch. Record `exit_paths=`.
+6. **Other exits.** Each of these must end the recording cleanly, with no "Frames from … were lost" notice on the next launch. An exit waits at most 10 seconds for the session to close; a second SIGTERM or Ctrl+C while it is still closing ends the process at once (exit code 130). Record `exit_paths=`.
    - The panel menu's Quit while recording.
    - `kill -TERM "$(pgrep -n -x worklens-desktop)"` while recording.
    - Ctrl+C in the terminal running `npm run tauri dev`, while recording.
@@ -108,17 +112,21 @@ The probe exercised the panel with a fake status (gnome-capture.md item 11). Her
 2. **Idle.** With nothing recording: the idle icon.
 3. **Recording.** Start a recording: the recording icon; the status line reads "WorkLens · Recording 0m", then "WorkLens · Recording 1m" a minute later (it changes at most once a minute, a few seconds after the minute turns).
 4. **Paused.** Pick Pause in the menu: the paused icon, "WorkLens · Paused", and the item now reads Resume. The app's status pill reads "Paused". Pick Resume: back to recording; switch to a browser tab and check the browser activity is recorded again.
-5. **Degraded.** While recording, lock the login keyring (Passwords and Keys, right-click Login, Lock): the status bar reads "Keystore locked; capture paused" and the panel shows the degraded icon. Unlock it again: back to the recording icon within a few seconds.
+5. **Degraded.**
+
+   > **Warning:** locking the login keyring locks it for every app in your session, not just WorkLens: browsers, mail and chat clients that keep passwords there may ask for your login password or stop syncing until you unlock it. Make sure you know your login password, and unlock the keyring as soon as this step is done.
+
+   While recording, lock the login keyring (Passwords and Keys, right-click Login, Lock): the status bar reads "Keystore locked; capture paused" and the panel shows the degraded icon. Unlock it again (right-click Login, Unlock, enter your login password): back to the recording icon within a few seconds.
 6. **Summarising.** Pick Stop & Summarize: the status line reads "WorkLens · Summarising" until the draft arrives, then the idle icon.
 7. **Open.** Hide the window (close while recording), then pick Open WorkLens: it shows and takes focus.
 8. **Quit.** Pick Quit while recording: the app exits.
 9. **CPU while hidden.** Start a recording, hide the window, then for 5 minutes:
 
    ```
-   pid=$(pgrep -n -x worklens-desktop); top -d 5 -p "$pid,$(pgrep -d, -P "$pid")"
+   if pid=$(pgrep -n -x worklens-desktop); then kids=$(pgrep -d, -P "$pid"); top -d 5 -p "$pid${kids:+,$kids}"; else echo "WorkLens is not running"; fi
    ```
 
-   Every WorkLens process stays under 1 % CPU on average (the status dot stops pulsing while hidden). Record the highest average as `idle_cpu_pct=`.
+   (The webview runs in child processes; when there are none the command watches the app process alone. Quit `top` with `q`.) Every WorkLens process stays under 1 % CPU on average (the status dot stops pulsing while hidden). Record the highest average as `idle_cpu_pct=`.
 
 ## 6. WorkLens's own window is never recorded
 
@@ -158,6 +166,14 @@ Repeat with 1150 and 1024 as the width. Record `layout=` and `screenshots=`.
 2. **Orca.** Start Orca (Super+Alt+S). Disable the extension (`gnome-extensions disable worklens@nadelacruz-00.github.io`): Orca reads "Extension not running" without the focus moving. Enable it again: the bar clears. Stop Orca with Super+Alt+S. Record `orca=`.
 3. **Inspector only in debug builds.** In `npm run tauri dev` (debug), Ctrl+Shift+C or the context menu's Inspect Element opens the web inspector. In `target/release/worklens-desktop` (release), Ctrl+Shift+C does not open an inspector (it is the Copy for Email shortcut there) and the context menu has no Inspect Element. Record `inspector_release=`.
 
+## 10. Browser latency
+
+The browser probe needs the app's event socket, so it runs with WorkLens not running. Record `browser_latency=` here and the measured value on line 3 of gnome-capture.md.
+
+1. Quit WorkLens (`pgrep -x worklens-desktop` prints nothing).
+2. Follow [browser-latency.md](browser-latency.md) from the top, in Chromium and in Zen/Firefox, including its idle run.
+3. Write the worst browser's p95 as `browser_focus_latency_ms=<value>` on line 3 of [gnome-capture.md](gnome-capture.md), and `pass` (p95 at most 500 ms) or `fail` as `browser_latency=` on line 4 of this file. A `fail` follows browser-latency.md's retune rule.
+
 ## Results
 
 Fill in lines 1 to 4 at the top, then copy this table and the environment block into your notes (or below), one row per check. Result is `pass`, `fail` or `n/a`.
@@ -173,6 +189,7 @@ WorkLens commit (git rev-parse --short HEAD):
 
 | Section | Check | Wayland | Xwayland | Note |
 |---------|-------|---------|----------|------|
+| 1 | `npm run tauri dev` starts and opens the window (`tauri_dev=` on gnome-capture.md line 2) |  | n/a |  |
 | 1 | Window opens without system title bar |  | n/a |  |
 | 2 | Already running, exit 0 |  | n/a |  |
 | 2 | Couldn't start, exit 1 |  | n/a |  |
@@ -194,7 +211,8 @@ WorkLens commit (git rev-parse --short HEAD):
 | 5 | Labels: Recording time, Paused, Summarising |  | n/a |  |
 | 5 | Pause, Resume, Stop & Summarize, Open, Quit act |  | n/a |  |
 | 5 | Hidden while recording: CPU under 1 % for 5 min |  | n/a |  |
-| 6 | wm_class is com.nadelacruz.worklens (else the value) |  | n/a |  |
+| 6 | wm_class is exactly com.nadelacruz.worklens |  | n/a |  |
+| 6 | If not: the real wm_class printed (write it in Note; WorkLens will record itself until fixed) | n/a | n/a |  |
 | 6 | Probe prints reason=self for the WorkLens window |  | n/a |  |
 | 7 | Focus returns to the opener |  | n/a |  |
 | 7 | Tab and Escape with nothing focused in the dialog |  | n/a |  |
@@ -206,3 +224,4 @@ WorkLens commit (git rev-parse --short HEAD):
 | 9 | Reduce Animation stops the pulse |  | n/a |  |
 | 9 | Orca reads the status bar |  | n/a |  |
 | 9 | Inspector only in the debug build |  | n/a |  |
+| 10 | Browser latency p95 at most 500 ms (value on gnome-capture.md line 3) |  | n/a |  |

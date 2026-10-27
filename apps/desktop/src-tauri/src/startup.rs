@@ -219,7 +219,8 @@ fn spawn_tasks(core: &Arc<AppCore>, db_dir: PathBuf, app: &tauri::AppHandle) {
     spawn(crate::window::quit_on_signal(
         core.clone(),
         win,
-        crate::window::terminate_signal(),
+        crate::window::terminate_signals(),
+        || std::process::exit(130),
     ));
     #[cfg(not(unix))]
     drop(win);

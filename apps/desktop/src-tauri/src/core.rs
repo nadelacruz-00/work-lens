@@ -19,7 +19,7 @@
 //!   only turns `summarizing` once the task reaches it).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use worklens_core::capture::policy::CaptureConfig;
@@ -44,6 +44,9 @@ use crate::notices::{Condition, NoticeCenter, NoticePayload};
 use crate::settings::SettingsHandle;
 use crate::startup::StartupFailure;
 use crate::ui::{PairingState, ProfileView, SessionView, UiEvent, UiSink};
+
+/// The longest an exit waits for `Session::shutdown`.
+pub const SHUTDOWN_CEILING_MS: u64 = 10_000;
 
 /// At most this many profile names are kept in `wrong_browser`.
 pub const MAX_WRONG_BROWSER: usize = 20;
@@ -95,6 +98,15 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Ends a Start's in-flight mark when dropped.
+pub(crate) struct StartGuard<'a>(&'a AppCore);
+
+impl Drop for StartGuard<'_> {
+    fn drop(&mut self) {
+        self.0.starting.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// The session and the shell state around it; see the module docs.
 pub struct AppCore {
     pub session: Arc<Session>,
@@ -121,6 +133,8 @@ pub struct AppCore {
     /// Held across read → store → replace in `save_settings`.
     settings_gate: tokio::sync::Mutex<()>,
     quitting: AtomicBool,
+    /// Start commands in flight (see [`Self::begin_start`]).
+    starting: AtomicUsize,
     /// Set once `Session::shutdown` has returned (see [`Self::shutdown_once`]).
     shut_down: AtomicBool,
     /// Bumped by every hide and show of the main window, so a delayed hide
@@ -221,6 +235,7 @@ impl AppCore {
             pairing_gate: tokio::sync::Mutex::new(0),
             settings_gate: tokio::sync::Mutex::new(()),
             quitting: AtomicBool::new(false),
+            starting: AtomicUsize::new(0),
             shut_down: AtomicBool::new(false),
             window_gen: AtomicU64::new(0),
             disk_watch: OnceLock::new(),
@@ -478,9 +493,11 @@ impl AppCore {
     /// cancels a running Stop (its token, for a Stop that has not reached
     /// the session yet; `Session::shutdown` cancels and awaits one that
     /// has), then runs `Session::shutdown` (closes the open rows, spills the
-    /// frames held in memory, encrypted). Only the first caller does this
-    /// and gets `true`; later callers return `false` at once. A shutdown
-    /// error is logged by code.
+    /// frames held in memory, encrypted), waiting at most
+    /// [`SHUTDOWN_CEILING_MS`] (then it logs and gives up, so an exit never
+    /// hangs on a keyring or disk that does not answer). Only the first
+    /// caller does this and gets `true`; later callers return `false` at
+    /// once. A shutdown error is logged by code.
     pub async fn shutdown_once(&self) -> bool {
         if self.quitting.swap(true, Ordering::SeqCst) {
             return false;
@@ -488,12 +505,35 @@ impl AppCore {
         if self.cancel_stop() {
             tracing::info!("exit: Stop & Summarize cancelled");
         }
-        match self.session.shutdown().await {
-            Ok(spilled) => tracing::info!(spilled, "session shut down"),
-            Err(e) => tracing::error!(code = session_error_code(&e), "shutdown failed"),
+        use futures_util::future::{Either, select};
+        let shutdown = std::pin::pin!(self.session.shutdown());
+        let ceiling = self.sleeper.sleep_ms(SHUTDOWN_CEILING_MS);
+        match select(shutdown, ceiling).await {
+            Either::Left((Ok(spilled), _)) => tracing::info!(spilled, "session shut down"),
+            Either::Left((Err(e), _)) => {
+                tracing::error!(code = session_error_code(&e), "shutdown failed");
+            }
+            Either::Right(_) => tracing::error!(
+                code = "shutdown_timeout",
+                ceiling_ms = SHUTDOWN_CEILING_MS,
+                "shutdown did not finish; exiting anyway"
+            ),
         }
         self.shut_down.store(true, Ordering::SeqCst);
         true
+    }
+
+    /// Marks a Start as in flight until the guard drops (after the status
+    /// cache is refreshed), so a close meanwhile hides instead of quitting.
+    pub(crate) fn begin_start(&self) -> StartGuard<'_> {
+        self.starting.fetch_add(1, Ordering::SeqCst);
+        StartGuard(self)
+    }
+
+    /// Whether a Start command is between its first step and its cache
+    /// refresh.
+    pub fn start_in_flight(&self) -> bool {
+        self.starting.load(Ordering::SeqCst) > 0
     }
 
     /// The current window generation.

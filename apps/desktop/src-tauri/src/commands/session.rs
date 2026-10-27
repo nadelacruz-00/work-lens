@@ -22,6 +22,9 @@ pub async fn start_session(core: &AppCore) -> Result<SessionView, CommandError> 
     if !core.platform.capabilities().focus {
         return Err(CommandError::new("degraded"));
     }
+    // In flight until the cache below is refreshed: a close meanwhile
+    // hides instead of quitting (window::on_close_requested).
+    let _in_flight = core.begin_start();
     let at = core.clock.now_ms();
     core.session.start().await?;
     core.notices.clear(Condition::CaptureCap);
