@@ -1085,10 +1085,16 @@ impl Platform for GnomePlatform {
     ) -> BoxFuture<'a, Result<(), CaptureError>> {
         Box::pin(async move {
             let shared = &self.shared;
+            // A patch that sets nothing changes nothing: once the link is
+            // usable (a too-old extension still errors), no `SetSettings`.
+            let empty = patch.hidden_apps.is_none() && patch.idle_threshold_minutes.is_none();
             let json = protocol::settings_patch_json(patch);
             let json = json.as_str();
             let ok = shared
                 .authorized(true, |s| async move {
+                    if empty {
+                        return Ok(true);
+                    }
                     let args: wire::SetSettingsArgs<'_> = (s.token.expose().as_str(), json);
                     shared
                         .call::<wire::SetSettingsReply>(&s.owner, method::SET_SETTINGS, &args)

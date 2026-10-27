@@ -288,6 +288,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn parse_settings_refuses_replies_off_the_contract() {
+        let ok = parse_settings(r#"{"hiddenApps":["org.example.Mail"],"idleThresholdMinutes":5}"#)
+            .expect("a valid reply");
+        assert_eq!(
+            (ok.hidden_apps, ok.idle_threshold_minutes),
+            (vec!["org.example.Mail".to_owned()], 5)
+        );
+        for (what, json) in [
+            ("missing hiddenApps", r#"{"idleThresholdMinutes":5}"#),
+            ("missing threshold", r#"{"hiddenApps":[]}"#),
+            (
+                "negative threshold",
+                r#"{"hiddenApps":[],"idleThresholdMinutes":-1}"#,
+            ),
+            (
+                "fractional threshold",
+                r#"{"hiddenApps":[],"idleThresholdMinutes":1.5}"#,
+            ),
+            (
+                "array of numbers",
+                r#"{"hiddenApps":[1,2],"idleThresholdMinutes":5}"#,
+            ),
+            (
+                "hiddenApps a string",
+                r#"{"hiddenApps":"org.example.Mail","idleThresholdMinutes":5}"#,
+            ),
+            ("an array", "[]"),
+            ("not JSON", "{"),
+        ] {
+            assert_eq!(parse_settings(json), None, "{what}");
+        }
+    }
+
+    #[test]
     fn focus_payload_parses() {
         let ev = parse_focus(
             r#"{"wmClass":"firefox","title":"Docs","pid":42,"windowId":7,"hidden":false,"ts":1700000000000}"#,

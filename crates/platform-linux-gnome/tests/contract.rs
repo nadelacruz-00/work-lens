@@ -1271,6 +1271,54 @@ async fn get_and_set_extension_settings_round_trip() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_settings_reply_off_the_contract_is_a_backend_error() {
+    let env = env_or_skip!();
+    let fake = env.fake().await;
+    let p = env.connect().await;
+    fake.set_settings_reply(Some(r#"{"hiddenApps":[1,2],"idleThresholdMinutes":5}"#));
+    assert!(
+        matches!(p.extension_settings().await, Err(CaptureError::Backend(_))),
+        "unusable settings"
+    );
+    fake.set_settings_reply(None);
+    assert!(p.extension_settings().await.is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_empty_settings_patch_makes_no_call() {
+    let env = env_or_skip!();
+    let fake = env.fake().await;
+    let p = env.connect().await;
+    assert!(p.extension_settings().await.is_ok()); // paired
+    assert_eq!(
+        p.set_extension_settings(&ExtensionSettingsPatch::default())
+            .await,
+        Ok(())
+    );
+    assert_eq!(fake.count("SetSettings"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_idle_threshold_is_accepted_from_1_to_30() {
+    let env = env_or_skip!();
+    let fake = env.fake().await;
+    let p = env.connect().await;
+    for (minutes, ok) in [(1, true), (30, true), (31, false), (0, false)] {
+        let out = p
+            .set_extension_settings(&ExtensionSettingsPatch {
+                idle_threshold_minutes: Some(minutes),
+                ..Default::default()
+            })
+            .await;
+        assert_eq!(out.is_ok(), ok, "{minutes}: {out:?}");
+        if !ok {
+            assert!(matches!(out, Err(CaptureError::BadArgs(_))), "{out:?}");
+        }
+    }
+    assert_eq!(fake.settings().1, 30, "the last accepted value");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn settings_calls_need_the_paired_caller() {
     let env = env_or_skip!();
     let fake = env.fake().await;

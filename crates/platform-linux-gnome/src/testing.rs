@@ -264,6 +264,8 @@ struct FakeState {
     last_status: Option<(String, String)>,
     last_capture: Option<(bool, u32, u32)>,
     last_capture_window: Option<u64>,
+    /// Replaces `GetSettings`'s reply (a reply off the contract).
+    settings_reply: Option<String>,
 }
 
 impl FakeState {
@@ -504,6 +506,9 @@ impl FakeIface {
         if let Some(f) = st.take_failure("GetSettings") {
             return Err(f.error());
         }
+        if let Some(reply) = &st.settings_reply {
+            return Ok(reply.clone());
+        }
         Ok(serde_json::json!({
             "hiddenApps": st.opts.hidden_apps,
             "idleThresholdMinutes": st.opts.idle_threshold_minutes,
@@ -695,6 +700,7 @@ impl FakeExtension {
             last_status: None,
             last_capture: None,
             last_capture_window: None,
+            settings_reply: None,
         }));
         let conn = zbus::connection::Builder::address(address)?
             .serve_at(
@@ -781,6 +787,12 @@ impl FakeExtension {
     pub fn settings(&self) -> (Vec<String>, u32) {
         let st = lock(&self.state);
         (st.opts.hidden_apps.clone(), st.opts.idle_threshold_minutes)
+    }
+
+    /// `GetSettings` answers `reply` verbatim from now on (`None`: the
+    /// mirror's values again).
+    pub fn set_settings_reply(&self, reply: Option<&str>) {
+        lock(&self.state).settings_reply = reply.map(str::to_owned);
     }
 
     /// What `PickWindow` returns.
