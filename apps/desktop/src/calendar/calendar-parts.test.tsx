@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { render, screen, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { daySummary } from "../test/calendar-fixture";
 import { CapacityRing } from "./CapacityRing";
@@ -44,6 +44,36 @@ describe("calendar parts", () => {
     expect(parseFloat(work?.style.height ?? "")).toBeCloseTo(8.33, 1);
     expect(parseFloat(away?.style.top ?? "")).toBeCloseTo(50, 1);
     expect(parseFloat(away?.style.height ?? "")).toBeCloseTo(1.74, 1);
+  });
+
+  it("positions use the backend's day bounds, not the browser's", () => {
+    // A 23-hour day (DST) that starts at an arbitrary instant: noon is not at 50%.
+    const start = 1_800_000_000_000;
+    const day = daySummary("2025-10-22", 60, {
+      startMs: start,
+      endMs: start + 23 * 3_600_000,
+      work: [{ startMs: start + 11.5 * 3_600_000, endMs: start + 12.5 * 3_600_000 }],
+    });
+    const { container } = render(<WeekGrid days={[day]} today="2025-10-22" />);
+    const work = container.querySelector<HTMLElement>("[data-work]");
+    expect(parseFloat(work?.style.top ?? "")).toBeCloseTo(50, 1);
+    expect(parseFloat(work?.style.height ?? "")).toBeCloseTo(100 / 23, 1);
+  });
+
+  it("short away blocks keep the label for title and screen readers only", () => {
+    const at = (h: number, m = 0) => new Date(2025, 9, 22, h, m).getTime();
+    const day = daySummary("2025-10-22", 0, {
+      away: [
+        { startMs: at(9), endMs: at(9, 20) },
+        { startMs: at(13), endMs: at(15) },
+      ],
+    });
+    const { container } = render(<WeekGrid days={[day]} today="2025-10-22" />);
+    const [short, long] = [...container.querySelectorAll<HTMLElement>("[data-away]")];
+    expect(short?.className).toContain("overflow-hidden");
+    expect(short?.getAttribute("title")).toBe("away 20 min");
+    expect(within(short as HTMLElement).getByText("away 20 min").className).toContain("sr-only");
+    expect(within(long as HTMLElement).getByText("away 120 min").className).not.toContain("sr-only");
   });
 
   it("breakdown bars are proportional", () => {

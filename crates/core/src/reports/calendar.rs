@@ -48,15 +48,15 @@ pub struct DaySummary {
 
 /// The summary of `day`. Minutes come from `pass2::build_input` (work is the
 /// union of each project's visible spans, so overlapping rows count once)
-/// with every open row counted up to `now_ms`, as `render_day` shows it;
-/// pass2 itself sees open rows as empty. Away and work blocks are the rows
+/// with every open row counted up to `now_ms`, as `render_day` shows it
+/// (`pass2::build_input_at`); read-only. Away and work blocks are the rows
 /// clipped to the day, an open one ending at `now_ms`.
 pub fn day_summary(
     store: &Store,
     day: &DayRange,
     now_ms: Millis,
 ) -> Result<DaySummary, StoreError> {
-    let input = input_with_open_rows(store, day, now_ms)?;
+    let input = pass2::build_input_at(store, day, Vec::new(), None, Some(now_ms))?;
     let projects = input
         .project_summaries
         .iter()
@@ -81,28 +81,6 @@ pub fn day_summary(
             .collect(),
         projects,
     })
-}
-
-/// `pass2::build_input` over the day as if every open row had ended at
-/// `now_ms` (never before its own start), so an open row is attributed to
-/// its project by the same rules as a closed one. The rows are closed inside
-/// a savepoint that is always rolled back: the store is unchanged.
-fn input_with_open_rows(
-    store: &Store,
-    day: &DayRange,
-    now_ms: Millis,
-) -> Result<pass2::Pass2Input, StoreError> {
-    let conn = store.conn();
-    conn.execute_batch("SAVEPOINT calendar_open_rows")?;
-    let built = conn
-        .execute(
-            "UPDATE events SET ended_at = max(?1, started_at) WHERE ended_at IS NULL",
-            params![now_ms],
-        )
-        .map_err(StoreError::from)
-        .and_then(|_| pass2::build_input(store, day, Vec::new(), None));
-    conn.execute_batch("ROLLBACK TO calendar_open_rows; RELEASE calendar_open_rows")?;
-    built
 }
 
 /// Merged `(start, end)` stretches of the day's rows, oldest first, clipped
@@ -400,5 +378,25 @@ mod tests {
         // Ended exactly at midnight: not on the next day.
         let next = day_summary(&store, &range(1), D + 30 * H).unwrap();
         assert!(next.work.iter().all(|b| b.start_ms >= D + 24 * H));
+    }
+
+    #[test]
+    fn day_summary_performs_no_writes() {
+        let store = Store::open_in_memory().unwrap();
+        raw(&store, "code", D + 8 * H, Some(D + 9 * H), false);
+        raw(&store, "term", D + 9 * H, None, false);
+        raw(&store, "x", D + 10 * H, None, true);
+        let changes = || store.conn().total_changes();
+        let version = || -> i64 {
+            store
+                .conn()
+                .query_row("PRAGMA data_version", [], |r| r.get(0))
+                .unwrap()
+        };
+        let (c0, v0) = (changes(), version());
+        let s = day_summary(&store, &range(0), D + 12 * H).unwrap();
+        assert_eq!(s.work_minutes, 60 + 180);
+        assert_eq!((changes(), version()), (c0, v0));
+        assert!(store.conn().is_autocommit());
     }
 }

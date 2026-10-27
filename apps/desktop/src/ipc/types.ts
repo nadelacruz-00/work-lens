@@ -411,6 +411,9 @@ export interface ProjectMinutesView {
 export interface DaySummaryView {
   /** `YYYY-MM-DD`, local. */
   day: string;
+  /** The day's local bounds from the backend's zone. */
+  startMs: number;
+  endMs: number;
   workMinutes: number;
   hiddenMinutes: number;
   /** Merged work stretches, clipped to the day. */

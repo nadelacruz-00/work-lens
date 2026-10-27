@@ -444,6 +444,31 @@ pub fn build_input_for(
     never_include: Vec<String>,
     yesterday_ref: Option<String>,
 ) -> Result<Pass2Input, StoreError> {
+    build_input_for_at(store, range, sessions, never_include, yesterday_ref, None)
+}
+
+/// [`build_input`] counting each open row (no `ended_at`) up to `open_end`
+/// (never before its own start) instead of as an empty row, for read models
+/// that show the running day. With `None` it is exactly [`build_input`].
+pub fn build_input_at(
+    store: &Store,
+    range: &DayRange,
+    never_include: Vec<String>,
+    yesterday_ref: Option<String>,
+    open_end: Option<Millis>,
+) -> Result<Pass2Input, StoreError> {
+    build_input_for_at(store, range, None, never_include, yesterday_ref, open_end)
+}
+
+/// [`build_input_for`] with the open-row end of [`build_input_at`].
+pub fn build_input_for_at(
+    store: &Store,
+    range: &DayRange,
+    sessions: Option<&[i64]>,
+    never_include: Vec<String>,
+    yesterday_ref: Option<String>,
+    open_end: Option<Millis>,
+) -> Result<Pass2Input, StoreError> {
     let selected = |session: Option<i64>| match (sessions, session) {
         (None, _) => true,
         (Some(ids), Some(id)) => ids.contains(&id),
@@ -468,26 +493,33 @@ pub fn build_input_for(
                     session_id
              FROM events
              WHERE started_at < ?2
-               AND (COALESCE(ended_at, started_at) > ?1 OR started_at >= ?1)
+               AND (COALESCE(ended_at, max(started_at, COALESCE(?3, started_at))) > ?1
+                    OR started_at >= ?1)
              ORDER BY started_at, id",
         )?;
         let rows = stmt
-            .query_map([range.start_ms, range.end_ms], |r| {
-                Ok((
-                    EventRow {
-                        source: r.get(0)?,
-                        app_id: r.get(1)?,
-                        title: r.get(2)?,
-                        url: r.get(3)?,
-                        project_id: r.get(4)?,
-                        start_ms: r.get(5)?,
-                        end_ms: r.get(6)?,
-                        hidden: r.get(7)?,
-                        afk: r.get(8)?,
-                    },
-                    r.get::<_, Option<i64>>(9)?,
-                ))
-            })?
+            .query_map(
+                rusqlite::params![range.start_ms, range.end_ms, open_end],
+                |r| {
+                    let start_ms: Millis = r.get(5)?;
+                    Ok((
+                        EventRow {
+                            source: r.get(0)?,
+                            app_id: r.get(1)?,
+                            title: r.get(2)?,
+                            url: r.get(3)?,
+                            project_id: r.get(4)?,
+                            start_ms,
+                            end_ms: r
+                                .get::<_, Option<Millis>>(6)?
+                                .or(open_end.map(|n| n.max(start_ms))),
+                            hidden: r.get(7)?,
+                            afk: r.get(8)?,
+                        },
+                        r.get::<_, Option<i64>>(9)?,
+                    ))
+                },
+            )?
             .collect::<Result<Vec<_>, _>>()?;
         rows.into_iter()
             .filter(|(e, session)| {

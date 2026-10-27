@@ -2,8 +2,14 @@ import type { CalendarView, DaySummaryView } from "../ipc/types";
 
 const DAYS = ["2025-10-20", "2025-10-21", "2025-10-22", "2025-10-23", "2025-10-24", "2025-10-25", "2025-10-26"];
 
+const bounds = (day: string) => {
+  const [y = 1970, m = 1, d = 1] = day.split("-").map(Number);
+  return { startMs: new Date(y, m - 1, d).getTime(), endMs: new Date(y, m - 1, d + 1).getTime() };
+};
+
 export const daySummary = (day: string, workMinutes = 0, over: Partial<DaySummaryView> = {}): DaySummaryView => ({
   day,
+  ...bounds(day),
   workMinutes,
   hiddenMinutes: 0,
   work: [],

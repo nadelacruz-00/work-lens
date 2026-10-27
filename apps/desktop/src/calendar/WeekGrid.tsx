@@ -9,14 +9,14 @@ const DAY_MONTH = new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "sho
 const TIMELINE_HEIGHT = 288;
 const GUIDES = [6, 12, 18];
 
-/** Where `[startMs, endMs)` sits on the day's timeline, in percent of its height. */
-function place(day: string, startMs: number, endMs: number): { top: string; height: string } {
-  const date = parseDay(day);
-  const from = new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
-  const to = new Date(date.getFullYear(), date.getMonth(), date.getDate() + 1).getTime();
-  const span = to - from;
-  const top = Math.min(100, Math.max(0, ((startMs - from) / span) * 100));
-  const bottom = Math.min(100, Math.max(0, ((endMs - from) / span) * 100));
+/** Away blocks shorter than this many pixels carry their label only in `title` and for screen readers. */
+const MIN_LABEL_PX = 16;
+
+/** Where `[startMs, endMs)` sits on the day's timeline (its backend bounds), in percent of its height. */
+function place(day: DaySummaryView, startMs: number, endMs: number): { top: string; height: string } {
+  const span = Math.max(1, day.endMs - day.startMs);
+  const top = Math.min(100, Math.max(0, ((startMs - day.startMs) / span) * 100));
+  const bottom = Math.min(100, Math.max(0, ((endMs - day.startMs) / span) * 100));
   return { top: `${top}%`, height: `${Math.max(0, bottom - top)}%` };
 }
 
@@ -65,20 +65,30 @@ export function WeekGrid({ days, today }: { days: DaySummaryView[]; today: strin
                   data-work
                   aria-hidden="true"
                   className="absolute inset-x-0 min-h-px rounded-[3px] bg-accent"
-                  style={place(d.day, w.startMs, w.endMs)}
+                  style={place(d, w.startMs, w.endMs)}
                 />
               ))}
               {d.away.map((a) => {
                 const label = fill(c.away, { n: Math.round((a.endMs - a.startMs) / 60_000) });
+                const placed = place(d, a.startMs, a.endMs);
+                const fits = (parseFloat(placed.height) / 100) * TIMELINE_HEIGHT >= MIN_LABEL_PX;
                 return (
                   <div
                     key={`a${a.startMs}`}
                     data-away
                     title={label}
-                    className="wl-stripes absolute inset-x-0 min-h-px rounded-[3px] border border-hairline"
-                    style={place(d.day, a.startMs, a.endMs)}
+                    className="wl-stripes absolute inset-x-0 min-h-px overflow-hidden rounded-[3px] border border-hairline"
+                    style={placed}
                   >
-                    <span className="absolute left-1 top-0 whitespace-nowrap font-mono text-xs text-muted">{label}</span>
+                    <span
+                      className={
+                        fits
+                          ? "absolute left-1 top-0 whitespace-nowrap font-mono text-xs text-muted"
+                          : "sr-only"
+                      }
+                    >
+                      {label}
+                    </span>
                   </div>
                 );
               })}

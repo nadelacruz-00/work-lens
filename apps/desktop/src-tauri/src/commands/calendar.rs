@@ -10,6 +10,7 @@ use chrono::{Datelike, Duration, NaiveDate};
 use serde::{Deserialize, Serialize};
 use worklens_core::reports::calendar::{self, DaySummary, OVERWORK_DAY_MINUTES};
 use worklens_core::store::StoreError;
+use worklens_core::time::DayRange;
 
 use crate::core::AppCore;
 use crate::error::CommandError;
@@ -50,6 +51,9 @@ pub struct ProjectMinutesView {
 pub struct DaySummaryView {
     /// `YYYY-MM-DD`, local.
     pub day: String,
+    /// The day's local bounds (`core.zone`): midnight to the next midnight.
+    pub start_ms: i64,
+    pub end_ms: i64,
     pub work_minutes: i64,
     pub hidden_minutes: i64,
     /// Merged work stretches, clipped to the day (an open row to now).
@@ -86,9 +90,11 @@ pub struct CalendarView {
 
 const FMT: &str = "%Y-%m-%d";
 
-fn day_view(s: &DaySummary) -> DaySummaryView {
+fn day_view(s: &DaySummary, bounds: &DayRange) -> DaySummaryView {
     DaySummaryView {
         day: s.day.format(FMT).to_string(),
+        start_ms: bounds.start_ms,
+        end_ms: bounds.end_ms,
         work_minutes: s.work_minutes,
         hidden_minutes: s.hidden_minutes,
         work: s
@@ -194,7 +200,7 @@ pub async fn get_calendar(
     let days: Vec<DaySummaryView> = grid
         .iter()
         .filter_map(|d| summaries.get(d))
-        .map(day_view)
+        .map(|s| day_view(s, &zone.day(s.day)))
         .collect();
 
     let mut totals: Vec<ProjectMinutesView> = Vec::new();
@@ -267,6 +273,7 @@ mod tests {
             .expect("week");
         assert_eq!(v.days.len(), 7);
         assert_eq!(v.days[0].day, "2027-01-11");
+        assert_eq!((v.days[0].start_ms, v.days[0].end_ms), (MON, MON + 24 * H));
         assert_eq!(
             v.days[0].work,
             vec![WorkBlockView {
