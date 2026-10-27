@@ -47,8 +47,11 @@ export const copy = {
     quit: {
       title: "Stop session and quit?",
       body: "Recording stops now. Frames not yet summarised stay encrypted until you open WorkLens again.",
+      // While summarising (`close-requested` carries the phase).
+      bodySummarizing: "Quitting cancels the summary in progress. Your recorded events are kept.",
       confirm: "Stop and quit",
       cancel: "Keep recording",
+      cancelSummarizing: "Keep summarising",
     },
   },
   notices: {

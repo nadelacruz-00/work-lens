@@ -34,8 +34,10 @@ function Frame() {
 }
 
 /**
- * Rust asks with `close-requested` when the window is closed during a session
- * and there is no tray to hide to: "Stop session and quit?". One modal at a time.
+ * Rust asks with `close-requested` (payload: the session phase) when the window
+ * is closed during a session and there is no tray to hide to: "Stop session and
+ * quit?". While summarising, the body says the summary is cancelled. One modal
+ * at a time.
  */
 function CloseRequested() {
   const modal = useModal();
@@ -44,18 +46,24 @@ function CloseRequested() {
   useEffect(() => {
     let active = true;
     let unlisten: (() => void) | undefined;
-    const ask = async () => {
+    const ask = async (phase: string | null) => {
       if (open.current) return;
       open.current = true;
       const q = copy.window.quit;
+      const summarizing = phase === "summarizing";
       try {
-        const yes = await modal.confirm({ title: q.title, body: q.body, confirmLabel: q.confirm, cancelLabel: q.cancel });
+        const yes = await modal.confirm({
+          title: q.title,
+          body: summarizing ? q.bodySummarizing : q.body,
+          confirmLabel: q.confirm,
+          cancelLabel: summarizing ? q.cancelSummarizing : q.cancel,
+        });
         if (yes && active) await command(quitApp());
       } finally {
         open.current = false;
       }
     };
-    subscribe("close-requested", () => void ask())
+    subscribe<string | null>("close-requested", (phase) => void ask(typeof phase === "string" ? phase : null))
       .then((u) => {
         if (active) unlisten = u;
         else u();

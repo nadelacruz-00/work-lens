@@ -483,7 +483,10 @@ pub(crate) mod tests {
         t.sink.clear();
         crate::window::on_close_requested(&t.core, w.clone()).await;
         assert_eq!(w.hides(), 1, "not hidden again");
-        assert_eq!(t.sink.events(), vec![crate::ui::UiEvent::CloseRequested]);
+        assert_eq!(
+            t.sink.events(),
+            vec![crate::ui::UiEvent::CloseRequested("recording")]
+        );
     }
 
     #[tokio::test]

@@ -217,6 +217,24 @@ describe("close-requested", () => {
     expect(bridge.calls.filter((c) => c.cmd === "quit_app")).toHaveLength(1);
   });
 
+  it("while summarising the modal says quitting cancels the summary", async () => {
+    bridge.handle("quit_app", () => undefined);
+    render(<App />);
+    await flush();
+    bridge.emit("close-requested", "summarizing");
+    await flush();
+    const dialog = screen.getByRole("dialog", { name: "Stop session and quit?" });
+    expect(dialog).toHaveTextContent("Quitting cancels the summary in progress. Your recorded events are kept.");
+    expect(dialog).not.toHaveTextContent("Recording stops now");
+    fireEvent.click(screen.getByRole("button", { name: "Keep summarising" }));
+    await flush();
+    expect(bridge.calls.some((c) => c.cmd === "quit_app")).toBe(false);
+    // Recording or paused: the recording copy.
+    bridge.emit("close-requested", "paused");
+    await flush();
+    expect(screen.getByRole("dialog", { name: "Stop session and quit?" })).toHaveTextContent("Recording stops now.");
+  });
+
   it("a second close-requested while the modal is open does not stack another", async () => {
     render(<App />);
     await flush();

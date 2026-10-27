@@ -16,7 +16,8 @@ pub enum UiEvent {
     Pairing(PairingState),
     Summary(SummaryEvent),
     Toast(String),
-    CloseRequested,
+    /// The no-tray modal; the phase of the session the close found.
+    CloseRequested(&'static str),
     WindowHidden(bool),
 }
 
@@ -29,7 +30,7 @@ impl UiEvent {
             Self::Pairing(_) => "pairing",
             Self::Summary(_) => "summary",
             Self::Toast(_) => "toast",
-            Self::CloseRequested => "close-requested",
+            Self::CloseRequested(_) => "close-requested",
             Self::WindowHidden(_) => "window-hidden",
         }
     }
@@ -122,7 +123,7 @@ impl UiSink for TauriSink {
             UiEvent::Pairing(v) => self.0.emit(name, v),
             UiEvent::Summary(v) => self.0.emit(name, v),
             UiEvent::Toast(v) => self.0.emit(name, v),
-            UiEvent::CloseRequested => self.0.emit(name, ()),
+            UiEvent::CloseRequested(v) => self.0.emit(name, v),
             UiEvent::WindowHidden(v) => self.0.emit(name, v),
         };
         if let Err(e) = sent {
@@ -220,7 +221,7 @@ mod tests {
 
     #[test]
     fn event_names() {
-        assert_eq!(UiEvent::CloseRequested.name(), "close-requested");
+        assert_eq!(UiEvent::CloseRequested("paused").name(), "close-requested");
         assert_eq!(UiEvent::WindowHidden(true).name(), "window-hidden");
         assert_eq!(UiEvent::Toast(String::new()).name(), "toast");
     }

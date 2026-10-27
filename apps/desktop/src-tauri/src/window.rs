@@ -7,9 +7,10 @@
 //!
 //! | cached phase                      | tray host (extension) | action                        |
 //! |-----------------------------------|-----------------------|-------------------------------|
+//! | idle, uploads in flight           | yes                   | hide (no toast)               |
 //! | idle                              | either                | quit                          |
 //! | recording, paused, summarizing    | yes                   | hide (first time: toast, then hide 1500 ms later) |
-//! | recording, paused, summarizing    | no (degraded)         | `close-requested` → webview modal |
+//! | recording, paused, summarizing    | no (degraded)         | `close-requested` (the phase) → webview modal |
 //!
 //! An error inside the handler while the phase is not idle hides; while
 //! idle the window stays open and the error is logged.
@@ -44,10 +45,15 @@ pub enum CloseAction {
     AskStopAndQuit,
 }
 
-/// Idle quits; an active session hides to the tray when there is one, and
-/// otherwise asks the webview ("Stop session and quit?").
-pub fn route_close(phase: Phase, tray_host: bool) -> CloseAction {
+/// Idle quits (it hides to the tray while uploads are in flight); an active
+/// session hides to the tray when there is one, and otherwise asks the
+/// webview ("Stop session and quit?").
+pub fn route_close(phase: Phase, tray_host: bool, uploading: bool) -> CloseAction {
     match (phase, tray_host) {
+        // R10 "uploading": keep the upload's paid request; nothing is lost
+        // by quitting (its frames are spilled encrypted), so without a tray
+        // it still quits.
+        (Phase::Idle, true) if uploading => CloseAction::Hide,
         (Phase::Idle, _) => CloseAction::Quit,
         (Phase::Recording | Phase::Paused | Phase::Summarizing, true) => CloseAction::Hide,
         (Phase::Recording | Phase::Paused | Phase::Summarizing, false) => {
@@ -68,18 +74,24 @@ pub trait WindowControl: Send + Sync {
 /// The close router; the caller already called `prevent_close()`. See the
 /// module docs for the table.
 pub async fn on_close_requested(core: &Arc<AppCore>, win: Arc<dyn WindowControl>) {
-    let (phase, tray_host) = close_inputs(core);
-    let action = route_close(phase, tray_host);
+    let (phase, tray_host, uploading) = close_inputs(core).await;
+    let action = route_close(phase, tray_host, uploading);
     tracing::info!(
         phase = phase.as_str(),
         tray_host,
+        uploading,
         ?action,
         "close requested"
     );
     let outcome = match action {
+        // Idle and uploading: no "keeps recording" toast, nothing recorded.
+        CloseAction::Hide if phase == Phase::Idle => {
+            hide_now(core, win.as_ref());
+            Ok(())
+        }
         CloseAction::Hide => hide_to_tray(core, win.as_ref()).await,
         CloseAction::AskStopAndQuit => {
-            core.ui.emit(UiEvent::CloseRequested);
+            core.ui.emit(UiEvent::CloseRequested(phase.as_str()));
             Ok(())
         }
         CloseAction::Quit => {
@@ -98,16 +110,19 @@ pub async fn on_close_requested(core: &Arc<AppCore>, win: Arc<dyn WindowControl>
 }
 
 /// The router's inputs: the cached phase, read as recording while a Start
-/// is in flight (its cache refresh has not happened yet), and whether there
-/// is a tray to hide to.
-fn close_inputs(core: &AppCore) -> (Phase, bool) {
+/// is in flight (its cache refresh has not happened yet), whether there is
+/// a tray to hide to, and (idle only) whether uploads are in flight or
+/// frames are still held in memory.
+async fn close_inputs(core: &AppCore) -> (Phase, bool, bool) {
     let cached = core.cached_phase();
     let phase = if cached == Phase::Idle && core.start_in_flight() {
         Phase::Recording
     } else {
         cached
     };
-    (phase, !core.cached_status().degraded)
+    let uploading = phase == Phase::Idle
+        && (core.session.uploads_in_flight().await > 0 || core.session.memory_frames().await > 0);
+    (phase, !core.cached_status().degraded, uploading)
 }
 
 /// Hides to the tray. The first time ever (`close_toast_shown` unset) the
@@ -128,14 +143,16 @@ async fn hide_to_tray(core: &Arc<AppCore>, win: &dyn WindowControl) -> Result<()
     let generation = core.window_gen();
     core.sleeper.sleep_ms(CLOSE_TOAST_MS).await;
     if core.window_gen() == generation {
-        let (phase, tray_host) = close_inputs(core);
-        match route_close(phase, tray_host) {
+        let (phase, tray_host, uploading) = close_inputs(core).await;
+        match route_close(phase, tray_host, uploading) {
             CloseAction::Hide => hide_now(core, win),
             CloseAction::Quit => {
                 tracing::info!("the session ended during the toast: quitting");
                 quit(core, win).await;
             }
-            CloseAction::AskStopAndQuit => core.ui.emit(UiEvent::CloseRequested),
+            CloseAction::AskStopAndQuit => {
+                core.ui.emit(UiEvent::CloseRequested(phase.as_str()));
+            }
         }
     } else {
         tracing::debug!("delayed hide dropped: the window changed meanwhile");
@@ -381,17 +398,24 @@ mod tests {
     #[test]
     fn route_close_table() {
         use CloseAction::*;
-        for (phase, tray_host, want) in [
-            (Phase::Idle, true, Quit),
-            (Phase::Idle, false, Quit),
-            (Phase::Recording, true, Hide),
-            (Phase::Recording, false, AskStopAndQuit),
-            (Phase::Paused, true, Hide),
-            (Phase::Paused, false, AskStopAndQuit),
-            (Phase::Summarizing, true, Hide),
-            (Phase::Summarizing, false, AskStopAndQuit),
+        for (phase, tray_host, uploading, want) in [
+            (Phase::Idle, true, false, Quit),
+            (Phase::Idle, false, false, Quit),
+            // R10 "uploading": idle with frames still in memory.
+            (Phase::Idle, true, true, Hide),
+            (Phase::Idle, false, true, Quit),
+            (Phase::Recording, true, false, Hide),
+            (Phase::Recording, false, false, AskStopAndQuit),
+            (Phase::Paused, true, false, Hide),
+            (Phase::Paused, false, false, AskStopAndQuit),
+            (Phase::Summarizing, true, false, Hide),
+            (Phase::Summarizing, false, false, AskStopAndQuit),
         ] {
-            assert_eq!(route_close(phase, tray_host), want, "{phase:?} {tray_host}");
+            assert_eq!(
+                route_close(phase, tray_host, uploading),
+                want,
+                "{phase:?} {tray_host} {uploading}"
+            );
         }
     }
 
@@ -456,10 +480,89 @@ mod tests {
         t.sink.clear();
         let (w, dyn_w) = win(&t);
         on_close_requested(&t.core, dyn_w).await;
-        assert_eq!(t.sink.events(), vec![UiEvent::CloseRequested]);
+        assert_eq!(t.sink.events(), vec![UiEvent::CloseRequested("recording")]);
         assert_eq!((w.hides(), w.shows()), (0, 0), "window untouched");
         assert!(w.exits().is_empty());
         assert!(!t.core.is_quitting());
+    }
+
+    #[tokio::test]
+    async fn close_while_summarizing_without_a_tray_asks_with_the_phase() {
+        let t = recording().await;
+        let never = Arc::new(NeverLlm::default());
+        t.core.llm.set(Some(never.clone()));
+        let today = t.core.zone.today(T0);
+        t.core
+            .session
+            .add_manual_task("Reviewed Project B", 30, &today, T0)
+            .await
+            .expect("manual task");
+        session::stop_and_summarize(&t.core).await.expect("stop");
+        assert!(eventually(|| never.requests() == 1).await);
+        crate::pumps::run_platform_events(
+            t.core.clone(),
+            Box::pin(futures_util::stream::iter(vec![
+                PlatformEvent::ExtensionGone,
+            ])),
+        )
+        .await;
+        t.sink.clear();
+        let (w, dyn_w) = win(&t);
+        on_close_requested(&t.core, dyn_w).await;
+        assert_eq!(
+            t.sink.events(),
+            vec![UiEvent::CloseRequested("summarizing")],
+            "the modal says quitting cancels the summary"
+        );
+        assert_eq!((w.hides(), w.shows()), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn close_while_idle_with_uploads_in_flight_hides_then_quits_once_they_settle() {
+        use worklens_core::llm::error::LlmError;
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("worklens.db");
+        let fake = Arc::new(crate::testing::FakePlatform::new());
+        crate::testing::record_one_frame_and_exit(&path, &fake).await;
+        let rig = crate::testing::Rig::over(
+            worklens_core::store::Store::open(&path).expect("store"),
+            fake,
+        );
+        // The launch retry's upload waits until released.
+        let held = Arc::new(crate::testing::HeldLlm::new(rig.llm.clone()));
+        for _ in 0..2 {
+            rig.llm.push_complete(Err(LlmError::BadJson("fake".into())));
+        }
+        rig.parts.llm.set(Some(held.clone()));
+        let t = rig.launch().await;
+        let session = t.core.session.clone();
+        assert!(
+            crate::testing::eventually_async(|| {
+                let session = session.clone();
+                async move { session.uploads_in_flight().await > 0 }
+            })
+            .await,
+            "uploading"
+        );
+        assert_eq!(t.core.cached_phase(), Phase::Idle);
+        let (w, dyn_w) = win(&t);
+        on_close_requested(&t.core, dyn_w.clone()).await;
+        assert_eq!(w.hides(), 1, "hidden like a recording");
+        assert!(w.exits().is_empty(), "not quit with frames in memory");
+        assert!(t.sink.toasts().is_empty(), "no \"keeps recording\" toast");
+        assert!(!t.core.settings.get().close_toast_shown);
+
+        held.release();
+        assert!(
+            crate::testing::eventually_async(|| {
+                let session = session.clone();
+                async move { session.uploads_in_flight().await == 0 }
+            })
+            .await,
+            "the upload settled"
+        );
+        on_close_requested(&t.core, dyn_w).await;
+        assert_eq!(w.exits(), vec![(0, true)], "then a close quits");
     }
 
     #[tokio::test]

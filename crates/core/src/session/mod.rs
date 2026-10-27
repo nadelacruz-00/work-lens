@@ -858,6 +858,12 @@ impl Session {
         self.shared.lock().await.storage.frames.memory_frames()
     }
 
+    /// Uploads running (a sealed batch, or a spilled batch sent again;
+    /// the latter holds no frames in memory).
+    pub async fn uploads_in_flight(&self) -> usize {
+        self.shared.lock().await.storage.frames.in_flight()
+    }
+
     /// Frames waiting encrypted (the header's "N frames waiting
     /// encrypted").
     pub async fn spilled_count(&self) -> Result<usize, SessionError> {

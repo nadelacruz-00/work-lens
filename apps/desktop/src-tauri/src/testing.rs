@@ -450,6 +450,41 @@ impl LlmClient for NeverLlm {
     }
 }
 
+/// An LLM that holds every call until [`HeldLlm::release`], then answers
+/// from `inner`.
+pub struct HeldLlm {
+    inner: Arc<FakeLlmClient>,
+    held: tokio::sync::watch::Sender<bool>,
+}
+
+impl HeldLlm {
+    pub fn new(inner: Arc<FakeLlmClient>) -> Self {
+        Self {
+            inner,
+            held: tokio::sync::watch::Sender::new(true),
+        }
+    }
+    pub fn release(&self) {
+        self.held.send_replace(false);
+    }
+}
+
+impl LlmClient for HeldLlm {
+    fn complete<'a>(
+        &'a self,
+        req: &'a LlmRequest,
+    ) -> BoxFuture<'a, Result<LlmCompletion, LlmError>> {
+        Box::pin(async move {
+            let mut held = self.held.subscribe();
+            let _ = held.wait_for(|h| !*h).await;
+            self.inner.complete(req).await
+        })
+    }
+    fn key_info<'a>(&'a self) -> BoxFuture<'a, Result<KeyInfo, LlmError>> {
+        Box::pin(async move { self.inner.key_info().await })
+    }
+}
+
 /// A 16×16 white JPEG (decodes, so the capture policy keeps it).
 pub const WHITE_JPEG: &[u8] = include_bytes!("testdata/white16.jpg");
 
