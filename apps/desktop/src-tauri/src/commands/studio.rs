@@ -463,6 +463,7 @@ pub async fn regenerate(
         let event = super::session::summary_event("regenerate", &outcome);
         tracing::info!(outcome = event.outcome, error = ?event.error, "regenerate finished");
         core.ui.emit(UiEvent::Summary(event));
+        crate::pumps::cap_check(&core).await;
         done.finish();
     });
     Ok(())

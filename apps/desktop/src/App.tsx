@@ -24,7 +24,7 @@ function Frame() {
     <>
       <NoticeHost
         onOpenSettings={(target) => nav.openSettings(isSettingsAnchor(target) ? target : undefined)}
-        onGoCosts={() => nav.go("costs")}
+        onGoCosts={() => nav.go("costs", "costs-cap")}
       >
         <CloseRequested />
         <Shell header={<Header evidenceSlot={<EvidenceLine />} />} />

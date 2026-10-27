@@ -360,3 +360,31 @@ export interface SetupState {
   browsers: SetupBrowser[];
   approvedCount: number;
 }
+
+export type ChartRange = "week" | "month" | "year";
+
+export interface CostBar {
+  label: string;
+  usd: number;
+}
+
+export interface CostRowView {
+  kind: "recording" | "summary";
+  id: number;
+  startedAtMs: number;
+  endedAtMs: number | null;
+  calls: number;
+  usd: number;
+  unknownCostCalls: number;
+}
+
+/** The current month's figures, plus the chart bars and table rows of the asked range. */
+export interface CostsView {
+  monthUsd: number;
+  capUsd: number;
+  monthTokens: number;
+  monthCalls: number;
+  unknownCostCalls: number;
+  bars: CostBar[];
+  rows: CostRowView[];
+}

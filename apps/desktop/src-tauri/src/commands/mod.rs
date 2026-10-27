@@ -84,6 +84,19 @@ async fn discard_spilled(core: Core<'_>) -> Result<usize, CommandError> {
 }
 
 #[tauri::command]
+async fn get_costs(
+    core: Core<'_>,
+    range: crate::costs::ChartRange,
+) -> Result<crate::costs::CostsView, CommandError> {
+    crate::costs::get_costs(&core, range).await
+}
+
+#[tauri::command]
+async fn set_spend_cap(core: Core<'_>, usd: f64) -> Result<crate::costs::CostsView, CommandError> {
+    crate::costs::set_spend_cap(&core, usd).await
+}
+
+#[tauri::command]
 async fn get_feed(
     core: Core<'_>,
     before_ms: Option<i64>,
@@ -365,6 +378,8 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         notice_action,
         discard_spilled,
         get_feed,
+        get_costs,
+        set_spend_cap,
         get_evidence,
         get_failed_batches,
         retry_batch,

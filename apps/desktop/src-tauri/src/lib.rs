@@ -4,6 +4,7 @@ pub mod adapter;
 pub mod clipboard;
 pub mod commands;
 pub mod core;
+pub mod costs;
 pub mod error;
 pub mod helper;
 pub mod llm;

@@ -381,6 +381,38 @@ export const copy = {
       errors: { lines: "50 lines at most", chars: "200 characters per line at most" },
     },
   },
+  // API Credits & Costs (views/Costs.tsx, costs/*.tsx). `{usd}` and `{cap}` have two decimals;
+  // `{tokens}` is "950" or "128k".
+  costs: {
+    headline: "${usd} this month",
+    context: "of ${cap} \u00b7 {tokens} tokens \u00b7 {calls} requests",
+    contextOneRequest: "of ${cap} \u00b7 {tokens} tokens \u00b7 1 request",
+    contextFirstRun: "of ${cap}",
+    unknown: "Cost unknown for {n} batches (no usage data returned)",
+    unknownOne: "Cost unknown for 1 batch (no usage data returned)",
+    firstRun: "Costs appear after your first summary.",
+    loadFailed: "Couldn't read the costs.",
+    retry: "Retry",
+    range: { label: "Chart range", week: "Week", month: "Month", year: "Year" },
+    unit: { week: "day", month: "day", year: "month" },
+    chart: "Spend per {unit}, {n} bars, {total} in all, most on {label} at {top}",
+    chartNone: "No spend in this range",
+    none: "No spend in this range.",
+    capped: "Showing the latest {shown} of {total}",
+    columns: { date: "Date", time: "Time", kind: "Kind", requests: "Requests", cost: "Cost" },
+    kind: { recording: "Recording", summary: "Summary" },
+    unknownCost: "unknown",
+    underCent: "<$0.01",
+    cap: {
+      title: "Monthly spending cap",
+      label: "Monthly spending cap",
+      save: "Save",
+      saved: "Spending cap saved",
+      invalid: "Enter an amount above $0",
+      hint: "Recording pauses when this month's spend reaches the cap.",
+    },
+    openOpenRouter: "Open OpenRouter",
+  },
   // Settings sections (settings/*.tsx). `{usage}` and `{limit}` have two decimals.
   settings: {
     openrouter: {

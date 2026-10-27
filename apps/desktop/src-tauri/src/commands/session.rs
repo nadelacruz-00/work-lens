@@ -122,6 +122,7 @@ pub async fn stop_and_summarize(core: &Arc<AppCore>) -> Result<SessionView, Comm
         let event = summary_event("stop", &outcome);
         tracing::info!(outcome = event.outcome, error = ?event.error, "stop finished");
         core.ui.emit(UiEvent::Summary(event));
+        crate::pumps::cap_check(&core).await;
         core.refresh_status().await;
     });
     Ok(view)

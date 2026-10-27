@@ -5,7 +5,9 @@ import { call } from "./bridge";
 import type {
   BatchProgress,
   CaptureSettingsView,
+  ChartRange,
   ConditionId,
+  CostsView,
   CopyResult,
   DayOverview,
   EvidenceView,
@@ -139,3 +141,8 @@ export const setCaptureSettings = (v: CaptureSettingsView): Promise<CaptureSetti
 
 /** `includeHelper: false` never runs the CLI (the 5 s extension poll): helper null, browsers empty. */
 export const getSetup = (includeHelper: boolean): Promise<SetupState> => call<SetupState>("get_setup", { includeHelper });
+
+/** This month's spend, with the bars and rows of `range`. */
+export const getCosts = (range: ChartRange): Promise<CostsView> => call<CostsView>("get_costs", { range });
+/** Saves the monthly cap (a `validation` error carries the inline copy) and pauses or resumes recording at once. */
+export const setSpendCap = (usd: number): Promise<CostsView> => call<CostsView>("set_spend_cap", { usd });

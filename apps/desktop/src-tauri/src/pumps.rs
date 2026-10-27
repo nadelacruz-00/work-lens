@@ -267,12 +267,28 @@ pub async fn poll_once(core: &AppCore) {
     sync_status_notices(core).await;
 }
 
+/// Polls between spending-cap checks (60 s).
+const CAP_CHECK_POLLS: u64 = 60_000 / POLL_MS;
+
+/// [`crate::costs::check_spend_cap`], a failure only logged.
+pub(crate) async fn cap_check(core: &AppCore) {
+    if let Err(e) = crate::costs::check_spend_cap(core).await {
+        tracing::warn!(code = e.code, "spending cap not checked");
+    }
+}
+
 /// Every 2 s: [`poll_once`], then the tray state when it changed
 /// (`tray::sync_tray`), until the app quits.
 pub async fn run_poll(core: Arc<AppCore>) {
     let mut tray = crate::tray::TrayPush::default();
     crate::tray::sync_tray(&core, &mut tray).await;
+    let mut polls: u64 = 0;
     while !core.is_quitting() {
+        // The spending cap is checked at launch and then every minute.
+        if polls.is_multiple_of(CAP_CHECK_POLLS) {
+            cap_check(&core).await;
+        }
+        polls += 1;
         core.sleeper.sleep_ms(POLL_MS).await;
         if core.is_quitting() {
             break;

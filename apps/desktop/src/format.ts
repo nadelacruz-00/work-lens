@@ -4,6 +4,11 @@ const HH_MM = new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-dig
 
 const DAY_MONTH = new Intl.DateTimeFormat("en-GB", { day: "2-digit", month: "short" });
 
+/** `ms` as local `24 Oct`. */
+export function dayMonth(ms: number): string {
+  return DAY_MONTH.format(ms);
+}
+
 /** `ms` as local `24 Oct 10:42`. */
 export function dayMonthTime(ms: number): string {
   return `${DAY_MONTH.format(ms)} ${hhmm(ms)}`;
