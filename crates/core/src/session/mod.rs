@@ -71,6 +71,17 @@
 //! failed and spilled and the session is idle again. [`Session::shutdown`]
 //! (exit only) cancels a running Stop and waits for it.
 //!
+//! # Regenerate
+//!
+//! [`Session::regenerate`] (Report Studio) runs pass 2 again on a day while
+//! idle, through the same path as Stop's last step: the input is built
+//! under a short lock (with [`Pass2Deps::yesterday_override`] and the Merge
+//! Day [`Pass2Deps::sessions`]), pass 2 runs without the lock, and a new
+//! draft row is inserted; the older rows stay until one is finalized. It
+//! does not change the phase. Its [`CancelToken`] ends it at any await
+//! with nothing written; S6 holds the token so a second Regenerate cancels
+//! the first.
+//!
 //! # Spilled frames
 //!
 //! The session keeps one frame store for the app's life, attached to its
@@ -156,6 +167,7 @@ use crate::store::{Store, StoreError};
 use crate::time::{Clock, DayRange, Millis};
 
 mod recovery;
+mod regenerate;
 mod stop;
 mod wiring;
 
@@ -198,6 +210,8 @@ pub enum Command {
     RetrySpilled,
     /// [`Session::discard_spilled`].
     DiscardSpilled,
+    /// [`Session::regenerate`].
+    Regenerate,
 }
 
 impl Command {
@@ -209,6 +223,7 @@ impl Command {
             Self::StopAndSummarize => "stop_and_summarize",
             Self::RetrySpilled => "retry_spilled",
             Self::DiscardSpilled => "discard_spilled",
+            Self::Regenerate => "regenerate",
         }
     }
 }
@@ -380,9 +395,16 @@ pub struct Pass2Deps {
     pub never_include: Vec<String>,
     /// The local day to summarise (the caller knows the time zone).
     pub day: DayRange,
-    /// Cancels this Stop (the user's Cancel; also used by
-    /// [`Session::shutdown`]).
+    /// Cancels this Stop or Regenerate (the user's Cancel; also used by
+    /// [`Session::shutdown`] for a Stop).
     pub cancel: CancelToken,
+    /// The Yesterday's Ref to send instead of the finalized one (the
+    /// user's edit, stored per day: `eod::drafts::yesterday_override`).
+    /// `None`, or blank text, sends the finalized reference.
+    pub yesterday_override: Option<String>,
+    /// Merge Day: the sessions whose rows feed pass 2 (manual rows with no
+    /// session always do); `None` means every session of the day.
+    pub sessions: Option<Vec<i64>>,
 }
 
 /// A snapshot of the session for the UI.
@@ -974,6 +996,8 @@ impl SessionState {
             Command::StopAndSummarize => matches!(self.phase, Phase::Recording | Phase::Paused),
             // Stop owns the spills while it drains (it retries them itself).
             Command::RetrySpilled | Command::DiscardSpilled => self.phase != Phase::Summarizing,
+            // Report Studio regenerates a stopped day only.
+            Command::Regenerate => self.phase == Phase::Idle,
         };
         if allowed {
             return Ok(());

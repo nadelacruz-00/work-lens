@@ -3,3 +3,4 @@
 pub mod cost;
 pub mod evidence;
 pub mod feed;
+pub mod sessions;

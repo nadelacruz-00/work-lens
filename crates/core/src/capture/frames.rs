@@ -1277,6 +1277,30 @@ impl FrameSink for FrameParts<'_> {
 
 mod recovery;
 
+/// How far a session's batches have got (Studio: "Summarising · batch 3
+/// of 7").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatchProgress {
+    /// Batches with a final result: `done`, `failed` or `failed_permanent`.
+    pub resolved: usize,
+    /// Every batch of the session, open and sending ones included.
+    pub total: usize,
+}
+
+/// [`BatchProgress`] of `session_id` (zero of zero for an unknown session).
+pub fn batch_progress(store: &Store, session_id: i64) -> Result<BatchProgress, StoreError> {
+    let (resolved, total): (i64, i64) = store.conn().query_row(
+        "SELECT COALESCE(SUM(state IN ('done', 'failed', 'failed_permanent')), 0), count(*)
+         FROM batches WHERE session_id = ?1",
+        [session_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok(BatchProgress {
+        resolved: usize::try_from(resolved).unwrap_or(0),
+        total: usize::try_from(total).unwrap_or(0),
+    })
+}
+
 pub use recovery::{LostFrames, RetryScope, lost_frames_on_launch, spilled_count};
 
 #[cfg(test)]

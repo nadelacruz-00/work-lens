@@ -5,7 +5,7 @@ use tokio::sync::watch;
 use crate::capture::envelope::FrameKey;
 use crate::capture::frames::{FrameStore, RetryScope, STOP_CEILING_MS};
 use crate::eod::drafts::{StoredDraft, insert_draft, reference_text, yesterday_ref};
-use crate::eod::pass2::{build_input, run_pass2};
+use crate::eod::pass2::{build_input_for, run_pass2};
 use crate::llm::record_calls;
 
 use super::{
@@ -118,8 +118,8 @@ impl Session {
         result
     }
 
-    /// Everything after the first lock: drain uploads (4c), build the day
-    /// and run pass 2 without the lock, then store the outcome (R8).
+    /// Everything after the first lock: drain uploads (4c), then
+    /// [`Self::draft_day`].
     async fn summarize(&self, deps: &Pass2Deps) -> Result<SummaryOutcome, SessionError> {
         // Spec F4: wait for the uploads in flight (the queue stays open),
         // retry the spills once (including any upload that just failed),
@@ -159,13 +159,45 @@ impl Session {
                 "uploads still running at the Stop ceiling were spilled"
             );
         }
+        self.draft_day(deps, None).await
+    }
+
+    /// Pass 2 on `deps.day` and the draft it writes: Stop's last step and
+    /// [`Session::regenerate`]. `check`, when given, is checked under the
+    /// first lock. The input is built under a short lock (the override or
+    /// else the finalized Yesterday's Ref, the Merge Day sessions), pass 2
+    /// runs without it, and the outcome is stored under a second lock (R8):
+    /// a draft row with its calls, the calls alone when pass 2 failed,
+    /// nothing when the day has nothing recorded. [`Pass2Deps::cancel`]
+    /// ends it at any await with [`SummaryOutcome::Cancelled`] and nothing
+    /// written.
+    pub(super) async fn draft_day(
+        &self,
+        deps: &Pass2Deps,
+        check: Option<Command>,
+    ) -> Result<SummaryOutcome, SessionError> {
+        let cancel = &deps.cancel;
         let (input, yesterday) = {
             let st = self.shared.lock().await;
+            if let Some(command) = check {
+                st.check(command)?;
+            }
+            if cancel.is_cancelled() {
+                return Ok(pass2_cancelled(deps));
+            }
             let store = &st.storage.store;
-            let yesterday = yesterday_ref(store, deps.day.day)?.map(|d| reference_text(&d.draft));
-            let input = build_input(
+            let yesterday = match deps
+                .yesterday_override
+                .as_deref()
+                .filter(|text| !text.trim().is_empty())
+            {
+                Some(text) => Some(text.to_string()),
+                None => yesterday_ref(store, deps.day.day)?.map(|d| reference_text(&d.draft)),
+            };
+            let input = build_input_for(
                 store,
                 &deps.day,
+                deps.sessions.as_deref(),
                 deps.never_include.clone(),
                 yesterday.clone(),
             )?;
@@ -173,7 +205,7 @@ impl Session {
         };
         let pass2 = tokio::select! {
             biased;
-            () = cancel.cancelled() => return Ok(cancelled(0)),
+            () = cancel.cancelled() => return Ok(pass2_cancelled(deps)),
             pass2 = run_pass2(
                 deps.client.as_ref(),
                 self.deps.clock.as_ref(),
@@ -185,6 +217,9 @@ impl Session {
             ) => pass2,
         };
         let st = self.shared.lock().await;
+        if cancel.is_cancelled() {
+            return Ok(pass2_cancelled(deps));
+        }
         let store = &st.storage.store;
         match pass2.result {
             Ok(None) => {
@@ -228,6 +263,13 @@ impl Session {
             }
         }
     }
+}
+
+/// Pass 2 cancelled (its result, if any, dropped and its calls not
+/// recorded), logged.
+fn pass2_cancelled(deps: &Pass2Deps) -> SummaryOutcome {
+    tracing::info!(day = %deps.day.day, "pass 2 cancelled; draft unchanged");
+    SummaryOutcome::Cancelled
 }
 
 /// The cancelled outcome, logged.

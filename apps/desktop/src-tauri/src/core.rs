@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use worklens_core::capture::policy::CaptureConfig;
+use worklens_core::eod::drafts;
 use worklens_core::events::ShellFocus;
 use worklens_core::llm::{LlmClient, RetryPolicy, Sleeper};
 use worklens_core::pairing::{self, BrowserProfile};
@@ -372,11 +373,21 @@ impl AppCore {
         Ok(next)
     }
 
-    /// What pass 2 needs for `day`: the LLM handle, the default retry policy
-    /// and the model, fallbacks and never-include list of the settings.
+    /// What pass 2 needs for `day`: the LLM handle, the default retry policy,
+    /// the model, fallbacks and never-include list of the settings, and the
+    /// Yesterday's Ref override stored for the day (none when it cannot be
+    /// read: the finalized reference is sent). Every session of the day.
     pub async fn pass2_deps(&self, day: DayRange, cancel: CancelToken) -> Pass2Deps {
         let s = self.settings.get();
         let client: Arc<dyn LlmClient> = self.llm.clone();
+        let yesterday_override = self
+            .session
+            .with_store(|store| drafts::yesterday_override(store, day.day))
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "Yesterday's Ref override not read; finalized ref used");
+                None
+            });
         Pass2Deps {
             client,
             retry: RetryPolicy::default(),
@@ -385,6 +396,8 @@ impl AppCore {
             never_include: s.never_include,
             day,
             cancel,
+            yesterday_override,
+            sessions: None,
         }
     }
 
@@ -732,6 +745,19 @@ mod tests {
         assert_eq!(deps.never_include, vec!["Project Zebra".to_string()]);
         assert_eq!(deps.day, day);
         assert_eq!(deps.retry, RetryPolicy::default());
+        assert_eq!(deps.yesterday_override, None);
+        assert_eq!(deps.sessions, None, "every session of the day");
+
+        t.core
+            .session
+            .with_store(|s| drafts::set_yesterday_override(s, day.day, "Done: edited"))
+            .await
+            .expect("override stored");
+        let deps = t.core.pass2_deps(day, CancelToken::new()).await;
+        assert_eq!(deps.yesterday_override.as_deref(), Some("Done: edited"));
+        let next = DayRange::in_zone(day.day.succ_opt().unwrap(), &chrono::Utc);
+        let deps = t.core.pass2_deps(next, CancelToken::new()).await;
+        assert_eq!(deps.yesterday_override, None, "the override is per day");
     }
 
     #[tokio::test]

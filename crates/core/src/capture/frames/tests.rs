@@ -1909,3 +1909,43 @@ async fn only_a_write_that_grows_storage_ends_the_disk_full_streak() {
     run_ready().await;
     assert_eq!(drain_disk_fulls(&h).await, 1);
 }
+
+#[test]
+fn batch_progress_counts_resolved_batches() {
+    let store = Store::open_in_memory().unwrap();
+    assert_eq!(
+        batch_progress(&store, 1).unwrap(),
+        BatchProgress {
+            resolved: 0,
+            total: 0
+        },
+        "no batches yet"
+    );
+    store
+        .conn()
+        .execute_batch(&format!(
+            "INSERT INTO sessions(id, started_at, state) VALUES (1, {T0}, 'summarizing'),
+                                                                (2, {T0}, 'idle');
+             INSERT INTO batches(session_id, state, opened_at) VALUES
+               (1, 'done', {T0}), (1, 'done', {T0}), (1, 'failed', {T0}),
+               (1, 'failed_permanent', {T0}), (1, 'sending', {T0}), (1, 'sending', {T0}),
+               (1, 'open', {T0}),
+               (2, 'done', {T0}), (2, 'sending', {T0});"
+        ))
+        .unwrap();
+    assert_eq!(
+        batch_progress(&store, 1).unwrap(),
+        BatchProgress {
+            resolved: 4,
+            total: 7
+        }
+    );
+    assert_eq!(
+        batch_progress(&store, 2).unwrap(),
+        BatchProgress {
+            resolved: 1,
+            total: 2
+        },
+        "per session"
+    );
+}
