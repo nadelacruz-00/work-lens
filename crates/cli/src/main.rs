@@ -3,6 +3,8 @@ use clap::Parser;
 #[cfg(unix)]
 mod browser_host;
 mod day;
+#[cfg(target_os = "linux")]
+mod doctor;
 mod eod;
 mod import_v1;
 #[cfg(target_os = "linux")]
@@ -29,6 +31,9 @@ enum Command {
     ImportV1(import_v1::ImportV1),
     /// Render a fixture day's end-of-day report (recorded or live model).
     Eod(eod::Eod),
+    /// Check the extension, pair file, keystore, browser helper, socket and database.
+    #[cfg(target_os = "linux")]
+    Doctor(doctor::Doctor),
     /// Print one day's events from a WorkLens database.
     Day(day::Day),
     /// Write a deterministic synthetic fixture day (seeded; no real data).
@@ -75,6 +80,13 @@ fn main() {
         }
         Some(Command::Day(args)) => {
             if let Err(f) = day::run(args) {
+                eprintln!("worklens: {}", f.message);
+                exit(f.code);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        Some(Command::Doctor(args)) => {
+            if let Err(f) = doctor::run(args) {
                 eprintln!("worklens: {}", f.message);
                 exit(f.code);
             }

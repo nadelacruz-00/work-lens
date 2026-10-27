@@ -6,6 +6,7 @@ use std::pin::Pin;
 pub mod anonymise;
 pub mod browser_protocol;
 pub mod capture;
+pub mod diagnostics;
 pub mod eod;
 pub mod events;
 pub mod fixtures;

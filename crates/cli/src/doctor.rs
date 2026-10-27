@@ -1,0 +1,604 @@
+//! `worklens doctor [--offline] [--bundle <zip>]`: one line per check,
+//! `ok|warn|fail <name>: <detail>`; exit 0 unless a check is `fail`.
+//!
+//! Every check reads a path or a probe it is given, so tests run them
+//! against temp dirs and fakes; only `run` looks at the real environment.
+//! Nothing here creates, repairs or migrates anything.
+//!
+//! Severity: `fail` is something that breaks WorkLens where it is installed.
+//! Parts of the environment that may simply not exist (no GNOME extension or
+//! bus, no browser helper, app not running, no database yet) are `warn`, and
+//! with `--offline` (the release smoke in a bare container) the extension and
+//! bus are `warn` even when absent. An extension that is present but too old
+//! is always `fail`; so is a pair file that is not 0600.
+
+use std::fmt;
+use std::io::ErrorKind;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use clap::Args;
+use worklens_core::browser_protocol::socket_path;
+use worklens_core::diagnostics::{self, BundleSources};
+use worklens_core::settings::{self, AppSettings};
+use worklens_core::store::{SCHEMA_VERSION, Store, read_user_version};
+use worklens_platform::{Keystore, SecretItem};
+use worklens_platform_linux_gnome::protocol::INTERFACE_VERSION;
+use worklens_platform_linux_gnome::{
+    BusTarget, GnomeConfig, GnomePlatform, LinkStatus, SecretServiceKeystore,
+};
+
+use crate::browser_host::install;
+use crate::import_v1::Failure;
+
+#[derive(Debug, Args)]
+pub struct Doctor {
+    /// Skip the keystore check, and report a missing extension or bus as a
+    /// warning (for containers and CI).
+    #[arg(long)]
+    offline: bool,
+    /// Also write a diagnostics zip (last 7 logs, settings, versions, this output).
+    #[arg(long, value_name = "ZIP")]
+    bundle: Option<PathBuf>,
+    /// Treat this directory as the home directory (browser manifests).
+    #[arg(long)]
+    home: Option<PathBuf>,
+    /// WorkLens data directory (default `$XDG_DATA_HOME/worklens`).
+    #[arg(long)]
+    data_dir: Option<PathBuf>,
+    /// Log directory (default `<data dir>/logs`).
+    #[arg(long)]
+    log_dir: Option<PathBuf>,
+    /// Runtime directory holding `worklens/events.sock` (default `$XDG_RUNTIME_DIR`).
+    #[arg(long)]
+    runtime_dir: Option<PathBuf>,
+    /// The extension's pair file (default under `$XDG_DATA_HOME`).
+    #[arg(long)]
+    pair_file: Option<PathBuf>,
+    /// Use the D-Bus bus at this address instead of the session bus.
+    #[arg(long)]
+    bus_address: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    Ok,
+    Warn,
+    Fail,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Check {
+    pub status: Status,
+    pub name: &'static str,
+    pub detail: String,
+}
+
+impl Check {
+    fn new(status: Status, name: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            status,
+            name,
+            detail: detail.into(),
+        }
+    }
+}
+
+impl fmt::Display for Check {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let word = match self.status {
+            Status::Ok => "ok",
+            Status::Warn => "warn",
+            Status::Fail => "fail",
+        };
+        write!(f, "{word} {}: {}", self.name, self.detail)
+    }
+}
+
+/// What the doctor found of the GNOME extension.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExtensionState {
+    /// The bus itself could not be reached.
+    BusUnreachable(String),
+    /// On the bus, but no extension owns the WorkLens name.
+    Absent,
+    TooOld {
+        found: u32,
+    },
+    NotPaired,
+    /// Paired, so its interface is at least [`INTERFACE_VERSION`].
+    Paired,
+}
+
+/// Looks for the extension (a fake in tests, the D-Bus client in `run`).
+pub trait ExtensionProbe {
+    async fn probe(&self) -> ExtensionState;
+}
+
+/// The real probe: `GnomePlatform::connect` on the chosen bus.
+pub struct BusProbe {
+    pub config: GnomeConfig,
+}
+
+const BUS_TIMEOUT: Duration = Duration::from_secs(10);
+
+impl ExtensionProbe for BusProbe {
+    async fn probe(&self) -> ExtensionState {
+        let connect = GnomePlatform::connect(self.config.clone());
+        match tokio::time::timeout(BUS_TIMEOUT, connect).await {
+            Err(_) => ExtensionState::BusUnreachable("timed out".into()),
+            Ok(Err(e)) => ExtensionState::BusUnreachable(e.to_string()),
+            Ok(Ok(platform)) => match platform.status() {
+                LinkStatus::ExtensionGone => ExtensionState::Absent,
+                LinkStatus::ExtensionTooOld { found } => ExtensionState::TooOld { found },
+                LinkStatus::NotPaired => ExtensionState::NotPaired,
+                LinkStatus::Paired => ExtensionState::Paired,
+            },
+        }
+    }
+}
+
+/// Where the checks look.
+pub struct Paths {
+    pub home: PathBuf,
+    pub data_dir: PathBuf,
+    pub runtime_dir: Option<PathBuf>,
+    pub pair_file: Option<PathBuf>,
+}
+
+/// A missing piece of the environment: `warn` offline, `fail` otherwise.
+fn absent(offline: bool) -> Status {
+    if offline { Status::Warn } else { Status::Fail }
+}
+
+pub async fn check_extension(probe: &impl ExtensionProbe, offline: bool) -> Check {
+    let name = "extension";
+    match probe.probe().await {
+        ExtensionState::BusUnreachable(why) => Check::new(
+            absent(offline),
+            name,
+            format!("session bus unreachable: {why}"),
+        ),
+        ExtensionState::Absent => Check::new(
+            absent(offline),
+            name,
+            "the WorkLens GNOME extension is not on the bus (install and enable it)",
+        ),
+        ExtensionState::TooOld { found } => Check::new(
+            Status::Fail,
+            name,
+            format!(
+                "interface {found} is older than the {INTERFACE_VERSION} this WorkLens needs; update the extension"
+            ),
+        ),
+        ExtensionState::NotPaired => Check::new(
+            absent(offline),
+            name,
+            "on the bus but did not accept the pair token",
+        ),
+        ExtensionState::Paired => Check::new(
+            Status::Ok,
+            name,
+            format!("paired, interface >= {INTERFACE_VERSION}"),
+        ),
+    }
+}
+
+pub fn check_pair_file(path: Option<&Path>) -> Check {
+    let name = "pair-file";
+    let Some(path) = path else {
+        return Check::new(
+            Status::Warn,
+            name,
+            "no location (set HOME or XDG_DATA_HOME)",
+        );
+    };
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Check::new(
+            Status::Warn,
+            name,
+            format!("{} does not exist yet", path.display()),
+        ),
+        Err(e) => Check::new(
+            Status::Fail,
+            name,
+            format!("cannot read {}: {e}", path.display()),
+        ),
+        Ok(meta) if !meta.is_file() => Check::new(
+            Status::Fail,
+            name,
+            format!("{} is not a regular file", path.display()),
+        ),
+        Ok(meta) => match meta.permissions().mode() & 0o777 {
+            0o600 => Check::new(Status::Ok, name, "mode 0600"),
+            mode => Check::new(
+                Status::Fail,
+                name,
+                format!(
+                    "mode {mode:04o}, expected 0600 (chmod 600 {})",
+                    path.display()
+                ),
+            ),
+        },
+    }
+}
+
+pub async fn check_keystore(keystore: &dyn Keystore, offline: bool) -> Check {
+    let name = "keystore";
+    if offline {
+        return Check::new(Status::Ok, name, "skipped (--offline)");
+    }
+    match keystore.get(SecretItem::FrameKey).await {
+        Ok(_) => Check::new(Status::Ok, name, "reachable"),
+        Err(e) => Check::new(Status::Fail, name, e.to_string()),
+    }
+}
+
+pub fn check_browser_host(home: &Path, app_version: &str) -> Check {
+    let name = "browser-host";
+    let lines = install::status(home, app_version);
+    if lines.is_empty() {
+        return Check::new(Status::Warn, name, "no supported browser found");
+    }
+    let detail = lines
+        .iter()
+        .map(|l| format!("{}: {}", l.family, l.state))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let status = if lines.iter().all(|l| l.code == "installed") {
+        Status::Ok
+    } else {
+        Status::Warn
+    };
+    Check::new(status, name, detail)
+}
+
+pub fn check_ipc_socket(runtime_dir: Option<&Path>) -> Check {
+    let name = "ipc-socket";
+    let Some(runtime_dir) = runtime_dir else {
+        return Check::new(Status::Warn, name, "XDG_RUNTIME_DIR is not set");
+    };
+    let path = socket_path(runtime_dir);
+    match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            Check::new(Status::Warn, name, "no socket (WorkLens is not running)")
+        }
+        Err(e) => Check::new(
+            Status::Fail,
+            name,
+            format!("cannot read {}: {e}", path.display()),
+        ),
+        Ok(meta) if !meta.file_type().is_socket() => Check::new(
+            Status::Fail,
+            name,
+            format!("{} exists but is not a socket", path.display()),
+        ),
+        Ok(_) => match std::os::unix::net::UnixStream::connect(&path) {
+            Ok(_) => Check::new(Status::Ok, name, "listening"),
+            Err(e) if e.kind() == ErrorKind::ConnectionRefused => Check::new(
+                Status::Warn,
+                name,
+                "stale socket (WorkLens is not running; it is replaced at launch)",
+            ),
+            Err(e) => Check::new(Status::Warn, name, format!("cannot connect: {e}")),
+        },
+    }
+}
+
+pub fn check_schema(db: &Path) -> Check {
+    let name = "database";
+    if !db.is_file() {
+        return Check::new(
+            Status::Warn,
+            name,
+            format!("{} does not exist yet", db.display()),
+        );
+    }
+    match read_user_version(db) {
+        Ok(v) if v == SCHEMA_VERSION => Check::new(Status::Ok, name, format!("schema {v}")),
+        Ok(v) if v < SCHEMA_VERSION => Check::new(
+            Status::Warn,
+            name,
+            format!("schema {v}, will migrate to {SCHEMA_VERSION} at launch"),
+        ),
+        Ok(v) => Check::new(
+            Status::Fail,
+            name,
+            format!("schema {v} is newer than this WorkLens ({SCHEMA_VERSION}); update WorkLens"),
+        ),
+        Err(e) => Check::new(
+            Status::Fail,
+            name,
+            format!("cannot read {}: {e}", db.display()),
+        ),
+    }
+}
+
+/// All checks, in output order.
+pub async fn run_checks(
+    probe: &impl ExtensionProbe,
+    keystore: &dyn Keystore,
+    paths: &Paths,
+    offline: bool,
+    app_version: &str,
+) -> Vec<Check> {
+    vec![
+        check_extension(probe, offline).await,
+        check_pair_file(paths.pair_file.as_deref()),
+        check_keystore(keystore, offline).await,
+        check_browser_host(&paths.home, app_version),
+        check_ipc_socket(paths.runtime_dir.as_deref()),
+        check_schema(&paths.data_dir.join("worklens.db")),
+    ]
+}
+
+pub fn render(checks: &[Check]) -> String {
+    checks.iter().map(|c| format!("{c}\n")).collect()
+}
+
+fn absolute_env(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+}
+
+/// Settings for the bundle: read only when the database is already at the
+/// current schema (opening an older one would migrate it); defaults otherwise.
+fn bundle_settings(db: &Path) -> AppSettings {
+    if read_user_version(db).is_ok_and(|v| v == SCHEMA_VERSION)
+        && let Ok(store) = Store::open(db)
+    {
+        return settings::load(&store).unwrap_or_default();
+    }
+    AppSettings::default()
+}
+
+pub fn run(args: Doctor) -> Result<(), Failure> {
+    let fail = |message: String| Failure { code: 1, message };
+    let home = args
+        .home
+        .or_else(|| absolute_env("HOME"))
+        .ok_or_else(|| Failure {
+            code: 2,
+            message: "HOME is not set; pass --home <dir>".into(),
+        })?;
+    let explicit_data_dir = args.data_dir.is_some();
+    let data_dir = args
+        .data_dir
+        .or_else(|| absolute_env("XDG_DATA_HOME").map(|d| d.join("worklens")))
+        .unwrap_or_else(|| home.join(".local/share/worklens"));
+    let log_dir = args
+        .log_dir
+        .or_else(|| explicit_data_dir.then(|| data_dir.join("logs")))
+        .or_else(|| {
+            worklens_core::telemetry::default_log_dir_from(
+                std::env::var_os("XDG_DATA_HOME").as_deref(),
+                Some(home.as_os_str()),
+            )
+        })
+        .unwrap_or_else(|| data_dir.join("logs"));
+    let pair_file = args.pair_file.or_else(|| {
+        worklens_platform_linux_gnome::default_pair_file(
+            std::env::var_os("XDG_DATA_HOME").as_deref(),
+            Some(home.as_os_str()),
+        )
+    });
+    let paths = Paths {
+        home,
+        data_dir,
+        runtime_dir: args.runtime_dir.or_else(|| absolute_env("XDG_RUNTIME_DIR")),
+        pair_file: pair_file.clone(),
+    };
+    let target = args
+        .bus_address
+        .map_or(BusTarget::Session, BusTarget::Address);
+    let config = GnomeConfig::new(pair_file.unwrap_or_default(), target);
+    let app_version = env!("CARGO_PKG_VERSION");
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| fail(format!("cannot start the async runtime: {e}")))?;
+    let checks = runtime.block_on(run_checks(
+        &BusProbe { config },
+        &SecretServiceKeystore::new(),
+        &paths,
+        args.offline,
+        app_version,
+    ));
+    let text = render(&checks);
+    print!("{text}");
+    if let Some(zip) = args.bundle {
+        let settings = bundle_settings(&paths.data_dir.join("worklens.db"));
+        diagnostics::bundle(
+            &zip,
+            &BundleSources {
+                log_dir: &log_dir,
+                settings: &settings,
+                app_version,
+                extension_interface: INTERFACE_VERSION,
+                doctor_output: &text,
+            },
+        )
+        .map_err(|e| fail(format!("{}: {e}", zip.display())))?;
+        println!("bundle: {}", zip.display());
+    }
+    let failed = checks.iter().filter(|c| c.status == Status::Fail).count();
+    if failed > 0 {
+        return Err(fail(format!("{failed} check(s) failed")));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+    use worklens_platform::{MemoryKeystore, UnavailableKeystore};
+
+    const CANARY: &str = "sk-or-CANARY-91b2c4";
+
+    struct Fake(ExtensionState);
+
+    impl ExtensionProbe for Fake {
+        async fn probe(&self) -> ExtensionState {
+            self.0.clone()
+        }
+    }
+
+    fn status_of(c: &Check) -> Status {
+        c.status
+    }
+
+    fn pair_file(dir: &Path, mode: u32) -> PathBuf {
+        let p = dir.join("pair");
+        std::fs::write(&p, "token").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+        p
+    }
+
+    #[tokio::test]
+    async fn extension_states_map_to_statuses_online_and_offline() {
+        use ExtensionState::*;
+        let cases = [
+            (Paired, Status::Ok, Status::Ok),
+            (Absent, Status::Fail, Status::Warn),
+            (BusUnreachable("no bus".into()), Status::Fail, Status::Warn),
+            (NotPaired, Status::Fail, Status::Warn),
+            (TooOld { found: 1 }, Status::Fail, Status::Fail),
+        ];
+        for (state, online, offline) in cases {
+            let on = check_extension(&Fake(state.clone()), false).await;
+            let off = check_extension(&Fake(state.clone()), true).await;
+            assert_eq!(status_of(&on), online, "{state:?} online");
+            assert_eq!(status_of(&off), offline, "{state:?} offline");
+        }
+        let c = check_extension(&Fake(TooOld { found: 1 }), false).await;
+        assert!(c.detail.contains(&INTERFACE_VERSION.to_string()), "{c}");
+    }
+
+    #[test]
+    fn pair_file_must_be_0600() {
+        let dir = tempfile::tempdir().unwrap();
+        let ok = check_pair_file(Some(&pair_file(dir.path(), 0o600)));
+        assert_eq!(ok.status, Status::Ok, "{ok}");
+        let bad = check_pair_file(Some(&pair_file(dir.path(), 0o644)));
+        assert_eq!(bad.status, Status::Fail, "{bad}");
+        assert!(bad.detail.contains("0644"), "{bad}");
+        let missing = check_pair_file(Some(&dir.path().join("nope")));
+        assert_eq!(missing.status, Status::Warn);
+        assert_eq!(check_pair_file(None).status, Status::Warn);
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(dir.path().join("pair"), &link).unwrap();
+        assert_eq!(check_pair_file(Some(&link)).status, Status::Fail);
+    }
+
+    #[tokio::test]
+    async fn keystore_is_skipped_offline_and_never_asked() {
+        // UnavailableKeystore would fail the check if it were consulted.
+        let c = check_keystore(&UnavailableKeystore, true).await;
+        assert_eq!(c.status, Status::Ok);
+        assert!(c.detail.contains("skipped"), "{c}");
+        let down = check_keystore(&UnavailableKeystore, false).await;
+        assert_eq!(down.status, Status::Fail, "{down}");
+        let ks = MemoryKeystore::new();
+        ks.set(SecretItem::OpenRouterApiKey, CANARY.as_bytes())
+            .await
+            .unwrap();
+        let up = check_keystore(&ks, false).await;
+        assert_eq!(up.status, Status::Ok, "{up}");
+        assert!(!up.to_string().contains(CANARY));
+    }
+
+    #[test]
+    fn browser_host_reports_missing_and_installed() {
+        let home = tempfile::tempdir().unwrap();
+        let none = check_browser_host(home.path(), "9.9.9");
+        assert_eq!(none.status, Status::Warn, "{none}");
+        assert!(none.detail.contains("no supported browser"), "{none}");
+
+        std::fs::create_dir_all(home.path().join(".config/chromium")).unwrap();
+        let missing = check_browser_host(home.path(), "9.9.9");
+        assert_eq!(missing.status, Status::Warn, "{missing}");
+        assert!(missing.detail.contains("chromium: missing"), "{missing}");
+
+        let stub = home.path().join("stub");
+        std::fs::write(&stub, "#!/bin/sh\necho \"worklens 9.9.9\"\n").unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        install::install(home.path(), &stub, false).unwrap();
+        let ok = check_browser_host(home.path(), "9.9.9");
+        assert_eq!(ok.status, Status::Ok, "{ok}");
+        let old = check_browser_host(home.path(), "10.0.0");
+        assert_eq!(old.status, Status::Warn, "{old}");
+        assert!(old.detail.contains("outdated"), "{old}");
+    }
+
+    #[test]
+    fn ipc_socket_states() {
+        let run = tempfile::tempdir().unwrap();
+        assert_eq!(check_ipc_socket(None).status, Status::Warn);
+        assert_eq!(check_ipc_socket(Some(run.path())).status, Status::Warn);
+
+        let sock = socket_path(run.path());
+        std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
+        std::fs::write(&sock, "not a socket").unwrap();
+        let wrong = check_ipc_socket(Some(run.path()));
+        assert_eq!(wrong.status, Status::Fail, "{wrong}");
+        std::fs::remove_file(&sock).unwrap();
+
+        let listener = UnixListener::bind(&sock).unwrap();
+        let live = check_ipc_socket(Some(run.path()));
+        assert_eq!(live.status, Status::Ok, "{live}");
+        drop(listener); // the socket file stays behind: stale
+        let stale = check_ipc_socket(Some(run.path()));
+        assert_eq!(stale.status, Status::Warn, "{stale}");
+        assert!(stale.detail.contains("stale"), "{stale}");
+    }
+
+    #[test]
+    fn schema_is_compared_with_the_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("worklens.db");
+        assert_eq!(check_schema(&db).status, Status::Warn);
+        drop(Store::open(&db).unwrap());
+        let ok = check_schema(&db);
+        assert_eq!(ok.status, Status::Ok, "{ok}");
+        assert!(ok.detail.contains(&SCHEMA_VERSION.to_string()));
+        let set = |v: i64| {
+            let c = rusqlite::Connection::open(&db).unwrap();
+            c.pragma_update(None, "user_version", v).unwrap();
+        };
+        set(SCHEMA_VERSION - 1);
+        assert_eq!(check_schema(&db).status, Status::Warn);
+        set(SCHEMA_VERSION + 1);
+        let new = check_schema(&db);
+        assert_eq!(new.status, Status::Fail, "{new}");
+        // The check never migrates.
+        assert_eq!(read_user_version(&db).unwrap(), SCHEMA_VERSION + 1);
+    }
+
+    #[tokio::test]
+    async fn offline_in_a_bare_environment_has_no_fail_and_prints_one_line_per_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            home: dir.path().join("home"),
+            data_dir: dir.path().join("data"),
+            runtime_dir: None,
+            pair_file: Some(dir.path().join("pair")),
+        };
+        let probe = Fake(ExtensionState::BusUnreachable("no bus".into()));
+        let checks = run_checks(&probe, &UnavailableKeystore, &paths, true, "1.0.0").await;
+        assert!(
+            checks.iter().all(|c| c.status != Status::Fail),
+            "{checks:?}"
+        );
+        let text = render(&checks);
+        assert_eq!(text.lines().count(), 6, "{text}");
+        for line in text.lines() {
+            let (word, rest) = line.split_once(' ').unwrap();
+            assert!(["ok", "warn", "fail"].contains(&word), "{line}");
+            assert!(rest.contains(": "), "{line}");
+        }
+        assert!(text.contains("warn extension:"), "{text}");
+    }
+}

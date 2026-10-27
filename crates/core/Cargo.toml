@@ -24,6 +24,8 @@ tracing = "0.1.44"
 tracing-appender = "0.2.5"
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["json", "fmt", "registry", "std"] }
 zeroize.workspace = true
+# Diagnostics bundle: stored (uncompressed) entries only, so no codec features.
+zip = { version = "=8.6.0", default-features = false }
 
 [dev-dependencies]
 # Self dev-dependency: `cargo test -p worklens-core` builds core with its

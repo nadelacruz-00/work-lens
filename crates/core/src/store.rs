@@ -142,7 +142,9 @@ fn configure(conn: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn read_user_version(path: &Path) -> Result<i64, StoreError> {
+/// The `user_version` of the database at `path`, opened read-only: nothing is
+/// created, migrated or backed up (the doctor's schema check).
+pub fn read_user_version(path: &Path) -> Result<i64, StoreError> {
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     Ok(conn.query_row("PRAGMA user_version", [], |r| r.get(0))?)
 }

@@ -42,3 +42,7 @@ tempfile.workspace = true
 worklens-platform-linux-gnome = { workspace = true, features = ["test-util"] }
 # Paused clock for the browser probe's deadline test.
 tokio = { version = "1.54.1", features = ["test-util"] }
+# The doctor's keystore check against the in-memory fake.
+worklens-platform = { workspace = true, features = ["test-util"] }
+# The doctor test reads the bundle it wrote.
+zip = { version = "=8.6.0", default-features = false }
