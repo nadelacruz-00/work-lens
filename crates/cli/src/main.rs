@@ -1,5 +1,9 @@
 use clap::Parser;
 
+mod eod;
+mod import_v1;
+mod synth_fixture;
+
 /// WorkLens command-line tools.
 #[derive(Debug, Parser)]
 #[command(name = "worklens", version, about, arg_required_else_help = true)]
@@ -16,6 +20,12 @@ enum Command {
         #[arg(required = true, num_args = 1..)]
         phrase: Vec<String>,
     },
+    /// Export V1 sessions as a fixture day (raw into `fixtures/private/`, or anonymised).
+    ImportV1(import_v1::ImportV1),
+    /// Render a fixture day's end-of-day report (recorded or live model).
+    Eod(eod::Eod),
+    /// Write a deterministic synthetic fixture day (seeded; no real data).
+    SynthFixture(synth_fixture::SynthFixture),
 }
 
 fn main() {
@@ -27,6 +37,24 @@ fn main() {
                     eprintln!("worklens: {err}");
                     std::process::exit(2);
                 }
+            }
+        }
+        Some(Command::ImportV1(args)) => {
+            if let Err(f) = import_v1::run(args) {
+                eprintln!("worklens: {}", f.message);
+                std::process::exit(f.code);
+            }
+        }
+        Some(Command::Eod(args)) => {
+            if let Err(f) = eod::run(args) {
+                eprintln!("worklens: {}", f.message);
+                std::process::exit(f.code);
+            }
+        }
+        Some(Command::SynthFixture(args)) => {
+            if let Err(f) = synth_fixture::run(args) {
+                eprintln!("worklens: {}", f.message);
+                std::process::exit(f.code);
             }
         }
         None => {}

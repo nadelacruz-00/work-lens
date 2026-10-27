@@ -1,0 +1,774 @@
+{
+  "schema": 1,
+  "day": "2026-10-19",
+  "tzOffsetMinutes": 480,
+  "sessions": [
+    {
+      "id": 1,
+      "startedAtMs": 1792372080000,
+      "endedAtMs": 1792382100000,
+      "model": "openai/gpt-4o-mini",
+      "costUsd": 0.0107,
+      "overview": "sparrow anchor trumpet turtle mitten summit buckle maple"
+    },
+    {
+      "id": 2,
+      "startedAtMs": 1792386720000,
+      "endedAtMs": 1792401300000,
+      "model": "openai/gpt-4o-mini",
+      "costUsd": 0.0751,
+      "overview": "goose feather muffin plank mitten winter spindle cricket"
+    }
+  ],
+  "frames": [
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792372080000,
+      "app": "weasel.exe",
+      "window": "Ferret Blanket Tablet"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792372350810,
+      "app": "engine.exe",
+      "window": "Dagger Rocket Ember"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792372621621,
+      "app": "weasel.exe",
+      "window": "Ribbon Vessel Glacier"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792372892432,
+      "app": "ember.exe",
+      "window": "Window Fountain Trellis"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792373163243,
+      "app": "cobweb.exe",
+      "window": "Trellis Cabin Rubber"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792373434054,
+      "app": "weasel.exe",
+      "window": "Igloo Skiff Inkwell"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792373704864,
+      "app": "weasel.exe",
+      "window": "Tomato Thistle Rocket"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792373975675,
+      "app": "cobweb.exe",
+      "window": "Wagon Cinder Mango"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792374246486,
+      "app": "weasel.exe",
+      "window": "Caramel Firefly Radar"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792374517297,
+      "app": "knot.exe",
+      "window": "Hollow Stirrup Walnut"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792374788108,
+      "app": "knot.exe",
+      "window": "Drawer Hammer Quilt"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792375058918,
+      "app": "ember.exe",
+      "window": "River Weasel Kayak"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792375329729,
+      "app": "weasel.exe",
+      "window": "Plum Shelf Buffalo"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792375600540,
+      "app": "knot.exe",
+      "window": "Rocket Fox Pretzel"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792375871351,
+      "app": "ember.exe",
+      "window": "Bonnet Weasel Rainbow"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792376142162,
+      "app": "cobweb.exe",
+      "window": "Bramble Stable Fountain"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792376412972,
+      "app": "weasel.exe",
+      "window": "Rooster Trunk Silver"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792376683783,
+      "app": "engine.exe",
+      "window": "Fox Sickle Pocket"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792376954594,
+      "app": "weasel.exe",
+      "window": "Oyster Statue Trellis"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792377225405,
+      "app": "ember.exe",
+      "window": "Spinach Parsley Valley"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792377496216,
+      "app": "ember.exe",
+      "window": "Basket Fennel Granite"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792377767027,
+      "app": "ember.exe",
+      "window": "Bramble Whistle Summit"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792378037837,
+      "app": "cobweb.exe",
+      "window": "Pulley Ceramic Saffron"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792378308648,
+      "app": "weasel.exe",
+      "window": "Pillar Elbow Dewdrop"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792378579459,
+      "app": "knot.exe",
+      "window": "Swallow Squirrel Lentil"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792378850270,
+      "app": "ember.exe",
+      "window": "Rafter Stream Ribbon"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792379121081,
+      "app": "knot.exe",
+      "window": "Puffin Candle Granite"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792379391891,
+      "app": "weasel.exe",
+      "window": "Hatchet Plum Quail"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792379662702,
+      "app": "ember.exe",
+      "window": "Parcel Pestle Puffin"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792379933513,
+      "app": "cobweb.exe",
+      "window": "Rafter Rooster Badger"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792380204324,
+      "app": "engine.exe",
+      "window": "Dolphin Rafter Cabbage"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792380475135,
+      "app": "weasel.exe",
+      "window": "Cactus Barrel Lamp"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792380745945,
+      "app": "cobweb.exe",
+      "window": "Fennel Kayak Statue"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792381016756,
+      "app": "ember.exe",
+      "window": "Pebble Candle Funnel"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792381287567,
+      "app": "weasel.exe",
+      "window": "Gravel Plaster Oar"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792381558378,
+      "app": "cobweb.exe",
+      "window": "Plank Lemon Dragon"
+    },
+    {
+      "sessionId": 1,
+      "capturedAtMs": 1792381829189,
+      "app": "engine.exe",
+      "window": "Trowel Kernel Sandal"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792386720000,
+      "app": "engine.exe",
+      "window": "Saffron Sunset Lemon"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792387148823,
+      "app": "knot.exe",
+      "window": "Cushion Plaster Ferret"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792387577647,
+      "app": "engine.exe",
+      "window": "Marmot Umbrella Hollow"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792388006470,
+      "app": "ember.exe",
+      "window": "Buckle Ember Clover"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792388435294,
+      "app": "ember.exe",
+      "window": "Copper Shovel Pillow"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792388864117,
+      "app": "weasel.exe",
+      "window": "Spindle Hinge Paddle"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792389292941,
+      "app": "ember.exe",
+      "window": "Goblet Summit Window"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792389721764,
+      "app": "engine.exe",
+      "window": "Saffron Timber Mortar"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792390150588,
+      "app": "cobweb.exe",
+      "window": "Fossil Paddock Tomato"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792390579411,
+      "app": "engine.exe",
+      "window": "Lemon Thunder Thunder"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792391008235,
+      "app": "ember.exe",
+      "window": "Hinge Scone Monsoon"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792391437058,
+      "app": "engine.exe",
+      "window": "Ferret Hammer Window"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792391865882,
+      "app": "cobweb.exe",
+      "window": "Cable Curtain Turnip"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792392294705,
+      "app": "weasel.exe",
+      "window": "Rake Raft Beetle"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792392723529,
+      "app": "weasel.exe",
+      "window": "Paddock Quail Oasis"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792393152352,
+      "app": "knot.exe",
+      "window": "Goblet Pumpkin Cobble"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792393581176,
+      "app": "engine.exe",
+      "window": "Skillet Harvest Oyster"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792394010000,
+      "app": "weasel.exe",
+      "window": "Barley Sparrow Yarn"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792394438823,
+      "app": "weasel.exe",
+      "window": "Parsley Gravel Lumber"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792394867647,
+      "app": "ember.exe",
+      "window": "Waffle Garden Yarn"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792395296470,
+      "app": "ember.exe",
+      "window": "Plaster Thread Drum"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792395725294,
+      "app": "weasel.exe",
+      "window": "Thimble Squirrel Lattice"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792396154117,
+      "app": "weasel.exe",
+      "window": "Oasis Marmot Canyon"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792396582941,
+      "app": "knot.exe",
+      "window": "Fjord Chestnut Saddle"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792397011764,
+      "app": "cobweb.exe",
+      "window": "Yogurt Turnip Feather"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792397440588,
+      "app": "cobweb.exe",
+      "window": "Canyon Rooster Acorn"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792397869411,
+      "app": "cobweb.exe",
+      "window": "Marble Jigsaw Spinach"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792398298235,
+      "app": "cobweb.exe",
+      "window": "Quilt Coral Crystal"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792398727058,
+      "app": "knot.exe",
+      "window": "Wheel Loom Saffron"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792399155882,
+      "app": "cobweb.exe",
+      "window": "Sparrow Rainbow Wrench"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792399584705,
+      "app": "engine.exe",
+      "window": "Trowel Lagoon Thunder"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792400013529,
+      "app": "knot.exe",
+      "window": "Radish Paprika Thimble"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792400442352,
+      "app": "cobweb.exe",
+      "window": "Hollow Pillar Firefly"
+    },
+    {
+      "sessionId": 2,
+      "capturedAtMs": 1792400871176,
+      "app": "knot.exe",
+      "window": "Waffle Tunnel Shovel"
+    }
+  ],
+  "tasks": [
+    {
+      "sessionId": 1,
+      "startMs": 1792372080000,
+      "endMs": 1792374780000,
+      "title": "Cricket Pigeon Velvet Plum",
+      "category": "Admin",
+      "apps": [
+        "cobweb.exe"
+      ],
+      "details": [
+        "valley fjord paprika",
+        "rubber ferret kiln"
+      ],
+      "confidence": 0.65
+    },
+    {
+      "sessionId": 1,
+      "startMs": 1792375380000,
+      "endMs": 1792378080000,
+      "title": "Cobble Beacon Caramel Channel",
+      "category": "Coding",
+      "apps": [
+        "ember.exe",
+        "cobweb.exe"
+      ],
+      "details": [
+        "spool crayon wheel",
+        "cactus lagoon pulley"
+      ],
+      "confidence": 0.62
+    },
+    {
+      "sessionId": 1,
+      "startMs": 1792378680000,
+      "endMs": 1792381380000,
+      "title": "Kitten Canyon Cotton Trowel",
+      "category": "Design",
+      "apps": [
+        "cobweb.exe",
+        "weasel.exe"
+      ],
+      "details": [
+        "spruce bucket locket",
+        "copper mallet statue"
+      ],
+      "confidence": 0.69
+    },
+    {
+      "sessionId": 2,
+      "startMs": 1792386720000,
+      "endMs": 1792389720000,
+      "title": "Caramel Acorn Beacon Cotton",
+      "category": "Research",
+      "apps": [
+        "cobweb.exe"
+      ],
+      "details": [
+        "dragon oyster squirrel",
+        "cobweb squirrel gable",
+        "otter crayon mosaic"
+      ],
+      "confidence": 0.9
+    },
+    {
+      "sessionId": 2,
+      "startMs": 1792390320000,
+      "endMs": 1792393320000,
+      "title": "Plank Kernel Marble Velvet",
+      "category": "Writing",
+      "apps": [
+        "knot.exe",
+        "engine.exe"
+      ],
+      "details": [
+        "clover muffin sundial",
+        "penguin pestle knot"
+      ],
+      "confidence": 0.62
+    },
+    {
+      "sessionId": 2,
+      "startMs": 1792393920000,
+      "endMs": 1792396920000,
+      "title": "Wizard Wheel Paddock",
+      "category": "Coding",
+      "apps": [
+        "knot.exe"
+      ],
+      "details": [
+        "radish monsoon cabin",
+        "pail wheel waffle"
+      ],
+      "confidence": 0.65
+    },
+    {
+      "sessionId": 2,
+      "startMs": 1792397520000,
+      "endMs": 1792400520000,
+      "title": "Nectar Goblet Lattice Cotton",
+      "category": "Design",
+      "apps": [
+        "engine.exe"
+      ],
+      "details": [
+        "cobweb nutmeg acorn",
+        "yogurt heron umbrella"
+      ],
+      "confidence": 0.8
+    }
+  ],
+  "events": [
+    {
+      "source": "shell",
+      "appId": "cobweb.exe",
+      "title": "Cricket Pigeon Velvet Plum",
+      "url": null,
+      "profile": null,
+      "projectId": 2,
+      "startedAtMs": 1792372080000,
+      "endedAtMs": 1792374780000,
+      "hidden": false,
+      "hiddenReason": null,
+      "afk": false
+    },
+    {
+      "source": "browser",
+      "appId": "browser",
+      "title": "Trumpet Zephyr Raisin",
+      "url": "https://velvet.example/trumpet/zephyr",
+      "profile": "work",
+      "projectId": 2,
+      "startedAtMs": 1792372740000,
+      "endedAtMs": 1792374060000,
+      "hidden": false,
+      "hiddenReason": null,
+      "afk": false
+    },
+    {
+      "source": "shell",
+      "appId": "ember.exe",
+      "title": "Cobble Beacon Caramel Channel",
+      "url": null,
+      "profile": null,
+      "projectId": 3,
+      "startedAtMs": 1792375380000,
+      "endedAtMs": 1792378080000,
+      "hidden": false,
+      "hiddenReason": null,
+      "afk": false
+    },
+    {
+      "source": "browser",
+      "appId": "browser",
+      "title": "Beetle Radish Fiddle",
+      "url": "https://channel.example/beetle/radish",
+      "profile": "work",
+      "projectId": 3,
+      "startedAtMs": 1792376040000,
+      "endedAtMs": 1792377360000,
+      "hidden": false,
+      "hiddenReason": null,
+      "afk": false
+    },
+    {
+      "source": "browser",
+      "appId": null,
+      "title": null,
+      "url": null,
+      "profile": "personal",
+      "projectId": null,
+      "startedAtMs": 1792378140000,
+      "endedAtMs": 1792378620000,
+      "hidden": true,
+      "hiddenReason": "no_work_signal",
+      "afk": false
+    },
+    {
+      "source": "shell",
+      "appId": "cobweb.exe",
+      "title": "Kitten Canyon Cotton Trowel",
+      "url": null,
+      "profile": null,
+      "projectId": 1,
+      "startedAtMs": 1792378680000,
+      "endedAtMs": 1792381380000,
+      "hidden": false,
+      "hiddenReason": null,
+      "afk": false
+    },
+    {
+      "source": "shell",
+      "appId": null,
+      "title": null,
+      "url": null,
+      "profile": null,
+      "projectId": null,
+      "startedAtMs": 1792382880000,
+      "endedAtMs": 1792384980000,
+      "hidden": false,
+      "hiddenReason": null,
+      "afk": true
+    },
+    {
+      "source": "shell",
+      "appId": "cobweb.exe",
+      "title": "Caramel Acorn Beacon Cotton",
+      "url": null,
+      "profile": null,
+      "projectId": 1,
+      "startedAtMs": 1792386720000,
+      "endedAtMs": 1792389720000,
+      "hidden": false,
+      "hiddenReason": null,
+      "afk": false
+    },
+    {
+      "source": "browser",
+      "appId": "browser",
+      "title": "Wheel Yarn Tin",
+      "url": "https://cotton.example/wheel/yarn",
+      "profile": "work",
+      "projectId": 1,
+      "startedAtMs": 1792387440000,
+      "endedAtMs": 1792388940000,
+      "hidden": false,
+      "hiddenReason": null,
+      "afk": false
+    },
+    {
+      "source": "shell",
+      "appId": "knot.exe",
+      "title": "Plank Kernel Marble Velvet",
+      "url": null,
+      "profile": null,
+      "projectId": 2,
+      "startedAtMs": 1792390320000,
+      "endedAtMs": 1792393320000,
+      "hidden": false,
+      "hiddenReason": null,
+      "afk": false
+    },
+    {
+      "source": "browser",
+      "appId": "browser",
+      "title": "Wagon Saffron Mortar",
+      "url": "https://velvet.example/wagon/saffron",
+      "profile": "work",
+      "projectId": 2,
+      "startedAtMs": 1792391040000,
+      "endedAtMs": 1792392540000,
+      "hidden": false,
+      "hiddenReason": null,
+      "afk": false
+    },
+    {
+      "source": "shell",
+      "appId": "knot.exe",
+      "title": "Wizard Wheel Paddock",
+      "url": null,
+      "profile": null,
+      "projectId": null,
+      "startedAtMs": 1792393920000,
+      "endedAtMs": 1792396920000,
+      "hidden": false,
+      "hiddenReason": null,
+      "afk": false
+    },
+    {
+      "source": "shell",
+      "appId": "engine.exe",
+      "title": "Nectar Goblet Lattice Cotton",
+      "url": null,
+      "profile": null,
+      "projectId": 1,
+      "startedAtMs": 1792397520000,
+      "endedAtMs": 1792400520000,
+      "hidden": false,
+      "hiddenReason": null,
+      "afk": false
+    },
+    {
+      "source": "browser",
+      "appId": "browser",
+      "title": "Walrus Noodle Bonnet",
+      "url": "https://cotton.example/walrus/noodle",
+      "profile": "work",
+      "projectId": 1,
+      "startedAtMs": 1792398240000,
+      "endedAtMs": 1792399740000,
+      "hidden": false,
+      "hiddenReason": null,
+      "afk": false
+    },
+    {
+      "source": "manual",
+      "appId": null,
+      "title": "Offline: Puffin Turtle Anvil",
+      "url": null,
+      "profile": null,
+      "projectId": null,
+      "startedAtMs": 1792402500000,
+      "endedAtMs": 1792404240000,
+      "hidden": false,
+      "hiddenReason": null,
+      "afk": false
+    }
+  ],
+  "projects": [
+    {
+      "id": 1,
+      "name": "Cotton Cedar"
+    },
+    {
+      "id": 2,
+      "name": "Velvet Brick"
+    },
+    {
+      "id": 3,
+      "name": "Channel Jar"
+    }
+  ],
+  "yesterdayRef": null
+}

@@ -1,0 +1,21 @@
+---
+source: crates/core/tests/render_goldens.rs
+expression: out
+---
+<h3>Completed</h3>
+<ul>
+<li>Reviewed the Cricket Pigeon plan and updated the Velvet Plum notes</li>
+<li>Finished the Cobble Beacon channel setup</li>
+<li>Tidied the Kitten Canyon trowel checklist</li>
+</ul>
+
+<h3>In Progress</h3>
+<ul>
+<li>Drafting the Caramel Acorn beacon summary</li>
+</ul>
+
+<h3>Up Next</h3>
+<ul>
+<li>Plan the Plank Kernel marble follow-up</li>
+<li>Catch up on general admin</li>
+</ul>

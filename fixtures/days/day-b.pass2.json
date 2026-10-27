@@ -1,0 +1,36 @@
+{
+  "done": [
+    {
+      "text": "Completed the Prairie Zucchini statue walkthrough",
+      "projectId": 1
+    },
+    {
+      "text": "Reworked the Skillet Pebble rocket notes & examples",
+      "projectId": 2
+    },
+    {
+      "text": "Reviewed River Fossil horizon findings",
+      "projectId": 3
+    }
+  ],
+  "inProgress": [
+    {
+      "text": "Lemon Lamp cucumber clean-up",
+      "projectId": null
+    },
+    {
+      "text": "Planet Heron clover review",
+      "projectId": 2
+    }
+  ],
+  "upNext": [
+    {
+      "text": "Start the Rabbit Zucchini cable jigsaw",
+      "projectId": 1
+    },
+    {
+      "text": "Follow up on the Nickel Lantern wrench",
+      "projectId": 3
+    }
+  ]
+}

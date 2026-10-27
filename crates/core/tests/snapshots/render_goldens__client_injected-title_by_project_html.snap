@@ -1,0 +1,20 @@
+---
+source: crates/core/tests/render_goldens.rs
+expression: out
+---
+<h3>Pulley Canyon</h3>
+<ul>
+<li>Finished the Pulley Honey lemon loom review</li>
+<li>Plan the Yarn Mallet follow-up</li>
+</ul>
+
+<h3>Quail Cellar</h3>
+<ul>
+<li>Completed the Pudding Lizard kernel pass</li>
+</ul>
+
+<h3>Puzzle Prairie</h3>
+<ul>
+<li>Pebble Helmet fabric clean-up</li>
+<li>Review the Swallow Cork muffin notes</li>
+</ul>

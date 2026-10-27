@@ -1,0 +1,20 @@
+---
+source: crates/core/tests/render_goldens.rs
+expression: out
+---
+<h3>Completed</h3>
+<ul>
+<li>Closed out the Cinder Pail paddle review</li>
+<li>Updated the Bucket Shovel raft outline</li>
+</ul>
+
+<h3>In Progress</h3>
+<ul>
+<li>Working through the Thimble Walnut jigsaw</li>
+</ul>
+
+<h3>Up Next</h3>
+<ul>
+<li>Prepare the Cabin Turtle rainbow draft</li>
+<li>Review the Tunnel Lamp noodle list</li>
+</ul>
