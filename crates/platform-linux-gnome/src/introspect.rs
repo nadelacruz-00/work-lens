@@ -180,6 +180,18 @@ mod tests {
                 sig::<wire::SetStatusReply>(),
             ),
             m(
+                Method,
+                method::GET_SETTINGS,
+                sig::<wire::GetSettingsArgs<'_>>(),
+                sig::<wire::GetSettingsReply>(),
+            ),
+            m(
+                Method,
+                method::SET_SETTINGS,
+                sig::<wire::SetSettingsArgs<'_>>(),
+                sig::<wire::SetSettingsReply>(),
+            ),
+            m(
                 Signal,
                 signal::FOCUS_CHANGED,
                 String::new(),

@@ -3,7 +3,7 @@ import {
     captureDecision, validateCaptureArgs, TRAY_STATES, MENU_ACTIONS, OWN_APP_ID, isHidden,
     BUS_NAME, OBJECT_PATH, INTERFACE_NAME, INTERFACE_VERSION, dbusErrorName, capturePlan, statusDecision,
     pickCandidate, PICK_TIMEOUT_SECONDS, scaledSize, cursorOffset, trayModel, DEFAULT_STATUS,
-    pickDecision, addHiddenApp, failureError, hiddenReason, CAPTURE_FAILED, captureReply,
+    pickDecision, addHiddenApp, failureError, hiddenReason, CAPTURE_FAILED, captureReply, settingsPatch, settingsDecision,
 } from '../lib/policy.js';
 
 const win = {};
@@ -98,7 +98,7 @@ describe('D-Bus names', () => {
         assert.equal(BUS_NAME, 'org.gnome.Shell.Extensions.WorkLens');
         assert.equal(OBJECT_PATH, '/org/gnome/Shell/Extensions/WorkLens');
         assert.equal(INTERFACE_NAME, 'org.gnome.Shell.Extensions.WorkLens');
-        assert.equal(INTERFACE_VERSION, 1);
+        assert.equal(INTERFACE_VERSION, 2);
     });
     it('maps error names onto the interface error namespace', () => {
         for (const n of ['NoFocus', 'NoCapture', 'AccessDenied', 'BadArgs', 'Timeout', 'Failed'])
@@ -305,12 +305,77 @@ describe('failureError', () => {
         assert.equal(failureError('Pair', 'handler'), 'AccessDenied');
         assert.equal(failureError('SetStatus', 'handler'), 'BadArgs');
         assert.equal(failureError('GetInfo', 'handler'), 'BadArgs');
+        assert.equal(failureError('GetSettings', 'handler'), 'Failed');
+        assert.equal(failureError('SetSettings', 'handler'), 'Failed');
     });
     it('reply packing failures are BadArgs for every method', () => {
-        for (const m of ['Pair', 'GetInfo', 'CaptureFocused', 'CaptureWindow', 'PickWindow', 'SetStatus'])
+        for (const m of ['Pair', 'GetInfo', 'CaptureFocused', 'CaptureWindow', 'PickWindow', 'SetStatus', 'GetSettings', 'SetSettings'])
             assert.equal(failureError(m, 'reply'), 'BadArgs');
     });
     it('unknown methods fail closed', () => {
         assert.equal(failureError('Bogus', 'handler'), 'AccessDenied');
+    });
+});
+
+describe('settingsPatch', () => {
+    const cur = {hiddenApps: ['a'], idleThresholdMinutes: 5};
+    const patch = (obj, current = cur) => settingsPatch(current, typeof obj === 'string' ? obj : JSON.stringify(obj));
+
+    it('accepts a hiddenApps-only partial', () => {
+        assert.deepEqual(patch({hiddenApps: ['firefox', 'code']}), {ok: true, hiddenApps: ['firefox', 'code']});
+    });
+    it('accepts a threshold-only partial', () => {
+        assert.deepEqual(patch({idleThresholdMinutes: 10}), {ok: true, idleThresholdMinutes: 10});
+    });
+    it('accepts both, and an empty patch changes nothing', () => {
+        assert.deepEqual(patch({hiddenApps: [], idleThresholdMinutes: 1}), {ok: true, hiddenApps: [], idleThresholdMinutes: 1});
+        assert.deepEqual(patch({}), {ok: true});
+    });
+    it('rejects a non-array hiddenApps', () => {
+        assert.equal(patch({hiddenApps: 'firefox'}).error, 'BadArgs');
+        assert.equal(patch({hiddenApps: null}).error, 'BadArgs');
+        assert.equal(patch({hiddenApps: {0: 'a'}}).error, 'BadArgs');
+    });
+    it('rejects a non-string entry', () => {
+        assert.equal(patch({hiddenApps: ['a', 3]}).error, 'BadArgs');
+        assert.equal(patch({hiddenApps: [null]}).error, 'BadArgs');
+    });
+    it('never stores the own app and drops entries pickCandidate rejects', () => {
+        assert.deepEqual(patch({hiddenApps: ['a', OWN_APP_ID, '', 'b']}), {ok: true, hiddenApps: ['a', 'b']});
+    });
+    it('deduplicates keeping first-seen order', () => {
+        assert.deepEqual(patch({hiddenApps: ['b', 'a', 'b', 'a']}), {ok: true, hiddenApps: ['b', 'a']});
+    });
+    it('bounds the threshold to 1..30', () => {
+        assert.equal(patch({idleThresholdMinutes: 0}).error, 'BadArgs');
+        assert.equal(patch({idleThresholdMinutes: 1}).ok, true);
+        assert.equal(patch({idleThresholdMinutes: 30}).ok, true);
+        assert.equal(patch({idleThresholdMinutes: 31}).error, 'BadArgs');
+        assert.equal(patch({idleThresholdMinutes: -5}).error, 'BadArgs');
+    });
+    it('rejects a non-integer threshold', () => {
+        assert.equal(patch({idleThresholdMinutes: 2.5}).error, 'BadArgs');
+        assert.equal(patch({idleThresholdMinutes: '5'}).error, 'BadArgs');
+        assert.equal(patch({idleThresholdMinutes: null}).error, 'BadArgs');
+    });
+    it('rejects invalid JSON and non-objects', () => {
+        assert.equal(patch('not json').error, 'BadArgs');
+        assert.equal(patch('[1]').error, 'BadArgs');
+        assert.equal(patch('null').error, 'BadArgs');
+    });
+    it('is all or nothing: a bad field rejects the valid one too', () => {
+        assert.equal(patch({hiddenApps: ['a'], idleThresholdMinutes: 99}).ok, false);
+    });
+    it('does not mutate current', () => {
+        const c = {hiddenApps: ['a'], idleThresholdMinutes: 5};
+        patch({hiddenApps: ['b']}, c);
+        assert.deepEqual(c, {hiddenApps: ['a'], idleThresholdMinutes: 5});
+    });
+});
+
+describe('settingsDecision', () => {
+    it('AccessDenied first, then ok', () => {
+        assert.equal(settingsDecision({authorized: false}).error, 'AccessDenied');
+        assert.deepEqual(settingsDecision({authorized: true}), {ok: true});
     });
 });

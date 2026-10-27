@@ -130,6 +130,20 @@ fn starts_with_flags(p: &str) -> bool {
             .all(|c| matches!(c, 'i' | 'm' | 's' | 'u' | 'U' | 'x' | 'R' | '-'))
 }
 
+/// The reason line of a regex error: the crate's message repeats the
+/// pattern and a caret above an `error: ...` line; only that reason is kept
+/// (the last non-empty line, without the `error: ` prefix).
+fn regex_reason(message: &str) -> String {
+    let last = message
+        .lines()
+        .map(str::trim)
+        .rfind(|l| !l.is_empty())
+        .unwrap_or("");
+    last.strip_prefix("error:")
+        .map_or(last, str::trim)
+        .to_owned()
+}
+
 impl Rule {
     pub fn compile(
         pattern: &str,
@@ -154,7 +168,7 @@ impl Rule {
                 let re = RegexBuilder::new(&src)
                     .size_limit(REGEX_SIZE_LIMIT)
                     .build()
-                    .map_err(|e| RuleError::InvalidRegex(e.to_string()))?;
+                    .map_err(|e| RuleError::InvalidRegex(regex_reason(&e.to_string())))?;
                 Matcher::Regex(re)
             }
         };
@@ -265,6 +279,127 @@ pub fn insert_rule(
         )
         .map_err(StoreError::from)?;
     Ok(store.conn().last_insert_rowid())
+}
+
+/// A stored rule as the Privacy view lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleRow {
+    pub id: i64,
+    pub pattern: String,
+    pub kind: RuleKind,
+    pub mode: RuleMode,
+    pub project_id: i64,
+}
+
+/// Every stored rule, ordered by id (the order `resolve_project` breaks
+/// ties in). A row whose kind or mode no longer parses is skipped like in
+/// [`list_rules`].
+pub fn list_rule_rows(store: &Store) -> Result<Vec<RuleRow>, StoreError> {
+    let mut stmt = store
+        .conn()
+        .prepare("SELECT id, pattern, kind, mode, project_id FROM rules ORDER BY id")?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, i64>(4)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (id, pattern, kind, mode, project_id) = row?;
+        match (RuleKind::parse(&kind), RuleMode::parse(&mode)) {
+            (Some(kind), Some(mode)) => out.push(RuleRow {
+                id,
+                pattern,
+                kind,
+                mode,
+                project_id,
+            }),
+            _ => tracing::warn!(rule_id = id, "skipping a rule of unknown kind or mode"),
+        }
+    }
+    Ok(out)
+}
+
+/// Deletes rule `id`; whether it existed.
+pub fn delete_rule(store: &Store, id: i64) -> Result<bool, StoreError> {
+    Ok(store
+        .conn()
+        .execute("DELETE FROM rules WHERE id = ?1", [id])?
+        > 0)
+}
+
+/// The project a new rule points at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleTarget<'a> {
+    Existing(i64),
+    /// A project to create; a name that exists (any case) is that project,
+    /// un-archived if it was archived.
+    New(&'a str),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum AddRuleError {
+    #[error(transparent)]
+    Rule(#[from] RuleError),
+    #[error(transparent)]
+    Project(#[from] crate::projects::ProjectError),
+    #[error("no such project")]
+    UnknownProject,
+}
+
+impl From<StoreError> for AddRuleError {
+    fn from(e: StoreError) -> Self {
+        Self::Rule(RuleError::Store(e))
+    }
+}
+
+impl From<rusqlite::Error> for AddRuleError {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::from(StoreError::from(e))
+    }
+}
+
+/// Validates a rule, resolves its project (creating a new one) and stores
+/// both in one transaction: a refused rule creates no project.
+pub fn add_rule(
+    store: &Store,
+    pattern: &str,
+    kind: RuleKind,
+    mode: RuleMode,
+    target: RuleTarget<'_>,
+) -> Result<RuleRow, AddRuleError> {
+    Rule::compile(pattern, kind, mode)?;
+    let tx = store.conn().unchecked_transaction()?;
+    let project_id = match target {
+        RuleTarget::Existing(id) => {
+            if !crate::projects::all(store)?.iter().any(|p| p.id == id) {
+                return Err(AddRuleError::UnknownProject);
+            }
+            id
+        }
+        RuleTarget::New(name) => match crate::projects::create(store, name) {
+            Ok(id) => id,
+            // An archived project of that name is offered again.
+            Err(crate::projects::ProjectError::Duplicate(id)) => {
+                crate::projects::unarchive(store, id)?;
+                id
+            }
+            Err(e) => return Err(e.into()),
+        },
+    };
+    let id = insert_rule(store, pattern, kind, mode, project_id)?;
+    tx.commit()?;
+    Ok(RuleRow {
+        id,
+        pattern: pattern.to_owned(),
+        kind,
+        mode,
+        project_id,
+    })
 }
 
 /// All stored rules, compiled, ordered by id. Rules that no longer compile are
@@ -406,6 +541,49 @@ mod tests {
     }
 
     #[test]
+    fn invalid_regex_message_is_only_its_error_line() {
+        let e = Rule::compile("(secret-client", RuleKind::Title, RuleMode::Regex).unwrap_err();
+        let RuleError::InvalidRegex(msg) = &e else {
+            panic!("wrong error: {e:?}");
+        };
+        assert_eq!(msg, "unclosed group");
+        let e = Rule::compile(r"(\w{100}){100}", RuleKind::Title, RuleMode::Regex).unwrap_err();
+        let RuleError::InvalidRegex(msg) = &e else {
+            panic!("wrong error: {e:?}");
+        };
+        assert!(!msg.contains('\n') && !msg.contains("\\w"), "{msg}");
+        assert!(!msg.is_empty());
+    }
+
+    #[test]
+    fn a_new_project_naming_an_archived_one_unarchives_it() {
+        let s = Store::open_in_memory().unwrap();
+        let id = crate::projects::create(&s, "Client A").unwrap();
+        s.conn()
+            .execute("UPDATE projects SET archived = 1 WHERE id = ?1", [id])
+            .unwrap();
+        assert!(crate::projects::list(&s).unwrap().is_empty());
+        let row = add_rule(
+            &s,
+            "a",
+            RuleKind::Title,
+            RuleMode::Substring,
+            RuleTarget::New("client a"),
+        )
+        .unwrap();
+        assert_eq!(row.project_id, id);
+        assert_eq!(
+            crate::projects::list(&s)
+                .unwrap()
+                .iter()
+                .map(|p| p.id)
+                .collect::<Vec<_>>(),
+            vec![id],
+            "selectable again"
+        );
+    }
+
+    #[test]
     fn regex_size_limit_rejects_blowup() {
         let e = Rule::compile(r"(\w{100}){100}", RuleKind::Title, RuleMode::Regex).unwrap_err();
         assert!(matches!(e, RuleError::InvalidRegex(_)));
@@ -488,5 +666,131 @@ mod tests {
             insert_rule(&s, "a", RuleKind::App, RuleMode::Substring, 999),
             Err(RuleError::Store(_))
         ));
+    }
+
+    #[test]
+    fn rule_rows_round_trip_and_delete() {
+        let (s, p) = store_with_project();
+        let a = insert_rule(
+            &s,
+            "tracker.example.com",
+            RuleKind::Url,
+            RuleMode::Substring,
+            p,
+        )
+        .unwrap();
+        let b = insert_rule(&s, "Client A *", RuleKind::Title, RuleMode::Glob, p).unwrap();
+        let c = insert_rule(&s, r"^proj-\d+$", RuleKind::App, RuleMode::Regex, p).unwrap();
+        let rows = list_rule_rows(&s).unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                RuleRow {
+                    id: a,
+                    pattern: "tracker.example.com".into(),
+                    kind: RuleKind::Url,
+                    mode: RuleMode::Substring,
+                    project_id: p
+                },
+                RuleRow {
+                    id: b,
+                    pattern: "Client A *".into(),
+                    kind: RuleKind::Title,
+                    mode: RuleMode::Glob,
+                    project_id: p
+                },
+                RuleRow {
+                    id: c,
+                    pattern: r"^proj-\d+$".into(),
+                    kind: RuleKind::App,
+                    mode: RuleMode::Regex,
+                    project_id: p
+                },
+            ]
+        );
+        assert!(delete_rule(&s, b).unwrap());
+        assert!(!delete_rule(&s, b).unwrap(), "already gone");
+        assert_eq!(
+            list_rule_rows(&s)
+                .unwrap()
+                .iter()
+                .map(|r| r.id)
+                .collect::<Vec<_>>(),
+            vec![a, c]
+        );
+        assert_eq!(list_rules(&s).unwrap().len(), 2, "the matcher list follows");
+    }
+
+    #[test]
+    fn add_rule_creates_its_project_in_one_transaction() {
+        let s = Store::open_in_memory().unwrap();
+        let count = |sql: &str| -> i64 { s.conn().query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert!(matches!(
+            add_rule(
+                &s,
+                "(",
+                RuleKind::Title,
+                RuleMode::Regex,
+                RuleTarget::New("Client A")
+            ),
+            Err(AddRuleError::Rule(RuleError::InvalidRegex(_)))
+        ));
+        assert_eq!(
+            count("SELECT count(*) FROM projects"),
+            0,
+            "no project for a refused rule"
+        );
+        let a = add_rule(
+            &s,
+            "a*",
+            RuleKind::App,
+            RuleMode::Glob,
+            RuleTarget::New("Client A"),
+        )
+        .unwrap();
+        let b = add_rule(
+            &s,
+            "b",
+            RuleKind::Url,
+            RuleMode::Substring,
+            RuleTarget::New("client a"),
+        )
+        .unwrap();
+        assert_eq!(
+            a.project_id, b.project_id,
+            "an existing name is that project"
+        );
+        let c = add_rule(
+            &s,
+            "c",
+            RuleKind::Title,
+            RuleMode::Substring,
+            RuleTarget::Existing(a.project_id),
+        )
+        .unwrap();
+        assert_eq!(list_rule_rows(&s).unwrap(), vec![a, b, c]);
+        assert!(matches!(
+            add_rule(
+                &s,
+                "d",
+                RuleKind::Title,
+                RuleMode::Substring,
+                RuleTarget::Existing(999)
+            ),
+            Err(AddRuleError::UnknownProject)
+        ));
+        assert!(matches!(
+            add_rule(
+                &s,
+                "d",
+                RuleKind::Title,
+                RuleMode::Substring,
+                RuleTarget::New(" ")
+            ),
+            Err(AddRuleError::Project(
+                crate::projects::ProjectError::Invalid("Name the project")
+            ))
+        ));
+        assert_eq!(count("SELECT count(*) FROM rules"), 3);
     }
 }

@@ -236,6 +236,7 @@ fn spawn_tasks(core: &Arc<AppCore>, db_dir: PathBuf, app: &tauri::AppHandle) {
     let win: Arc<dyn crate::window::WindowControl> =
         Arc::new(crate::window::TauriWindow(app.clone()));
     core.install_window(win.clone());
+    core.install_clipboard(Arc::new(crate::clipboard::TauriClipboard(app.clone())));
     spawn(crate::tray::run_tray(
         core.clone(),
         core.platform.tray_actions(),

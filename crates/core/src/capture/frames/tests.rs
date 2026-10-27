@@ -641,6 +641,78 @@ async fn discard_purges_every_spilled_frame_now() {
 }
 
 #[tokio::test]
+async fn discard_batch_purges_only_that_batches_spilled_frames() {
+    let sender = FakeSender::new();
+    sender.push(Err(BatchFailure::Failed(LlmError::Timeout)));
+    sender.push(Err(BatchFailure::Permanent(LlmError::Refusal)));
+    let h = harness_with(FrameConfig::default(), sender, Some(key())).await;
+    h.accept(12).await;
+    assert_eq!(states(&h.frames().await), vec!["spilled"; 12]);
+    {
+        let mut guard = h.lock().await;
+        let State { store, frames } = &mut *guard;
+        assert_eq!(frames.discard_batch(store, 1).unwrap(), 6);
+        assert_eq!(frames.discard_batch(store, 1).unwrap(), 0, "idempotent");
+        assert_eq!(frames.discard_batch(store, 99).unwrap(), 0, "unknown batch");
+        assert_eq!(spilled_count(store).unwrap(), 6, "batch 2 keeps its frames");
+    }
+    let mut want = vec![("purged".to_string(), false); 6];
+    want.extend(vec![("spilled".to_string(), true); 6]);
+    assert_eq!(h.frames().await, want);
+}
+
+#[tokio::test]
+async fn discard_batch_leaves_the_frames_of_a_send_in_flight() {
+    let (h, _) = spilled_six(Some(key())).await;
+    {
+        let mut guard = h.lock().await;
+        let State { store, frames } = &mut *guard;
+        // A Retry is sending batch 1 (its frames stay spilled until it lands).
+        store
+            .conn()
+            .execute("UPDATE batches SET state = 'sending' WHERE id = 1", [])
+            .unwrap();
+        assert_eq!(
+            frames.discard_batch(store, 1).unwrap(),
+            0,
+            "nothing discarded"
+        );
+        assert_eq!(spilled_count(store).unwrap(), 6);
+    }
+    assert_eq!(h.frames().await, vec![("spilled".to_string(), true); 6]);
+}
+
+#[tokio::test]
+async fn retry_batch_sends_only_that_batch() {
+    let sender = FakeSender::new();
+    sender.push(Err(BatchFailure::Failed(LlmError::Timeout)));
+    sender.push(Err(BatchFailure::Permanent(LlmError::Refusal)));
+    sender.push(ok("Retried second"));
+    let h = harness_with(FrameConfig::default(), sender.clone(), Some(key())).await;
+    h.accept(12).await;
+    assert_eq!(h.batches().await, vec!["failed", "failed_permanent"]);
+    {
+        let mut guard = h.lock().await;
+        let State { store, frames } = &mut *guard;
+        assert_eq!(frames.retry_batch(store, 99).unwrap(), 0, "unknown batch");
+        assert_eq!(frames.retry_batch(store, 2).unwrap(), 1);
+        assert_eq!(
+            frames.retry_batch(store, 2).unwrap(),
+            0,
+            "already in flight or done"
+        );
+    }
+    run_ready().await;
+    let received = sender.received();
+    assert_eq!(received.len(), 3, "only one batch was sent again");
+    assert_eq!(received[2].0, 2);
+    assert_eq!(h.batches().await, vec!["failed", "done"]);
+    let mut want = vec![("spilled".to_string(), true); 6];
+    want.extend(vec![("uploaded".to_string(), false); 6]);
+    assert_eq!(h.frames().await, want);
+}
+
+#[tokio::test]
 async fn exit_spills_every_frame_held_in_memory() {
     let hold = Arc::new(Semaphore::new(0));
     let h = harness_with(FrameConfig::default(), FakeSender::held(hold), Some(key())).await;
@@ -1857,4 +1929,44 @@ async fn only_a_write_that_grows_storage_ends_the_disk_full_streak() {
     h.accept(6).await;
     run_ready().await;
     assert_eq!(drain_disk_fulls(&h).await, 1);
+}
+
+#[test]
+fn batch_progress_counts_resolved_batches() {
+    let store = Store::open_in_memory().unwrap();
+    assert_eq!(
+        batch_progress(&store, 1).unwrap(),
+        BatchProgress {
+            resolved: 0,
+            total: 0
+        },
+        "no batches yet"
+    );
+    store
+        .conn()
+        .execute_batch(&format!(
+            "INSERT INTO sessions(id, started_at, state) VALUES (1, {T0}, 'summarizing'),
+                                                                (2, {T0}, 'idle');
+             INSERT INTO batches(session_id, state, opened_at) VALUES
+               (1, 'done', {T0}), (1, 'done', {T0}), (1, 'failed', {T0}),
+               (1, 'failed_permanent', {T0}), (1, 'sending', {T0}), (1, 'sending', {T0}),
+               (1, 'open', {T0}),
+               (2, 'done', {T0}), (2, 'sending', {T0});"
+        ))
+        .unwrap();
+    assert_eq!(
+        batch_progress(&store, 1).unwrap(),
+        BatchProgress {
+            resolved: 4,
+            total: 7
+        }
+    );
+    assert_eq!(
+        batch_progress(&store, 2).unwrap(),
+        BatchProgress {
+            resolved: 1,
+            total: 2
+        },
+        "per session"
+    );
 }

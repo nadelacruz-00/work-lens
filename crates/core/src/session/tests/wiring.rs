@@ -152,6 +152,32 @@ async fn a_browser_event_resolves_the_wait_and_the_row_keeps_the_focus_ts() {
 }
 
 #[tokio::test]
+async fn capture_period_set_before_start_applies_to_that_start() {
+    let h = harness();
+    h.session.set_capture_period_ms(120_000).await;
+    h.session.start().await.unwrap();
+    h.focus(win("code", "main.rs", 1, T0)).await;
+    h.advance(1_500).await;
+    assert_eq!(h.capturer.calls(), 1, "settle capture");
+    h.advance(90 * SEC).await;
+    assert_eq!(h.capturer.calls(), 1, "not at the 60 s default");
+    h.advance(31 * SEC).await;
+    assert_eq!(h.capturer.calls(), 2, "periodic at 120 s");
+}
+
+#[tokio::test]
+async fn capture_period_set_while_recording_waits_for_the_next_start() {
+    let h = harness();
+    h.session.start().await.unwrap();
+    h.focus(win("code", "main.rs", 1, T0)).await;
+    h.session.set_capture_period_ms(300_000).await;
+    h.advance(1_500).await;
+    assert_eq!(h.capturer.calls(), 1);
+    h.advance(61 * SEC).await;
+    assert_eq!(h.capturer.calls(), 2, "the running recording keeps 60 s");
+}
+
+#[tokio::test]
 async fn a_blur_before_the_first_capture_hides_the_row_and_cancels_the_settle() {
     let h = recording().await;
     let id = allowed_firefox(&h).await;

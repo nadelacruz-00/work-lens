@@ -23,8 +23,8 @@ use tokio::task::JoinHandle;
 use worklens_core::BoxFuture;
 use worklens_core::secret::Secret;
 use worklens_platform::{
-    BoxStream, Capabilities, CaptureError, CaptureRequest, CapturedFrame, Keystore, Platform,
-    PlatformEvent, TrayAction, TrayState,
+    BoxStream, Capabilities, CaptureError, CaptureRequest, CapturedFrame, ExtensionSettings,
+    ExtensionSettingsPatch, Keystore, Platform, PlatformEvent, TrayAction, TrayState,
 };
 use zbus::names::OwnedUniqueName;
 use zbus::{Connection, MatchRule, MessageStream, message::Message};
@@ -1063,6 +1063,54 @@ impl Platform for GnomePlatform {
         })
     }
 
+    fn extension_settings(&self) -> BoxFuture<'_, Result<ExtensionSettings, CaptureError>> {
+        Box::pin(async move {
+            let shared = &self.shared;
+            let json = shared
+                .authorized(true, |s| async move {
+                    let args: wire::GetSettingsArgs<'_> = (s.token.expose().as_str(),);
+                    shared
+                        .call::<wire::GetSettingsReply>(&s.owner, method::GET_SETTINGS, &args)
+                        .await
+                })
+                .await?;
+            protocol::parse_settings(&json)
+                .ok_or_else(|| CaptureError::Backend("extension returned unusable settings".into()))
+        })
+    }
+
+    fn set_extension_settings<'a>(
+        &'a self,
+        patch: &'a ExtensionSettingsPatch,
+    ) -> BoxFuture<'a, Result<(), CaptureError>> {
+        Box::pin(async move {
+            let shared = &self.shared;
+            // A patch that sets nothing changes nothing: once the link is
+            // usable (a too-old extension still errors), no `SetSettings`.
+            let empty = patch.hidden_apps.is_none() && patch.idle_threshold_minutes.is_none();
+            let json = protocol::settings_patch_json(patch);
+            let json = json.as_str();
+            let ok = shared
+                .authorized(true, |s| async move {
+                    if empty {
+                        return Ok(true);
+                    }
+                    let args: wire::SetSettingsArgs<'_> = (s.token.expose().as_str(), json);
+                    shared
+                        .call::<wire::SetSettingsReply>(&s.owner, method::SET_SETTINGS, &args)
+                        .await
+                })
+                .await?;
+            if ok {
+                Ok(())
+            } else {
+                Err(CaptureError::Backend(
+                    "extension refused the settings".into(),
+                ))
+            }
+        })
+    }
+
     fn keystore(&self) -> &dyn Keystore {
         &self.keystore
     }
@@ -1335,7 +1383,7 @@ mod tests {
         let repaired = p.shared.repair().await;
         assert_eq!(
             repaired.err(),
-            Some(CaptureError::ExtensionTooOld { need: 1, found: 0 })
+            Some(CaptureError::ExtensionTooOld { need: 2, found: 0 })
         );
         assert_eq!(fake.count("GetInfo"), 2);
         assert_eq!(fake.count("Pair"), 0);

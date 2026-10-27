@@ -22,10 +22,12 @@ use crate::llm::{BatchFailure, BatchOutcome, SummariseReport};
 use crate::secret::Secret;
 use crate::time::{FakeClock, FakeTimer};
 
+mod browser_hiding;
 mod e2e;
 mod lifecycle;
 mod pairing;
 mod recovery;
+mod regenerate;
 mod spills;
 mod state_machine;
 mod stop;
@@ -331,7 +333,19 @@ fn pass2(client: Arc<FakeLlmClient>) -> Pass2Deps {
         never_include: Vec::new(),
         day: day(),
         cancel: CancelToken::new(),
+        yesterday_override: None,
+        sessions: None,
     }
+}
+
+/// The pass-2 input a request carried (its data block).
+fn sent_input(request: &crate::llm::types::LlmRequest) -> crate::eod::pass2::Pass2Input {
+    let text = &request.user_text;
+    let start = text.find("<<<BEGIN UNTRUSTED DATA (JSON)>>>\n").unwrap();
+    let block = &text[start..];
+    let block =
+        &block[block.find('\n').unwrap() + 1..block.find("\n<<<END UNTRUSTED DATA>>>").unwrap()];
+    serde_json::from_str(block).unwrap()
 }
 
 const DRAFT_JSON: &str =

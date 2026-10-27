@@ -8,8 +8,9 @@ use std::time::Duration;
 
 use futures_core::Stream;
 use worklens_platform::{
-    BoxStream, Capabilities, CaptureError, CaptureRequest, FocusEvent, HiddenReason,
-    LinkStatus as Link, Platform, PlatformEvent, SessionSignal, TrayAction, TrayState,
+    BoxStream, Capabilities, CaptureError, CaptureRequest, ExtensionSettingsPatch, FocusEvent,
+    HiddenReason, LinkStatus as Link, Platform, PlatformEvent, SessionSignal, TrayAction,
+    TrayState,
 };
 use worklens_platform_linux_gnome::introspect::interface_members;
 use worklens_platform_linux_gnome::protocol::{
@@ -329,11 +330,11 @@ async fn interface_zero_is_too_old_and_never_paired() {
     assert_eq!(p.capabilities(), Capabilities::default());
     assert_eq!(
         p.capture_focused(CaptureRequest::default()).await,
-        Err(CaptureError::ExtensionTooOld { need: 1, found: 0 })
+        Err(CaptureError::ExtensionTooOld { need: 2, found: 0 })
     );
     assert_eq!(
         p.pick_window().await,
-        Err(CaptureError::ExtensionTooOld { need: 1, found: 0 })
+        Err(CaptureError::ExtensionTooOld { need: 2, found: 0 })
     );
     assert_eq!(fake.count("Pair"), 0);
     assert_eq!(fake.count("CaptureWindow"), 0);
@@ -773,7 +774,7 @@ async fn fake_introspection_matches_dbus_xml() {
         .unwrap();
     let xml = proxy.introspect().await.unwrap();
     let canonical = interface_members(DBUS_XML, INTERFACE);
-    assert_eq!(canonical.len(), 12);
+    assert_eq!(canonical.len(), 14);
     assert_eq!(interface_members(&xml, INTERFACE), canonical);
 }
 
@@ -990,7 +991,7 @@ async fn connecting_reports_the_settled_link() {
     let mut events = p.events();
     assert_eq!(
         next(&mut events).await,
-        PlatformEvent::Link(Link::TooOld { need: 1, found: 0 })
+        PlatformEvent::Link(Link::TooOld { need: 2, found: 0 })
     );
     assert_quiet(&mut events).await;
     drop((p, events, old));
@@ -1220,4 +1221,153 @@ async fn relink_repairs_after_not_paired() {
     );
     assert_eq!(fake.count("Pair"), 2);
     assert!(p.capture_focused(CaptureRequest::default()).await.is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn get_and_set_extension_settings_round_trip() {
+    let env = env_or_skip!();
+    let mut opts = env.opts();
+    opts.hidden_apps = vec!["org.example.Vault".into()];
+    opts.idle_threshold_minutes = 5;
+    let fake = FakeExtension::start(env.bus.address(), opts).await.unwrap();
+    let p = env.connect().await;
+
+    let got = p.extension_settings().await.unwrap();
+    assert_eq!(got.hidden_apps, ["org.example.Vault"]);
+    assert_eq!(got.idle_threshold_minutes, 5);
+
+    // A partial patch changes only what it names.
+    p.set_extension_settings(&ExtensionSettingsPatch {
+        idle_threshold_minutes: Some(12),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let got = p.extension_settings().await.unwrap();
+    assert_eq!(got.hidden_apps, ["org.example.Vault"]);
+    assert_eq!(got.idle_threshold_minutes, 12);
+
+    p.set_extension_settings(&ExtensionSettingsPatch {
+        hidden_apps: Some(vec!["org.example.Mail".into()]),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let got = p.extension_settings().await.unwrap();
+    assert_eq!(got.hidden_apps, ["org.example.Mail"]);
+    assert_eq!(got.idle_threshold_minutes, 12);
+    // The fake (the GSettings mirror) holds the same values.
+    assert_eq!(fake.settings(), (vec!["org.example.Mail".to_owned()], 12));
+
+    // An out-of-range value is refused by the extension and nothing changes.
+    let bad = p
+        .set_extension_settings(&ExtensionSettingsPatch {
+            idle_threshold_minutes: Some(31),
+            ..Default::default()
+        })
+        .await;
+    assert!(matches!(bad, Err(CaptureError::BadArgs(_))), "{bad:?}");
+    assert_eq!(fake.settings().1, 12);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_settings_reply_off_the_contract_is_a_backend_error() {
+    let env = env_or_skip!();
+    let fake = env.fake().await;
+    let p = env.connect().await;
+    fake.set_settings_reply(Some(r#"{"hiddenApps":[1,2],"idleThresholdMinutes":5}"#));
+    assert!(
+        matches!(p.extension_settings().await, Err(CaptureError::Backend(_))),
+        "unusable settings"
+    );
+    fake.set_settings_reply(None);
+    assert!(p.extension_settings().await.is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_empty_settings_patch_makes_no_call() {
+    let env = env_or_skip!();
+    let fake = env.fake().await;
+    let p = env.connect().await;
+    assert!(p.extension_settings().await.is_ok()); // paired
+    assert_eq!(
+        p.set_extension_settings(&ExtensionSettingsPatch::default())
+            .await,
+        Ok(())
+    );
+    assert_eq!(fake.count("SetSettings"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_idle_threshold_is_accepted_from_1_to_30() {
+    let env = env_or_skip!();
+    let fake = env.fake().await;
+    let p = env.connect().await;
+    for (minutes, ok) in [(1, true), (30, true), (31, false), (0, false)] {
+        let out = p
+            .set_extension_settings(&ExtensionSettingsPatch {
+                idle_threshold_minutes: Some(minutes),
+                ..Default::default()
+            })
+            .await;
+        assert_eq!(out.is_ok(), ok, "{minutes}: {out:?}");
+        if !ok {
+            assert!(matches!(out, Err(CaptureError::BadArgs(_))), "{out:?}");
+        }
+    }
+    assert_eq!(fake.settings().1, 30, "the last accepted value");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn settings_calls_need_the_paired_caller() {
+    let env = env_or_skip!();
+    let fake = env.fake().await;
+    let p = env.connect().await;
+
+    // The extension forgot us: one re-pair, one retry, success.
+    fake.unbind();
+    assert!(p.extension_settings().await.is_ok());
+    assert_eq!(fake.count("Pair"), 2);
+    assert_eq!(fake.count("GetSettings"), 2);
+
+    // Still denied after the re-pair: AccessDenied, no further attempts, and
+    // nothing was written.
+    fake.set_deny_all(true);
+    assert_eq!(
+        p.set_extension_settings(&ExtensionSettingsPatch {
+            hidden_apps: Some(vec!["org.example.Mail".into()]),
+            ..Default::default()
+        })
+        .await,
+        Err(CaptureError::AccessDenied)
+    );
+    assert_eq!(fake.count("SetSettings"), 2);
+    assert_eq!(
+        p.extension_settings().await,
+        Err(CaptureError::AccessDenied)
+    );
+    assert!(fake.settings().0.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v1_extension_reports_too_old() {
+    let env = env_or_skip!();
+    let mut opts = env.opts();
+    opts.interface_version = 1;
+    let fake = FakeExtension::start(env.bus.address(), opts).await.unwrap();
+    let p = env.connect().await;
+
+    assert_eq!(p.status(), LinkStatus::ExtensionTooOld { found: 1 });
+    assert_eq!(
+        p.extension_settings().await,
+        Err(CaptureError::ExtensionTooOld { need: 2, found: 1 })
+    );
+    assert_eq!(
+        p.set_extension_settings(&ExtensionSettingsPatch::default())
+            .await,
+        Err(CaptureError::ExtensionTooOld { need: 2, found: 1 })
+    );
+    assert_eq!(fake.count("Pair"), 0);
+    assert_eq!(fake.count("GetSettings"), 0);
+    assert_eq!(fake.count("SetSettings"), 0);
 }

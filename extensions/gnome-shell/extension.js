@@ -8,7 +8,7 @@ import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 import {PairingState, pairFilePath, normalizePairFile} from './lib/pairing.js';
 import {
-    capturePlan, captureReply, statusDecision, pickDecision, addHiddenApp, DEFAULT_STATUS, CAPTURE_FAILED,
+    capturePlan, captureReply, statusDecision, pickDecision, addHiddenApp, settingsDecision, settingsPatch, DEFAULT_STATUS, CAPTURE_FAILED,
 } from './lib/policy.js';
 import {
     focusPayload, shouldEmitFocus, idleTransition, idleThresholdMs, infoJson, lockState, lockTransition,
@@ -57,6 +57,8 @@ export default class WorkLensExtension extends Extension {
                 this._captureWindow(sender, token, windowId, cursor, scale, quality),
             pickWindow: (sender, token) => this._pickWindow(sender, token),
             setStatus: (sender, token, state, label) => this._setStatus(sender, token, state, label),
+            getSettings: (sender, token) => this._getSettings(sender, token),
+            setSettings: (sender, token, json) => this._setSettings(sender, token, json),
             nameVanished: name => this._nameVanished(name),
         });
         this._service.start();
@@ -202,6 +204,39 @@ export default class WorkLensExtension extends Extension {
         if (decision.ok)
             this._indicator?.setStatus(state, label);
         return decision;
+    }
+
+    _currentSettings() {
+        return {
+            hiddenApps: this._settings.get_strv('hidden-apps'),
+            idleThresholdMinutes: this._settings.get_uint('idle-threshold-minutes'),
+        };
+    }
+
+    _getSettings(sender, token) {
+        const decision = settingsDecision({authorized: this._authorized('GetSettings', sender, token)});
+        if (!decision.ok)
+            return decision;
+        return {ok: true, value: JSON.stringify(this._currentSettings())};
+    }
+
+    /**
+     * Writes to GSettings; the `changed::` handlers connected in enable()
+     * re-evaluate hidden-ness and re-arm the idle watch, so a change is live
+     * at once, with no restart.
+     */
+    _setSettings(sender, token, json) {
+        const decision = settingsDecision({authorized: this._authorized('SetSettings', sender, token)});
+        if (!decision.ok)
+            return decision;
+        const patch = settingsPatch(this._currentSettings(), json);
+        if (!patch.ok)
+            return patch;
+        if (patch.hiddenApps !== undefined)
+            this._settings.set_strv('hidden-apps', patch.hiddenApps);
+        if (patch.idleThresholdMinutes !== undefined)
+            this._settings.set_uint('idle-threshold-minutes', patch.idleThresholdMinutes);
+        return {ok: true, value: true};
     }
 
     _nameVanished(name) {

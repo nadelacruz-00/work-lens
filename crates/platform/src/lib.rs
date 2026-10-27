@@ -14,8 +14,9 @@ pub mod types;
 pub use keystore::MemoryKeystore;
 pub use keystore::{Keystore, KeystoreError, SecretItem, UnavailableKeystore, ensure_frame_key};
 pub use types::{
-    BoxStream, CaptureError, CaptureRequest, CapturedFrame, FocusEvent, HiddenReason, LinkStatus,
-    PlatformEvent, SessionSignal, TrayAction, TrayState,
+    BoxStream, CaptureError, CaptureRequest, CapturedFrame, ExtensionSettings,
+    ExtensionSettingsPatch, FocusEvent, HiddenReason, LinkStatus, PlatformEvent, SessionSignal,
+    TrayAction, TrayState,
 };
 use worklens_core::BoxFuture;
 
@@ -67,5 +68,18 @@ pub trait Platform: Send + Sync {
     /// backend without a helper does nothing.
     fn relink(&self) -> BoxFuture<'_, ()> {
         Box::pin(async {})
+    }
+    /// The extension's settings (hidden apps, idle threshold). A backend
+    /// without an extension answers `Backend("unsupported")`.
+    fn extension_settings(&self) -> BoxFuture<'_, Result<ExtensionSettings, CaptureError>> {
+        Box::pin(async { Err(CaptureError::Backend("unsupported".into())) })
+    }
+    /// Applies a partial update to the extension's settings; it takes effect
+    /// at once, with no restart.
+    fn set_extension_settings<'a>(
+        &'a self,
+        _patch: &'a ExtensionSettingsPatch,
+    ) -> BoxFuture<'a, Result<(), CaptureError>> {
+        Box::pin(async { Err(CaptureError::Backend("unsupported".into())) })
     }
 }

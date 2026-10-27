@@ -4,8 +4,8 @@ use tokio::sync::watch;
 
 use crate::capture::envelope::FrameKey;
 use crate::capture::frames::{FrameStore, RetryScope, STOP_CEILING_MS};
-use crate::eod::drafts::{StoredDraft, insert_draft, reference_text, yesterday_ref};
-use crate::eod::pass2::{build_input, run_pass2};
+use crate::eod::drafts::{StoredDraft, insert_draft, resolve_yesterday_ref};
+use crate::eod::pass2::{build_input_for, run_pass2_into};
 use crate::llm::record_calls;
 
 use super::{
@@ -82,9 +82,10 @@ impl Session {
     ///
     /// Cancel-safe. [`Pass2Deps::cancel`] stops it at any await: the
     /// uploads still running are failed and spilled, pass 2 is skipped (or
-    /// its result dropped, and its calls not recorded), the draft is
-    /// untouched and it returns [`SummaryOutcome::Cancelled`]. Dropping or
-    /// aborting the future does the same, without a result.
+    /// its result dropped; the attempts that reached the model are still
+    /// recorded, with no draft id), the draft is untouched and it returns
+    /// [`SummaryOutcome::Cancelled`]. Dropping or aborting the future does
+    /// the same, without a result and without recording pass-2 calls.
     pub async fn stop_and_summarize(
         &self,
         deps: Pass2Deps,
@@ -118,8 +119,8 @@ impl Session {
         result
     }
 
-    /// Everything after the first lock: drain uploads (4c), build the day
-    /// and run pass 2 without the lock, then store the outcome (R8).
+    /// Everything after the first lock: drain uploads (4c), then
+    /// [`Self::draft_day`].
     async fn summarize(&self, deps: &Pass2Deps) -> Result<SummaryOutcome, SessionError> {
         // Spec F4: wait for the uploads in flight (the queue stays open),
         // retry the spills once (including any upload that just failed),
@@ -159,22 +160,63 @@ impl Session {
                 "uploads still running at the Stop ceiling were spilled"
             );
         }
-        let (input, yesterday) = {
+        self.draft_day(deps, None).await
+    }
+
+    /// Pass 2 on `deps.day` and the draft it writes: Stop's last step and
+    /// [`Session::regenerate`]. `check`, when given, is checked under the
+    /// first lock, and the result is then only written while that check's
+    /// world still holds: the session is in the same phase with the same
+    /// last recording (a Regenerate overtaken by Start, or by a whole
+    /// recording and its Stop, would otherwise insert a stale draft after
+    /// Stop's and become the latest). The input is built under a short
+    /// lock (Yesterday's Ref by [`resolve_yesterday_ref`], the Merge Day
+    /// sessions), pass 2 runs without it, and the outcome is stored under a
+    /// second lock (R8): a draft row with its calls, the calls alone when
+    /// pass 2 failed, nothing when the day has nothing recorded.
+    ///
+    /// [`Pass2Deps::cancel`] ends it at any await with
+    /// [`SummaryOutcome::Cancelled`] and no draft row; so does a stale
+    /// result. Either way the attempts that reached the model are recorded
+    /// with no draft id, so the spending cap never under-counts.
+    pub(super) async fn draft_day(
+        &self,
+        deps: &Pass2Deps,
+        check: Option<Command>,
+    ) -> Result<SummaryOutcome, SessionError> {
+        let cancel = &deps.cancel;
+        let (input, yesterday, checked) = {
             let st = self.shared.lock().await;
+            let checked = match check {
+                Some(command) => {
+                    st.check(command)?;
+                    Some((st.phase, st.session_id))
+                }
+                None => None,
+            };
+            if cancel.is_cancelled() {
+                return Ok(pass2_cancelled(deps));
+            }
             let store = &st.storage.store;
-            let yesterday = yesterday_ref(store, deps.day.day)?.map(|d| reference_text(&d.draft));
-            let input = build_input(
+            let yesterday =
+                resolve_yesterday_ref(store, deps.day.day, deps.yesterday_override.as_deref())?
+                    .map(|(text, _)| text);
+            let input = build_input_for(
                 store,
                 &deps.day,
+                deps.sessions.as_deref(),
                 deps.never_include.clone(),
                 yesterday.clone(),
             )?;
-            (input, yesterday)
+            (input, yesterday, checked)
         };
-        let pass2 = tokio::select! {
+        // The records live here, not in the pass-2 future, so a cancel that
+        // drops the future keeps the attempts already made.
+        let mut calls = Vec::new();
+        let result = tokio::select! {
             biased;
-            () = cancel.cancelled() => return Ok(cancelled(0)),
-            pass2 = run_pass2(
+            () = cancel.cancelled() => None,
+            result = run_pass2_into(
                 deps.client.as_ref(),
                 self.deps.clock.as_ref(),
                 self.deps.sleeper.as_ref(),
@@ -182,13 +224,29 @@ impl Session {
                 &input,
                 &deps.model,
                 &deps.fallback_models,
-            ) => pass2,
+                &mut calls,
+            ) => Some(result),
         };
         let st = self.shared.lock().await;
         let store = &st.storage.store;
-        match pass2.result {
+        let Some(result) = result.filter(|_| !cancel.is_cancelled()) else {
+            record_calls(store, &calls)?;
+            return Ok(pass2_cancelled(deps));
+        };
+        if let Some((phase, session_id)) = checked
+            && (st.phase != phase || st.session_id != session_id)
+        {
+            record_calls(store, &calls)?;
+            tracing::info!(
+                day = %deps.day.day,
+                phase = st.phase.as_str(),
+                "pass 2 result stale (a recording started meanwhile); no draft written"
+            );
+            return Ok(SummaryOutcome::Cancelled);
+        }
+        match result {
             Ok(None) => {
-                record_calls(store, &pass2.calls)?;
+                record_calls(store, &calls)?;
                 tracing::info!(day = %deps.day.day, "nothing recorded today; pass 2 not called");
                 Ok(SummaryOutcome::NothingRecorded)
             }
@@ -202,11 +260,7 @@ impl Session {
                     yesterday.as_deref(),
                     now,
                 )?;
-                let calls: Vec<_> = pass2
-                    .calls
-                    .into_iter()
-                    .map(|c| c.with_draft_id(id))
-                    .collect();
+                let calls: Vec<_> = calls.into_iter().map(|c| c.with_draft_id(id)).collect();
                 record_calls(store, &calls)?;
                 tracing::info!(day = %deps.day.day, draft_id = id, "end-of-day draft written");
                 Ok(SummaryOutcome::Drafted(StoredDraft {
@@ -222,12 +276,19 @@ impl Session {
             Err(error) => {
                 // The previous draft (if any) stays; events and tasks are
                 // untouched.
-                record_calls(store, &pass2.calls)?;
+                record_calls(store, &calls)?;
                 tracing::warn!(day = %deps.day.day, error = %error, "pass 2 failed; draft unchanged");
                 Ok(SummaryOutcome::Failed(error))
             }
         }
     }
+}
+
+/// Pass 2 cancelled (its result, if any, dropped; the attempts made are
+/// recorded by the caller), logged.
+fn pass2_cancelled(deps: &Pass2Deps) -> SummaryOutcome {
+    tracing::info!(day = %deps.day.day, "pass 2 cancelled; draft unchanged");
+    SummaryOutcome::Cancelled
 }
 
 /// The cancelled outcome, logged.

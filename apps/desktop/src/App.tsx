@@ -6,6 +6,7 @@ import { subscribe } from "./ipc/bridge";
 import { quitApp } from "./ipc/commands";
 import { Shell } from "./layout/Shell";
 import { NavProvider, isSettingsAnchor, useNav } from "./layout/nav";
+import { EvidenceLine } from "./live/EvidenceLine";
 import { NoticeHost, useCommand, useModal } from "./notices/NoticeHost";
 
 // NavProvider sits outside NoticeHost so the status bar's actions can navigate.
@@ -23,10 +24,10 @@ function Frame() {
     <>
       <NoticeHost
         onOpenSettings={(target) => nav.openSettings(isSettingsAnchor(target) ? target : undefined)}
-        onGoCosts={() => nav.go("costs")}
+        onGoCosts={() => nav.go("costs", "costs-cap")}
       >
         <CloseRequested />
-        <Shell header={<Header />} />
+        <Shell header={<Header evidenceSlot={<EvidenceLine />} />} />
       </NoticeHost>
       <WindowEdges />
     </>

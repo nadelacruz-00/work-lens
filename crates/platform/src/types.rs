@@ -167,6 +167,24 @@ pub struct CapturedFrame {
     pub window_id: Option<u64>,
 }
 
+/// The extension's own settings (its GSettings), the single source of truth
+/// for hidden apps and the idle threshold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtensionSettings {
+    /// `wm_class` values that are never captured. The own app is always
+    /// hidden and never listed.
+    pub hidden_apps: Vec<String>,
+    /// Minutes without input before the session counts as idle (1..=30).
+    pub idle_threshold_minutes: u32,
+}
+
+/// A partial update of [`ExtensionSettings`]; `None` leaves a field as it is.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ExtensionSettingsPatch {
+    pub hidden_apps: Option<Vec<String>>,
+    pub idle_threshold_minutes: Option<u32>,
+}
+
 /// What the tray should show.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayState {

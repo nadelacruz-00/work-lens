@@ -20,7 +20,7 @@ pub async fn get_status(core: &AppCore) -> Result<SessionView, CommandError> {
 /// Once the app is quitting, Start, Pause, Resume and Stop are refused: a
 /// session opened (or a Stop begun) during the exit's shutdown would be left
 /// open.
-fn refuse_while_quitting(core: &AppCore) -> Result<(), CommandError> {
+pub(crate) fn refuse_while_quitting(core: &AppCore) -> Result<(), CommandError> {
     if core.is_quitting() {
         tracing::info!("session command refused: quitting");
         return Err(CommandError::new("invalid_transition"));
@@ -28,17 +28,24 @@ fn refuse_while_quitting(core: &AppCore) -> Result<(), CommandError> {
     Ok(())
 }
 
-/// Refused with `degraded` while the platform has no focus events.
+/// Refused with `degraded` while the platform has no focus events. A
+/// running Regenerate is cancelled first (core also drops a result that
+/// finishes after the phase changed).
 pub async fn start_session(core: &AppCore) -> Result<SessionView, CommandError> {
     refuse_while_quitting(core)?;
     if !core.platform.capabilities().focus {
         return Err(CommandError::new("degraded"));
+    }
+    if core.cancel_regenerate().is_some() {
+        tracing::info!("start: regenerate cancelled");
     }
     // In flight until the cache below is refreshed: a close meanwhile
     // hides instead of quitting (window::on_close_requested).
     let _in_flight = core.begin_start();
     let at = core.clock.now_ms();
     core.session.start().await?;
+    // A fallback armed for a batch of an earlier recording ends with it.
+    core.sender.clear_fallback();
     core.notices.clear(Condition::CaptureCap);
     core.note_started(at);
     core.request_resync();
@@ -64,8 +71,10 @@ pub async fn resume_session(core: &AppCore) -> Result<SessionView, CommandError>
     Ok(core.refresh_status().await)
 }
 
-/// The `SummaryEvent` of a Stop's outcome.
-fn summary_event(
+/// The `SummaryEvent` of a Stop's (`source` "stop") or a Regenerate's
+/// ("regenerate") outcome.
+pub(crate) fn summary_event(
+    source: &'static str,
     outcome: &Result<SummaryOutcome, worklens_core::session::SessionError>,
 ) -> SummaryEvent {
     let (outcome, draft_id, error) = match outcome {
@@ -76,7 +85,7 @@ fn summary_event(
         Err(_) => ("failed", None, None),
     };
     SummaryEvent {
-        source: "stop",
+        source,
         outcome,
         draft_id,
         error,
@@ -112,9 +121,10 @@ pub async fn stop_and_summarize(core: &Arc<AppCore>) -> Result<SessionView, Comm
             core.session_error("stop", e).await;
         }
         crate::notices::map::on_stop_outcome(&core, &outcome).await;
-        let event = summary_event(&outcome);
+        let event = summary_event("stop", &outcome);
         tracing::info!(outcome = event.outcome, error = ?event.error, "stop finished");
         core.ui.emit(UiEvent::Summary(event));
+        crate::pumps::cap_check(&core).await;
         core.refresh_status().await;
     });
     Ok(view)
@@ -178,6 +188,14 @@ mod tests {
         assert_eq!(err.code, "degraded");
         assert_eq!(get_status(&t.core).await.expect("status").phase, "idle");
         assert_eq!(t.host.resyncs(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_new_session_disarms_a_batch_fallback() {
+        let t = TestCore::build();
+        t.core.sender.use_fallback_for(7);
+        start_session(&t.core).await.expect("start");
+        assert!(!t.core.sender.fallback_armed());
     }
 
     #[tokio::test]

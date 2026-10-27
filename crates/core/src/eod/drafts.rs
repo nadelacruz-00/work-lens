@@ -1,4 +1,5 @@
-//! Draft store: insert, latest, finalize, unfinalize, Yesterday's Ref.
+//! Draft store: insert, edit, latest, finalize, unfinalize, Yesterday's Ref
+//! and its per-day override.
 
 use chrono::NaiveDate;
 
@@ -86,6 +87,15 @@ pub fn latest_draft(store: &Store, day: NaiveDate) -> Result<Option<StoredDraft>
     )
 }
 
+/// The draft row `draft_id`, if any.
+pub fn draft_by_id(store: &Store, draft_id: i64) -> Result<Option<StoredDraft>, StoreError> {
+    query_one(
+        store,
+        &format!("SELECT {COLS} FROM eod_drafts WHERE id = ?1"),
+        [draft_id],
+    )
+}
+
 /// Mark `draft_id` finalized at `at_ms` and clear `finalized_at` on every other
 /// row of the same day, atomically. Returns `Ok(false)` when the id is unknown.
 pub fn finalize(store: &Store, draft_id: i64, at_ms: Millis) -> Result<bool, StoreError> {
@@ -114,6 +124,23 @@ pub fn finalize(store: &Store, draft_id: i64, at_ms: Millis) -> Result<bool, Sto
     Ok(true)
 }
 
+/// Test support: sets `finalized_at` of `draft_id` without clearing the
+/// other rows of its day, so a day can hold two finalized rows (as an
+/// import or an older build could leave it). Returns `Ok(false)` for an
+/// unknown id.
+#[cfg(any(test, feature = "test-util"))]
+pub fn set_finalized_at_unchecked(
+    store: &Store,
+    draft_id: i64,
+    at_ms: Millis,
+) -> Result<bool, StoreError> {
+    let n = store.conn().execute(
+        "UPDATE eod_drafts SET finalized_at = ?1 WHERE id = ?2",
+        rusqlite::params![at_ms, draft_id],
+    )?;
+    Ok(n > 0)
+}
+
 /// Clear `finalized_at` on every row of `day`; returns the number of rows that
 /// were finalized (0 for an empty day).
 pub fn unfinalize(store: &Store, day: NaiveDate) -> Result<usize, StoreError> {
@@ -140,6 +167,97 @@ pub fn yesterday_ref(
         ),
         [day_text(before_day)],
     )
+}
+
+/// Replaces the content of `draft_id` (the user's edit in Report Studio).
+/// Every other column, `finalized_at` included, is kept. Returns
+/// `Ok(false)` when the id is unknown.
+pub fn update_content(store: &Store, draft_id: i64, draft: &EodDraft) -> Result<bool, StoreError> {
+    let content = serde_json::to_string(draft)
+        .map_err(|e| StoreError::Corrupt(format!("draft serialise: {e}")))?;
+    let n = store.conn().execute(
+        "UPDATE eod_drafts SET content = ?1 WHERE id = ?2",
+        rusqlite::params![content, draft_id],
+    )?;
+    Ok(n > 0)
+}
+
+/// Where the Yesterday's Ref of a day comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefSource {
+    /// The user's edit, stored for that day.
+    Override,
+    /// [`reference_text`] of the finalized draft [`yesterday_ref`] found.
+    Finalized {
+        draft_id: i64,
+        finalized_at_ms: Millis,
+    },
+}
+
+/// The settings key of `day`'s Yesterday's Ref override.
+fn override_key(day: NaiveDate) -> String {
+    format!("yesterday_ref_override/{}", day_text(day))
+}
+
+/// The Yesterday's Ref override stored for `day`, if any (a blank stored
+/// value reads as none).
+pub fn yesterday_override(store: &Store, day: NaiveDate) -> Result<Option<String>, StoreError> {
+    Ok(crate::settings::get_text(store, &override_key(day))?.filter(|t| !is_blank(t)))
+}
+
+/// Blank (whitespace-only) override text means "no override".
+fn is_blank(text: &str) -> bool {
+    text.trim().is_empty()
+}
+
+/// Stores `text` as `day`'s Yesterday's Ref override (spec: "edit stored as
+/// override for that day"). Blank (whitespace-only) text clears it.
+pub fn set_yesterday_override(store: &Store, day: NaiveDate, text: &str) -> Result<(), StoreError> {
+    if is_blank(text) {
+        clear_yesterday_override(store, day)?;
+        return Ok(());
+    }
+    crate::settings::set_text(store, &override_key(day), text)
+}
+
+/// "Reset to finalized": drops `day`'s override; whether one was stored.
+pub fn clear_yesterday_override(store: &Store, day: NaiveDate) -> Result<bool, StoreError> {
+    crate::settings::delete(store, &override_key(day))
+}
+
+/// The Yesterday's Ref pass 2 uses for `day`: the override stored for `day`
+/// when set, else [`reference_text`] of [`yesterday_ref`]`(day)`; `None`
+/// when neither exists.
+pub fn effective_yesterday_ref(
+    store: &Store,
+    day: NaiveDate,
+) -> Result<Option<(String, RefSource)>, StoreError> {
+    let stored = yesterday_override(store, day)?;
+    resolve_yesterday_ref(store, day, stored.as_deref())
+}
+
+/// The one Yesterday's Ref rule: `override_text` when given and not blank,
+/// else [`reference_text`] of [`yesterday_ref`]`(day)`. Pass 2 calls it
+/// with the override the caller read for the day (`Pass2Deps`);
+/// [`effective_yesterday_ref`] with the stored one.
+pub fn resolve_yesterday_ref(
+    store: &Store,
+    day: NaiveDate,
+    override_text: Option<&str>,
+) -> Result<Option<(String, RefSource)>, StoreError> {
+    if let Some(text) = override_text.filter(|t| !is_blank(t)) {
+        return Ok(Some((text.to_string(), RefSource::Override)));
+    }
+    Ok(yesterday_ref(store, day)?.map(|d| {
+        (
+            reference_text(&d.draft),
+            RefSource::Finalized {
+                draft_id: d.id,
+                // `yesterday_ref` only returns finalized rows.
+                finalized_at_ms: d.finalized_at_ms.unwrap_or(d.created_at_ms),
+            },
+        )
+    }))
 }
 
 /// What [`reference_text`] writes for an empty section.
@@ -248,6 +366,21 @@ mod tests {
     }
 
     #[test]
+    fn draft_by_id_reads_one_row() {
+        let s = Store::open_in_memory().unwrap();
+        assert!(draft_by_id(&s, 1).unwrap().is_none());
+        let a = add(&s, "2026-10-22", "a", 100);
+        let b = add(&s, "2026-10-21", "b", 200);
+        let got = draft_by_id(&s, b).unwrap().unwrap();
+        assert_eq!(
+            (got.id, got.day, got.created_at_ms),
+            (b, d("2026-10-21"), 200)
+        );
+        assert_eq!(got.draft, draft("b"));
+        assert_eq!(draft_by_id(&s, a).unwrap().unwrap().draft, draft("a"));
+    }
+
+    #[test]
     fn finalize_twice_same_day_keeps_only_latest() {
         let s = Store::open_in_memory().unwrap();
         let a = add(&s, "2026-10-22", "a", 1);
@@ -319,6 +452,19 @@ mod tests {
             yesterday_ref(&s, d("2026-10-23")).unwrap().unwrap().id,
             prev
         );
+    }
+
+    #[test]
+    fn unfinalize_clears_two_finalized_rows_of_a_day() {
+        let s = Store::open_in_memory().unwrap();
+        let a = add(&s, "2026-10-22", "a", 100);
+        let b = add(&s, "2026-10-22", "b", 200);
+        assert!(set_finalized_at_unchecked(&s, a, 300).unwrap());
+        assert!(set_finalized_at_unchecked(&s, b, 400).unwrap());
+        assert!(!set_finalized_at_unchecked(&s, 99, 1).unwrap());
+        assert_eq!(finalized_ids(&s, "2026-10-22"), vec![a, b]);
+        assert_eq!(unfinalize(&s, d("2026-10-22")).unwrap(), 2);
+        assert!(finalized_ids(&s, "2026-10-22").is_empty());
     }
 
     #[test]
@@ -415,6 +561,112 @@ mod tests {
         assert_eq!(
             pending_titles(r),
             vec!["River Fossil Spinach Horizon", "Lemon Lamp Cucumber"]
+        );
+    }
+
+    #[test]
+    fn update_content_keeps_the_finalized_mark() {
+        let s = Store::open_in_memory().unwrap();
+        let a = add(&s, "2026-10-22", "a", 1);
+        finalize(&s, a, 50).unwrap();
+        let edited = EodDraft {
+            up_next: items(&["Edited by hand"]),
+            ..draft("a, reworded")
+        };
+        assert!(update_content(&s, a, &edited).unwrap());
+        let l = latest_draft(&s, d("2026-10-22")).unwrap().unwrap();
+        assert_eq!(l.id, a);
+        assert_eq!(l.draft, edited);
+        assert_eq!(l.finalized_at_ms, Some(50), "the finalized mark stays");
+        assert_eq!(l.created_at_ms, 1);
+        assert_eq!(l.model.as_deref(), Some("m"));
+        assert_eq!(l.yesterday_ref.as_deref(), Some("ref"));
+        assert!(!update_content(&s, 9999, &edited).unwrap(), "unknown id");
+    }
+
+    #[test]
+    fn override_wins_then_the_finalized_ref() {
+        let s = Store::open_in_memory().unwrap();
+        let today = d("2026-10-26");
+        assert_eq!(effective_yesterday_ref(&s, today).unwrap(), None);
+        let fri = add(&s, "2026-10-23", "fri", 1);
+        finalize(&s, fri, 7).unwrap();
+        let finalized = (
+            reference_text(&draft("fri")),
+            RefSource::Finalized {
+                draft_id: fri,
+                finalized_at_ms: 7,
+            },
+        );
+        assert_eq!(
+            effective_yesterday_ref(&s, today).unwrap(),
+            Some(finalized.clone())
+        );
+
+        set_yesterday_override(&s, today, "Done: edited by hand").unwrap();
+        assert_eq!(
+            effective_yesterday_ref(&s, today).unwrap(),
+            Some(("Done: edited by hand".to_string(), RefSource::Override))
+        );
+        assert_eq!(
+            crate::settings::get_text(&s, "yesterday_ref_override/2026-10-26")
+                .unwrap()
+                .as_deref(),
+            Some("Done: edited by hand"),
+            "stored under the day's key"
+        );
+        assert_eq!(
+            yesterday_override(&s, today).unwrap().as_deref(),
+            Some("Done: edited by hand")
+        );
+        // The override belongs to its day only.
+        assert_eq!(
+            effective_yesterday_ref(&s, d("2026-10-27")).unwrap(),
+            Some(finalized.clone())
+        );
+
+        assert!(clear_yesterday_override(&s, today).unwrap());
+        assert!(!clear_yesterday_override(&s, today).unwrap());
+        assert_eq!(effective_yesterday_ref(&s, today).unwrap(), Some(finalized));
+    }
+
+    #[test]
+    fn blank_override_clears() {
+        let s = Store::open_in_memory().unwrap();
+        let today = d("2026-10-26");
+        set_yesterday_override(&s, today, "Done: x").unwrap();
+        set_yesterday_override(&s, today, " \n\t ").unwrap();
+        assert_eq!(yesterday_override(&s, today).unwrap(), None);
+        assert_eq!(effective_yesterday_ref(&s, today).unwrap(), None);
+        assert_eq!(
+            crate::settings::get_text(&s, "yesterday_ref_override/2026-10-26").unwrap(),
+            None,
+            "no blank row left behind"
+        );
+        set_yesterday_override(&s, today, "").unwrap();
+        assert_eq!(yesterday_override(&s, today).unwrap(), None);
+
+        // One rule for both readers: a blank override is unset.
+        let fri = add(&s, "2026-10-23", "fri", 1);
+        finalize(&s, fri, 7).unwrap();
+        let finalized = Some((
+            reference_text(&draft("fri")),
+            RefSource::Finalized {
+                draft_id: fri,
+                finalized_at_ms: 7,
+            },
+        ));
+        crate::settings::set_text(&s, "yesterday_ref_override/2026-10-26", "  ").unwrap();
+        assert_eq!(yesterday_override(&s, today).unwrap(), None);
+        assert_eq!(effective_yesterday_ref(&s, today).unwrap(), finalized);
+        assert_eq!(
+            resolve_yesterday_ref(&s, today, Some(" \n ")).unwrap(),
+            finalized
+        );
+        assert_eq!(resolve_yesterday_ref(&s, today, None).unwrap(), finalized);
+        assert_eq!(
+            resolve_yesterday_ref(&s, today, Some("Done: given")).unwrap(),
+            Some(("Done: given".to_string(), RefSource::Override))
         );
     }
 

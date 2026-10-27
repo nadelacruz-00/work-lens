@@ -124,6 +124,26 @@ fn project_sections(draft: &EodDraft, projects: &[Project]) -> Vec<Section> {
     sections
 }
 
+/// The Client report's sections as `(heading, bullets)`, non-empty ones
+/// only: by status (Completed, In Progress, Up Next) or by project (ordered
+/// by id, then "Other" for items with no or an unknown project). The Studio
+/// canvas and [`render_client`] both use it.
+pub fn client_sections(
+    draft: &EodDraft,
+    projects: &[Project],
+    group: ClientGroup,
+) -> Vec<(String, Vec<String>)> {
+    let sections = match group {
+        ClientGroup::ByStatus => status_sections(draft),
+        ClientGroup::ByProject => project_sections(draft, projects),
+    };
+    sections
+        .into_iter()
+        .filter(|s| !s.bullets.is_empty())
+        .map(|s| (s.heading, s.bullets))
+        .collect()
+}
+
 /// Client report: prose bullets only, never any time information.
 pub fn render_client(
     draft: &EodDraft,
@@ -131,10 +151,10 @@ pub fn render_client(
     group: ClientGroup,
     format: Format,
 ) -> String {
-    let sections = match group {
-        ClientGroup::ByStatus => status_sections(draft),
-        ClientGroup::ByProject => project_sections(draft, projects),
-    };
+    let sections: Vec<Section> = client_sections(draft, projects, group)
+        .into_iter()
+        .map(|(heading, bullets)| Section { heading, bullets })
+        .collect();
     emit(&sections, format)
 }
 
@@ -210,6 +230,43 @@ mod tests {
             out,
             "### Completed\n\n- Shipped A\n- Shipped B\n\n### In Progress\n\n- Doing C\n"
         );
+    }
+
+    #[test]
+    fn client_sections_omit_empty_and_group_by_project_with_other() {
+        let owned = |v: &[(&str, &[&str])]| -> Vec<(String, Vec<String>)> {
+            v.iter()
+                .map(|(h, b)| (h.to_string(), b.iter().map(|s| s.to_string()).collect()))
+                .collect()
+        };
+        assert_eq!(
+            client_sections(&draft(), &[proj(1, "P1")], ClientGroup::ByStatus),
+            owned(&[
+                ("Completed", &["Shipped A", "Shipped B"]),
+                ("In Progress", &["Doing C"]),
+            ]),
+            "Up Next is empty and omitted"
+        );
+        let projects = [proj(3, "Gamma"), proj(2, "Beta"), proj(1, "Alpha")];
+        assert_eq!(
+            client_sections(&draft(), &projects, ClientGroup::ByProject),
+            owned(&[
+                ("Alpha", &["Shipped B"]),
+                ("Beta", &["Shipped A"]),
+                ("Other", &["Doing C"]),
+            ]),
+            "Gamma has no items; ordered by id, Other last"
+        );
+        let all_known = EodDraft {
+            done: vec![item("x", Some(1))],
+            ..Default::default()
+        };
+        assert_eq!(
+            client_sections(&all_known, &projects, ClientGroup::ByProject),
+            owned(&[("Alpha", &["x"])]),
+            "an empty Other is omitted too"
+        );
+        assert!(client_sections(&EodDraft::default(), &projects, ClientGroup::ByStatus).is_empty());
     }
 
     #[test]

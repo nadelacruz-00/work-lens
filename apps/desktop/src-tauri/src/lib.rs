@@ -1,9 +1,12 @@
 //! WorkLens desktop shell (Tauri 2).
 
 pub mod adapter;
+pub mod clipboard;
 pub mod commands;
 pub mod core;
+pub mod costs;
 pub mod error;
+pub mod helper;
 pub mod llm;
 pub mod notices;
 pub mod pumps;
@@ -23,6 +26,7 @@ pub mod zone;
 /// is shut down before the process ends.
 pub fn run() {
     let built = tauri::Builder::default()
+        .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(commands::handler())

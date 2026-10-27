@@ -182,7 +182,7 @@ export function NoticeHost(props: {
   return (
     <NoticeContext.Provider value={ctx}>
       <div inert={modal !== undefined} className="flex h-screen flex-col">
-        <div role="status" aria-live="polite" className="order-2 shrink-0">
+        <div role="status" aria-live="polite" data-status-bar className="order-2 shrink-0">
           {top && view && (
             <StatusBar id={top.id} view={view} onOpenSettings={onOpenSettings} onGoCosts={onGoCosts} />
           )}

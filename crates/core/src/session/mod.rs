@@ -71,6 +71,19 @@
 //! failed and spilled and the session is idle again. [`Session::shutdown`]
 //! (exit only) cancels a running Stop and waits for it.
 //!
+//! # Regenerate
+//!
+//! [`Session::regenerate`] (Report Studio) runs pass 2 again on a day while
+//! idle, through the same path as Stop's last step: the input is built
+//! under a short lock (with [`Pass2Deps::yesterday_override`] and the Merge
+//! Day [`Pass2Deps::sessions`]), pass 2 runs without the lock, and a new
+//! draft row is inserted; the older rows stay until one is finalized. It
+//! does not change the phase. Its [`CancelToken`] ends it at any await
+//! with no draft row (the pass-2 attempts made are still recorded); S6
+//! holds the token so a second Regenerate cancels the first. A result that
+//! arrives after a recording started (or ran and stopped) is stale and
+//! dropped the same way, so it can never become the day's latest draft.
+//!
 //! # Spilled frames
 //!
 //! The session keeps one frame store for the app's life, attached to its
@@ -156,6 +169,7 @@ use crate::store::{Store, StoreError};
 use crate::time::{Clock, DayRange, Millis};
 
 mod recovery;
+mod regenerate;
 mod stop;
 mod wiring;
 
@@ -198,6 +212,8 @@ pub enum Command {
     RetrySpilled,
     /// [`Session::discard_spilled`].
     DiscardSpilled,
+    /// [`Session::regenerate`].
+    Regenerate,
 }
 
 impl Command {
@@ -209,6 +225,7 @@ impl Command {
             Self::StopAndSummarize => "stop_and_summarize",
             Self::RetrySpilled => "retry_spilled",
             Self::DiscardSpilled => "discard_spilled",
+            Self::Regenerate => "regenerate",
         }
     }
 }
@@ -273,7 +290,10 @@ impl From<rusqlite::Error> for SessionError {
 pub enum SummaryOutcome {
     /// Cancelled through [`Pass2Deps::cancel`] (or by [`Session::shutdown`]):
     /// the uploads still running were failed and spilled, pass 2 did not
-    /// run (or its result was dropped), the draft is untouched.
+    /// run (or its result was dropped), the draft is untouched; the pass-2
+    /// attempts that reached the model are recorded with no draft id. A
+    /// Regenerate whose result went stale (a recording started after it
+    /// was checked) also ends here, with no draft row.
     Cancelled,
     /// Pass 2 wrote a new draft for the day.
     Drafted(StoredDraft),
@@ -304,6 +324,10 @@ pub struct SessionDeps {
     pub blocking: Arc<dyn BlockingExecutor>,
     pub capture: CaptureConfig,
     pub frames: FrameConfig,
+    /// The after-the-fact hidden apps at open (S6 passes the last list it
+    /// stored, so a hidden browser's events are dropped from launch on,
+    /// before the extension's list arrives).
+    pub hidden_apps: Vec<String>,
 }
 
 impl SessionDeps {
@@ -324,6 +348,7 @@ impl SessionDeps {
             blocking: Arc::new(TokioBlocking),
             capture: CaptureConfig::default(),
             frames: FrameConfig::default(),
+            hidden_apps: Vec::new(),
         }
     }
 }
@@ -380,9 +405,16 @@ pub struct Pass2Deps {
     pub never_include: Vec<String>,
     /// The local day to summarise (the caller knows the time zone).
     pub day: DayRange,
-    /// Cancels this Stop (the user's Cancel; also used by
-    /// [`Session::shutdown`]).
+    /// Cancels this Stop or Regenerate (the user's Cancel; also used by
+    /// [`Session::shutdown`] for a Stop).
     pub cancel: CancelToken,
+    /// The Yesterday's Ref to send instead of the finalized one (the
+    /// user's edit, stored per day: `eod::drafts::yesterday_override`).
+    /// `None`, or blank text, sends the finalized reference.
+    pub yesterday_override: Option<String>,
+    /// Merge Day: the sessions whose rows feed pass 2 (manual rows with no
+    /// session always do); `None` means every session of the day.
+    pub sessions: Option<Vec<i64>>,
 }
 
 /// A snapshot of the session for the UI.
@@ -490,7 +522,13 @@ impl Session {
             last_focus: None,
             pending: None,
             current_row: None,
-            hidden_apps: BTreeSet::new(),
+            hidden_apps: deps
+                .hidden_apps
+                .iter()
+                .map(|a| a.trim())
+                .filter(|a| !a.is_empty())
+                .map(str::to_owned)
+                .collect(),
             capture_paused: BTreeSet::new(),
             stopping: None,
             next_token: 0,
@@ -605,7 +643,7 @@ impl Session {
                 // The key is back: spills waiting for it can go (not during
                 // Stop, which retries them itself).
                 if st.phase != Phase::Summarizing
-                    && let Err(e) = st.retry_spills(RetryScope::Failed)
+                    && let Err(e) = st.retry_spills(RetryScope::Failed, None)
                 {
                     tracing::error!(error = %e, "spilled batches not retried after unlock");
                 }
@@ -669,7 +707,10 @@ impl Session {
     /// * ignored or revoked → `None`; nothing stored;
     /// * approved but reported from another (or an unknown) browser family
     ///   than its bound one → `Some(BrowserOutcome::WrongBrowser)`, in any
-    ///   phase: nothing stored, the gate never sees it (warned once).
+    ///   phase: nothing stored, the gate never sees it (warned once);
+    /// * approved, of a browser family whose app is hidden
+    ///   ([`Self::hide_app`], [`Self::set_hidden_apps`]) → `None`: nothing
+    ///   stored or gated until it is unhidden.
     pub async fn on_extension(
         &self,
         msg: ExtensionMessage,
@@ -677,6 +718,10 @@ impl Session {
         let mut st = self.shared.lock().await;
         let now = st.now();
         match pairing::admit(&st.storage.store, &msg, now)? {
+            Admission::Event { event, .. } if event.token_ok && st.family_hidden(&event) => {
+                tracing::debug!("browser event of a hidden browser dropped");
+                Ok(None)
+            }
             Admission::Event { event, .. } => st.route_browser(&self.shared, &event),
             Admission::Refused { .. } => Ok(None),
             Admission::WrongBrowser { profile } => {
@@ -789,16 +834,36 @@ impl Session {
     /// hidden, their frames discarded, and its later focuses are hidden
     /// until [`Self::unhide_app`]. Forward-only for what is already
     /// summarised: pass-1 tasks are not rewritten (S6's picker copy says
-    /// so). Returns the rows hidden.
+    /// so). A browser app (one with a `browser_family`) also hides that
+    /// family's browser rows of the same span (title and URL dropped) and
+    /// drops the family's extension events until it is unhidden. Returns
+    /// the rows hidden.
     pub async fn hide_app(&self, app_id: &str, day: &DayRange) -> Result<usize, SessionError> {
         let mut st = self.shared.lock().await;
         st.hide_app(&self.shared, app_id, day)
     }
 
+    /// Replaces the after-the-fact hidden list with `apps` (S6 passes the
+    /// extension's persistent list after each pairing and each Privacy
+    /// read, so the browser-family rule of [`Self::hide_app`] survives a
+    /// restart). Rewrites no rows.
+    pub async fn set_hidden_apps(&self, apps: Vec<String>) {
+        let mut st = self.shared.lock().await;
+        st.set_hidden_apps(apps);
+    }
+
+    /// The capture cadence (clamped to 30-300 s) the next `start` uses; the
+    /// running recording keeps the cadence it started with.
+    pub async fn set_capture_period_ms(&self, ms: u64) {
+        let mut st = self.shared.lock().await;
+        st.deps.capture = st.deps.capture.with_period_ms(ms);
+    }
+
     /// The user took `app_id` off Hide Windows: its later focuses are
     /// recorded and captured again, and when it has the focus now it is
-    /// recorded at once (a new, visible row). Rows hidden before stay
-    /// hidden: their titles are gone.
+    /// recorded at once (a new, visible row). A browser family's events
+    /// are stored again. Rows hidden before stay hidden: their titles are
+    /// gone.
     pub async fn unhide_app(&self, app_id: &str) -> Result<(), SessionError> {
         let mut st = self.shared.lock().await;
         st.unhide_app(&self.shared, app_id)
@@ -826,6 +891,17 @@ impl Session {
     /// ([`Self::resume_capture`]). S6 calls it once after [`Self::open`]
     /// (launch) and on network return, its trigger.
     pub async fn retry_spilled(&self, scope: RetryScope) -> Result<usize, SessionError> {
+        self.retry(scope, None).await
+    }
+
+    /// [`Self::retry_spilled`] for one failed or permanently failed batch
+    /// (the user's Retry on that batch); 0 or 1.
+    pub async fn retry_batch(&self, batch_id: i64) -> Result<usize, SessionError> {
+        self.retry(RetryScope::FailedAndPermanent, Some(batch_id))
+            .await
+    }
+
+    async fn retry(&self, scope: RetryScope, only: Option<i64>) -> Result<usize, SessionError> {
         let needs_key = {
             let st = self.shared.lock().await;
             st.check(Command::RetrySpilled)?;
@@ -840,7 +916,7 @@ impl Session {
         if key.is_some() {
             st.storage.frames.set_frame_key(key);
         }
-        st.retry_spills(scope)
+        st.retry_spills(scope, only)
     }
 
     /// Purges every spilled frame now (the user's Discard), in any phase but
@@ -850,6 +926,18 @@ impl Session {
         st.check(Command::DiscardSpilled)?;
         let st = &mut *st;
         Ok(st.storage.frames.discard_spilled(&st.storage.store)?)
+    }
+
+    /// Purges one batch's spilled frames now (the user's Discard on that
+    /// batch), in any phase but `summarizing`. Returns the frames purged.
+    pub async fn discard_batch(&self, batch_id: i64) -> Result<usize, SessionError> {
+        let mut st = self.shared.lock().await;
+        st.check(Command::DiscardSpilled)?;
+        let st = &mut *st;
+        Ok(st
+            .storage
+            .frames
+            .discard_batch(&st.storage.store, batch_id)?)
     }
 
     /// Frames held in memory: kept in the open batch or in an upload in
@@ -951,6 +1039,8 @@ impl SessionState {
             Command::StopAndSummarize => matches!(self.phase, Phase::Recording | Phase::Paused),
             // Stop owns the spills while it drains (it retries them itself).
             Command::RetrySpilled | Command::DiscardSpilled => self.phase != Phase::Summarizing,
+            // Report Studio regenerates a stopped day only.
+            Command::Regenerate => self.phase == Phase::Idle,
         };
         if allowed {
             return Ok(());
@@ -1025,18 +1115,23 @@ impl SessionState {
         self.set_phase(Phase::Recording);
         tracing::info!(session_id = id, "recording started");
         self.replay_after_transition(shared);
-        if let Err(e) = self.retry_spills(RetryScope::Failed) {
+        if let Err(e) = self.retry_spills(RetryScope::Failed, None) {
             tracing::error!(error = %e, "spilled batches not retried at start");
         }
         Ok(())
     }
 
     /// Retries the spills of `scope` under the lock; logged when any is sent.
-    fn retry_spills(&mut self, scope: RetryScope) -> Result<usize, SessionError> {
-        let sent = self
-            .storage
-            .frames
-            .retry_spilled(&self.storage.store, scope)?;
+    fn retry_spills(
+        &mut self,
+        scope: RetryScope,
+        only: Option<i64>,
+    ) -> Result<usize, SessionError> {
+        let frames = &mut self.storage.frames;
+        let sent = match only {
+            Some(id) => frames.retry_batch(&self.storage.store, id)?,
+            None => frames.retry_spilled(&self.storage.store, scope)?,
+        };
         if sent > 0 {
             tracing::info!(batches = sent, "spilled batches retried");
         }

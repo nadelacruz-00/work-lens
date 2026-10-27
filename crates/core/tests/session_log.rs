@@ -99,6 +99,8 @@ async fn rejected_commands_are_logged() {
         never_include: Vec::new(),
         day,
         cancel: CancelToken::new(),
+        yesterday_override: None,
+        sessions: None,
     };
 
     assert!(matches!(

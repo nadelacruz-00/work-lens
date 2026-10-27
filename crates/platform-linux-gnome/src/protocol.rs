@@ -5,7 +5,8 @@
 
 use serde::Deserialize;
 use worklens_platform::{
-    CaptureError, FocusEvent, HiddenReason, SessionSignal, TrayAction, TrayState,
+    CaptureError, ExtensionSettings, ExtensionSettingsPatch, FocusEvent, HiddenReason,
+    SessionSignal, TrayAction, TrayState,
 };
 
 /// The extension's well-known bus name.
@@ -17,7 +18,7 @@ pub const INTERFACE: &str = "org.gnome.Shell.Extensions.WorkLens";
 /// gnome-shell's own name; the extension must share its owner (token-theft guard).
 pub const SHELL_NAME: &str = "org.gnome.Shell";
 /// The interface version this client needs.
-pub const INTERFACE_VERSION: u32 = 1;
+pub const INTERFACE_VERSION: u32 = 2;
 /// Prefix of the extension's D-Bus error names.
 pub const ERROR_PREFIX: &str = "org.gnome.Shell.Extensions.WorkLens.Error.";
 
@@ -29,6 +30,8 @@ pub mod method {
     pub const CAPTURE_WINDOW: &str = "CaptureWindow";
     pub const PICK_WINDOW: &str = "PickWindow";
     pub const SET_STATUS: &str = "SetStatus";
+    pub const GET_SETTINGS: &str = "GetSettings";
+    pub const SET_SETTINGS: &str = "SetSettings";
 }
 
 /// Signal names.
@@ -65,6 +68,12 @@ pub mod wire {
     /// `SetStatus(s token, s state, s label)`
     pub type SetStatusArgs<'a> = (&'a str, &'a str, &'a str);
     pub type SetStatusReply = ();
+    /// `GetSettings(s token) -> (s json)`
+    pub type GetSettingsArgs<'a> = (&'a str,);
+    pub type GetSettingsReply = String;
+    /// `SetSettings(s token, s json) -> (b ok)`
+    pub type SetSettingsArgs<'a> = (&'a str, &'a str);
+    pub type SetSettingsReply = bool;
     /// `FocusChanged(s json)` and `MenuAction(s action)`
     pub type StringSignal = (String,);
     /// `Locked()`, `Unlocked()`, `Idle()`, `Active()`
@@ -124,6 +133,35 @@ pub fn parse_focus(json: &str) -> Option<FocusEvent> {
         hidden_reason: None,
         ts_ms: p.ts,
     })
+}
+
+/// `GetSettings` JSON: `{"hiddenApps": [string], "idleThresholdMinutes": n}`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SettingsPayload {
+    hidden_apps: Vec<String>,
+    idle_threshold_minutes: u32,
+}
+
+/// Parses a `GetSettings` reply; `None` when it does not match the contract.
+pub fn parse_settings(json: &str) -> Option<ExtensionSettings> {
+    let p: SettingsPayload = serde_json::from_str(json).ok()?;
+    Some(ExtensionSettings {
+        hidden_apps: p.hidden_apps,
+        idle_threshold_minutes: p.idle_threshold_minutes,
+    })
+}
+
+/// The `SetSettings` argument: only the fields the patch sets.
+pub fn settings_patch_json(patch: &ExtensionSettingsPatch) -> String {
+    let mut obj = serde_json::Map::new();
+    if let Some(apps) = &patch.hidden_apps {
+        obj.insert("hiddenApps".into(), serde_json::json!(apps));
+    }
+    if let Some(minutes) = patch.idle_threshold_minutes {
+        obj.insert("idleThresholdMinutes".into(), serde_json::json!(minutes));
+    }
+    serde_json::Value::Object(obj).to_string()
 }
 
 #[derive(Deserialize)]
@@ -250,6 +288,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn parse_settings_refuses_replies_off_the_contract() {
+        let ok = parse_settings(r#"{"hiddenApps":["org.example.Mail"],"idleThresholdMinutes":5}"#)
+            .expect("a valid reply");
+        assert_eq!(
+            (ok.hidden_apps, ok.idle_threshold_minutes),
+            (vec!["org.example.Mail".to_owned()], 5)
+        );
+        for (what, json) in [
+            ("missing hiddenApps", r#"{"idleThresholdMinutes":5}"#),
+            ("missing threshold", r#"{"hiddenApps":[]}"#),
+            (
+                "negative threshold",
+                r#"{"hiddenApps":[],"idleThresholdMinutes":-1}"#,
+            ),
+            (
+                "fractional threshold",
+                r#"{"hiddenApps":[],"idleThresholdMinutes":1.5}"#,
+            ),
+            (
+                "array of numbers",
+                r#"{"hiddenApps":[1,2],"idleThresholdMinutes":5}"#,
+            ),
+            (
+                "hiddenApps a string",
+                r#"{"hiddenApps":"org.example.Mail","idleThresholdMinutes":5}"#,
+            ),
+            ("an array", "[]"),
+            ("not JSON", "{"),
+        ] {
+            assert_eq!(parse_settings(json), None, "{what}");
+        }
+    }
+
+    #[test]
     fn focus_payload_parses() {
         let ev = parse_focus(
             r#"{"wmClass":"firefox","title":"Docs","pid":42,"windowId":7,"hidden":false,"ts":1700000000000}"#,
@@ -353,10 +425,14 @@ mod tests {
         assert_eq!(parse_info_interface("garbage"), None);
         assert_eq!(
             check_interface(0),
-            Err(CaptureError::ExtensionTooOld { need: 1, found: 0 })
+            Err(CaptureError::ExtensionTooOld { need: 2, found: 0 })
         );
-        assert_eq!(check_interface(1), Ok(()));
+        assert_eq!(
+            check_interface(1),
+            Err(CaptureError::ExtensionTooOld { need: 2, found: 1 })
+        );
         assert_eq!(check_interface(2), Ok(()));
+        assert_eq!(check_interface(3), Ok(()));
     }
 
     #[test]

@@ -121,3 +121,14 @@
     animation: wl-fade-in 120ms ease-out both;
   }
 }
+
+/* Away stretches of the day timeline: a hairline diagonal stripe. */
+.wl-stripes {
+  background-image: repeating-linear-gradient(
+    45deg,
+    var(--color-hairline) 0,
+    var(--color-hairline) 3px,
+    var(--color-surface) 3px,
+    var(--color-surface) 6px
+  );
+}

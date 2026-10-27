@@ -80,6 +80,10 @@ afterEach(() => {
 /** True when `el` is a control the drag script leaves alone. */
 const interactive = (el: Element) => el.tagName === "BUTTON" || el.tagName === "A" || el.tagName === "INPUT";
 
+function Nothing() {
+  return null;
+}
+
 describe("Header", () => {
   it("every direct header child carries the drag attribute or is interactive with pointer-events none on text", async () => {
     render(wrap(<Header evidenceSlot={<span>evidence</span>} />));
@@ -106,6 +110,15 @@ describe("Header", () => {
     expect(offenders).toEqual([]);
     expect(screen.getByText("evidence").closest(".pointer-events-none")).not.toBeNull();
     expect(screen.queryByRole("button", { name: /maximi/i })).toBeNull();
+  });
+
+  it("an evidence slot with nothing to show leaves no row", async () => {
+    render(wrap(<Header evidenceSlot={<Nothing />} />));
+    await flush();
+    const slot = screen.getByTestId("header").querySelector(".font-mono") as HTMLElement;
+    // `empty:hidden` collapses the wrapper while nothing is rendered in it.
+    expect(slot).toBeEmptyDOMElement();
+    expect(slot.className).toContain("empty:hidden");
   });
 
   it("close glyph calls close() and never hide()", async () => {

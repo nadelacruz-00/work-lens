@@ -482,6 +482,12 @@ async fn cancelling_stop_during_pass_2_keeps_the_previous_draft() {
     assert_eq!(h.i64("SELECT count(*) FROM eod_drafts").await, 1);
     h.advance(10 * MIN).await;
     assert_eq!(client.requests().len(), 1, "no retry after the cancel");
+    assert_eq!(
+        h.i64("SELECT count(*) FROM llm_calls WHERE kind = 'pass2' AND draft_id IS NULL")
+            .await,
+        1,
+        "the attempt that reached the model is recorded (spend)"
+    );
 }
 
 /// M5: shutdown while summarizing cancels Stop and waits for it, so the
@@ -524,5 +530,125 @@ async fn shutdown_while_summarizing_cancels_stop_and_waits_for_it() {
             .await,
         1,
         "the new recording's frame is held for its batch, not spilled"
+    );
+}
+
+// ---- Studio: Yesterday's Ref override, Merge Day, midnight (S6b) ----
+
+#[tokio::test]
+async fn stop_uses_override_and_session_filter() {
+    let h = harness();
+    let earlier = day().day.pred_opt().unwrap();
+    h.session
+        .with_store(|s| {
+            // A finalized ref the override replaces.
+            let id = insert_draft(
+                s,
+                earlier,
+                &draft("Finalized item"),
+                None,
+                None,
+                T0 - 86_400_000,
+            )
+            .unwrap();
+            assert!(finalize(s, id, T0 - 80_000_000).unwrap());
+            // An earlier recording of the same day, left out by Merge Day.
+            s.conn()
+                .execute_batch(&format!(
+                    "INSERT INTO sessions(id, started_at, ended_at, state)
+                       VALUES (1, {a}, {b}, 'idle');
+                     INSERT INTO events(session_id, source, app_id, title, started_at, ended_at)
+                       VALUES (1, 'shell', 'code', 'Unmerged morning work', {a}, {b});
+                     INSERT INTO events(session_id, source, title, started_at, ended_at)
+                       VALUES (NULL, 'manual', 'Planning by hand', {a}, {c});",
+                    a = T0 - 180 * MIN,
+                    b = T0 - 120 * MIN,
+                    c = T0 - 150 * MIN,
+                ))
+                .unwrap();
+        })
+        .await;
+    h.session.start().await.unwrap();
+    let current = h.session.status().await.session_id.unwrap();
+    assert_ne!(current, 1);
+    h.focus(win("code", "Merged afternoon work", 1, T0)).await;
+    h.advance(10 * MIN).await;
+    let client = Arc::new(FakeLlmClient::new());
+    client.push_complete(Ok(completion(DRAFT_JSON)));
+    let reference = "Done: hand-edited ref; In progress: Override item; Up next: nothing";
+    let deps = Pass2Deps {
+        yesterday_override: Some(reference.into()),
+        sessions: Some(vec![current]),
+        ..pass2(client.clone())
+    };
+
+    let outcome = h.session.stop_and_summarize(deps).await.unwrap();
+    let SummaryOutcome::Drafted(stored) = outcome else {
+        panic!("expected a draft, got {outcome:?}");
+    };
+    assert_eq!(stored.yesterday_ref.as_deref(), Some(reference));
+    let requests = client.requests();
+    assert_eq!(requests.len(), 1);
+    let input = sent_input(&requests[0]);
+    assert_eq!(input.yesterday_ref.as_deref(), Some(reference));
+    assert!(!requests[0].user_text.contains("Finalized item"));
+    let titles: Vec<&str> = input
+        .project_summaries
+        .iter()
+        .flat_map(|p| p.top_titles.iter().map(String::as_str))
+        .collect();
+    assert_eq!(titles, vec!["Merged afternoon work"]);
+    assert_eq!(
+        input
+            .manual_tasks
+            .iter()
+            .map(|m| m.text.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Planning by hand"],
+        "an unsessioned manual task always counts"
+    );
+    assert!(!requests[0].user_text.contains("Unmerged morning work"));
+    assert_eq!(input.work_minutes(), 10 + 30);
+}
+
+/// Review Focus 2: a recording from 23:30 stopped at 00:05 summarises the
+/// new day only, and the window that ended at midnight is not attributed
+/// to it.
+#[tokio::test]
+async fn stop_after_midnight_summarises_the_new_day_only() {
+    let h = harness();
+    let day2 = DayRange::in_zone(day().day.succ_opt().unwrap(), &Utc);
+    h.timer.clock().set_ms(day2.start_ms - 30 * MIN);
+    h.session.start().await.unwrap();
+    h.focus(win("code", "Late night fix", 1, h.now())).await;
+    h.advance(30 * MIN).await;
+    assert_eq!(h.now(), day2.start_ms);
+    h.focus(win("code", "Morning plan", 2, day2.start_ms)).await;
+    h.advance(5 * MIN).await;
+    let client = Arc::new(FakeLlmClient::new());
+    client.push_complete(Ok(completion(DRAFT_JSON)));
+    let deps = Pass2Deps {
+        day: day2,
+        ..pass2(client.clone())
+    };
+
+    let outcome = h.session.stop_and_summarize(deps).await.unwrap();
+    let SummaryOutcome::Drafted(stored) = outcome else {
+        panic!("expected a draft, got {outcome:?}");
+    };
+    assert_eq!(stored.day, day2.day);
+    let input = sent_input(&client.requests()[0]);
+    assert_eq!(input.day, day2.day);
+    assert_eq!(input.work_minutes(), 5, "only 00:00-00:05");
+    let titles: Vec<&str> = input
+        .project_summaries
+        .iter()
+        .flat_map(|p| p.top_titles.iter().map(String::as_str))
+        .collect();
+    assert_eq!(titles, vec!["Morning plan"]);
+    assert!(
+        input.tasks.iter().all(|t| t.minutes <= 5),
+        "pass-1 tasks are clipped to the new day: {:?}",
+        input.tasks
     );
 }

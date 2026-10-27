@@ -9,6 +9,7 @@ use crate::capture::policy::{Frame, FrameSink};
 use crate::events::browser::{BrowserEvent, BrowserKind, BrowserOutcome};
 use crate::events::gate::GateDecision;
 use crate::events::{FocusOutcome, HiddenReason, SessionOutcome, SessionSignal, ShellFocus};
+use crate::rules::browser_title::browser_family;
 use crate::time::{DayRange, Millis};
 
 use super::{
@@ -306,7 +307,15 @@ impl SessionState {
     /// R20: hides `app_id`'s rows of the local `day` (any session that day,
     /// M4) and of the current (or last) recording, open or closed, discards
     /// their frames and hides its later focuses. A pending focus of the app
-    /// is routed again, now hidden.
+    /// is routed again, now hidden. For a browser app (one with a
+    /// `browser_family`) the same span's browser rows of that family are
+    /// hidden too and the family's extension events are dropped until
+    /// [`Self::unhide_app`] (decision on the S4 Task 6 question), so a
+    /// hidden browser's tab titles never reach pass 2.
+    ///
+    /// Capture of each hidden shell row stops before its frames are
+    /// discarded (`hide_rows`: `on_event_closed` first), so a capture tick
+    /// in flight cannot add a frame afterwards.
     ///
     /// Forward-only for what is already summarised (ruling M4): pass-1
     /// tasks made from frames uploaded before the hide are not rewritten, so
@@ -328,38 +337,27 @@ impl SessionState {
         if let Some(last) = self.last_focus.take() {
             self.last_focus = Some(self.mark_hidden_app(last));
         }
-        // The current recording may have begun before the day did.
-        let since: Option<Millis> = match self.session_id {
-            Some(id) => Some(self.storage.store.conn().query_row(
-                "SELECT started_at FROM sessions WHERE id = ?1",
-                [id],
-                |r| r.get(0),
-            )?),
-            None => None,
-        };
-        let ids: Vec<i64> = self
-            .storage
-            .store
-            .conn()
-            .prepare(
-                "SELECT id FROM events
-                 WHERE source = 'shell' AND afk = 0 AND hidden = 0 AND app_id = ?1
-                   AND (ended_at IS NULL
-                        OR (started_at < ?3 AND ended_at > ?2)
-                        OR started_at >= ?4)
-                 ORDER BY id",
-            )?
-            .query_map(
-                rusqlite::params![
-                    app_id,
-                    day.start_ms,
-                    day.end_ms,
-                    since.unwrap_or(Millis::MAX)
-                ],
-                |r| r.get(0),
-            )?
-            .collect::<Result<_, _>>()?;
-        let hidden = self.hide_rows(&ids, HiddenReason::HiddenApp)?;
+        let shell_ids = self.rows_to_hide(day, |source, app, _| {
+            source == "shell" && app.map(str::trim) == Some(app_id)
+        })?;
+        let mut hidden = self.hide_rows(&shell_ids, HiddenReason::HiddenApp)?;
+        // A browser: its family's browser rows of the same span lose their
+        // tab titles and URLs too (an open one ends now), and its later
+        // events are dropped while it is hidden (`family_hidden`).
+        if let Some(family) = browser_family(app_id) {
+            // A family event buffered before the hide authorises nothing.
+            self.gate.forget_family(family);
+            let browser_ids = self.rows_to_hide(day, |source, _, browser| {
+                source == "browser" && browser.and_then(browser_family) == Some(family)
+            })?;
+            let now = self.now();
+            hidden += self.log.hide_browser_rows(
+                &self.storage.store,
+                &browser_ids,
+                HiddenReason::HiddenApp,
+                now,
+            )?;
+        }
         let pending_is_app = self
             .pending
             .as_ref()
@@ -377,6 +375,85 @@ impl SessionState {
 }
 
 impl SessionState {
+    /// The visible work rows a retroactive hide covers, by id: open ones,
+    /// those overlapping the local `day` (any session that day, M4) and
+    /// those of the current (or last) recording, which may have begun before
+    /// the day did, that `keep(source, app_id, browser)` selects.
+    fn rows_to_hide(
+        &self,
+        day: &DayRange,
+        keep: impl Fn(&str, Option<&str>, Option<&str>) -> bool,
+    ) -> Result<Vec<i64>, SessionError> {
+        let since: Option<Millis> = match self.session_id {
+            Some(id) => Some(self.storage.store.conn().query_row(
+                "SELECT started_at FROM sessions WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )?),
+            None => None,
+        };
+        let mut stmt = self.storage.store.conn().prepare(
+            "SELECT id, source, app_id, browser FROM events
+             WHERE source IN ('shell', 'browser') AND afk = 0 AND hidden = 0
+               AND (ended_at IS NULL
+                    OR (started_at < ?2 AND ended_at > ?1)
+                    OR started_at >= ?3)
+             ORDER BY id",
+        )?;
+        let rows = stmt.query_map(
+            rusqlite::params![day.start_ms, day.end_ms, since.unwrap_or(Millis::MAX)],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            },
+        )?;
+        let mut ids = Vec::new();
+        for row in rows {
+            let (id, source, app, browser) = row?;
+            if keep(&source, app.as_deref(), browser.as_deref()) {
+                ids.push(id);
+            }
+        }
+        Ok(ids)
+    }
+
+    /// Whether `event` comes from a browser family one of whose apps is
+    /// hidden: such events are dropped (nothing stored, nothing gated).
+    pub(super) fn family_hidden(&self, event: &BrowserEvent) -> bool {
+        let Some(family) = event.browser.as_deref().and_then(browser_family) else {
+            return false;
+        };
+        self.hidden_apps
+            .iter()
+            .any(|app| browser_family(app) == Some(family))
+    }
+
+    /// Replaces the after-the-fact hidden list with `apps` (the extension's
+    /// persistent list, read after each pairing and each Privacy read).
+    /// Rewrites no rows and leaves a remembered or pending focus as it is:
+    /// the next focus is marked by the new list. A browser family the list
+    /// newly hides forgets its buffered extension events, as
+    /// [`Self::hide_app`] does, so they authorise nothing.
+    pub(super) fn set_hidden_apps(&mut self, apps: Vec<String>) {
+        let apps: std::collections::BTreeSet<String> = apps
+            .iter()
+            .map(|a| a.trim())
+            .filter(|a| !a.is_empty())
+            .map(str::to_owned)
+            .collect();
+        for app in apps.difference(&self.hidden_apps) {
+            if let Some(family) = browser_family(app) {
+                self.gate.forget_family(family);
+            }
+        }
+        self.hidden_apps = apps;
+        tracing::info!(apps = self.hidden_apps.len(), "hidden apps replaced");
+    }
+
     /// Takes `app_id` off the after-the-fact hidden list; a remembered or
     /// pending focus of it is no longer hidden, and while recording the
     /// current focus of it is routed again (recorded and captured anew).

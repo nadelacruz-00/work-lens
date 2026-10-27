@@ -218,6 +218,38 @@ fn union_ms(spans: &mut [(Millis, Millis)]) -> i64 {
     total
 }
 
+/// Sorted, non-overlapping union of `spans`.
+fn merge_spans(spans: &mut [(Millis, Millis)]) -> Vec<(Millis, Millis)> {
+    spans.sort_unstable();
+    let mut out: Vec<(Millis, Millis)> = Vec::new();
+    for &(s, e) in spans.iter() {
+        match out.last_mut() {
+            Some(last) if s <= last.1 => last.1 = last.1.max(e),
+            _ => out.push((s, e)),
+        }
+    }
+    out
+}
+
+/// The parts of `span` outside the merged spans in `covered`.
+fn uncovered(span: (Millis, Millis), covered: &[(Millis, Millis)]) -> Vec<(Millis, Millis)> {
+    let mut out = Vec::new();
+    let mut from = span.0;
+    for &(s, e) in covered {
+        if e <= from || s >= span.1 {
+            continue;
+        }
+        if s > from {
+            out.push((from, s));
+        }
+        from = from.max(e);
+    }
+    if span.1 > from {
+        out.push((from, span.1));
+    }
+    out
+}
+
 fn overlap(a: (Millis, Millis), b: (Millis, Millis)) -> i64 {
     (a.1.min(b.1) - a.0.max(b.0)).max(0)
 }
@@ -233,21 +265,43 @@ fn assemble(
     yesterday_ref: Option<String>,
 ) -> Pass2Input {
     let known = |id: i64| projects.iter().any(|p| p.id == id);
-    let (mut hidden_ms, mut afk_ms) = (0i64, 0i64);
+    let clip = |e: &EventRow| {
+        let end = e.end_ms.unwrap_or(e.start_ms);
+        (e.start_ms.max(range.start_ms), end.min(range.end_ms))
+    };
+    // Browser rows add titles, never minutes: where a shell (or manual) row
+    // covers the same time, that row already counts it as work, hidden or
+    // away, so a hidden or away browser row adds only the time no other row
+    // covers.
+    let mut covered: Vec<(Millis, Millis)> = events
+        .iter()
+        .filter(|e| e.source != "browser")
+        .map(clip)
+        .filter(|(s, e)| e > s)
+        .collect();
+    let covered = merge_spans(&mut covered);
+    let (mut hidden_spans, mut afk_spans) = (Vec::new(), Vec::new());
     // Visible events with their span clipped to the day.
     let mut visible: Vec<(&EventRow, Source, (Millis, Millis))> = Vec::new();
     for e in &events {
-        let end = e.end_ms.unwrap_or(e.start_ms);
-        let span = (e.start_ms.max(range.start_ms), end.min(range.end_ms));
-        let dur = (span.1 - span.0).max(0);
-        if e.hidden {
-            hidden_ms += dur;
-        } else if e.afk {
-            afk_ms += dur;
+        let span = clip(e);
+        if e.hidden || e.afk {
+            let out = if e.hidden {
+                &mut hidden_spans
+            } else {
+                &mut afk_spans
+            };
+            if e.source == "browser" {
+                out.extend(uncovered(span, &covered));
+            } else if span.1 > span.0 {
+                out.push(span);
+            }
         } else {
             visible.push((e, source_of(&e.source), span));
         }
     }
+    let hidden_ms = union_ms(&mut hidden_spans);
+    let afk_ms = union_ms(&mut afk_spans);
     let by_rules = |e: &EventRow, src: Source| {
         resolve_project(
             rules,
@@ -418,13 +472,62 @@ fn trim_to_cap(input: &mut Pass2Input, counts: &mut [Vec<u32>]) {
     }
 }
 
-/// Reads the day from the store and builds the pass-2 input.
+/// Reads the day from the store and builds the pass-2 input from every
+/// session of the day ([`build_input_for`] with no session filter).
 pub fn build_input(
     store: &Store,
     range: &DayRange,
     never_include: Vec<String>,
     yesterday_ref: Option<String>,
 ) -> Result<Pass2Input, StoreError> {
+    build_input_for(store, range, None, never_include, yesterday_ref)
+}
+
+/// [`build_input`] limited to the sessions Merge Day selected: with
+/// `Some(ids)` it keeps the events and tasks whose `session_id` is in `ids`
+/// plus the manual rows with no session (a manual task added while idle
+/// belongs to the day, not to a recording); `None` keeps every row.
+///
+/// Rows are clipped to `range`: a row counts for the day only by its part
+/// inside `[start, end)`, and a row that ended exactly at the day's start
+/// belongs to the day before (Stop at 00:05 summarises 00:00-00:05 only).
+pub fn build_input_for(
+    store: &Store,
+    range: &DayRange,
+    sessions: Option<&[i64]>,
+    never_include: Vec<String>,
+    yesterday_ref: Option<String>,
+) -> Result<Pass2Input, StoreError> {
+    build_input_for_at(store, range, sessions, never_include, yesterday_ref, None)
+}
+
+/// [`build_input`] counting each open row (no `ended_at`) up to `open_end`
+/// (never before its own start) instead of as an empty row, for read models
+/// that show the running day. With `None` it is exactly [`build_input`].
+pub fn build_input_at(
+    store: &Store,
+    range: &DayRange,
+    never_include: Vec<String>,
+    yesterday_ref: Option<String>,
+    open_end: Option<Millis>,
+) -> Result<Pass2Input, StoreError> {
+    build_input_for_at(store, range, None, never_include, yesterday_ref, open_end)
+}
+
+/// [`build_input_for`] with the open-row end of [`build_input_at`].
+pub fn build_input_for_at(
+    store: &Store,
+    range: &DayRange,
+    sessions: Option<&[i64]>,
+    never_include: Vec<String>,
+    yesterday_ref: Option<String>,
+    open_end: Option<Millis>,
+) -> Result<Pass2Input, StoreError> {
+    let selected = |session: Option<i64>| match (sessions, session) {
+        (None, _) => true,
+        (Some(ids), Some(id)) => ids.contains(&id),
+        (Some(_), None) => false,
+    };
     let conn = store.conn();
     let projects = {
         let mut stmt = conn.prepare("SELECT id, name FROM projects ORDER BY id")?;
@@ -437,44 +540,70 @@ pub fn build_input(
         .collect::<Result<Vec<_>, _>>()?
     };
     let events = {
+        // Overlapping the day; a zero-length row counts when it starts
+        // inside it.
         let mut stmt = conn.prepare(
-            "SELECT source, app_id, title, url, project_id, started_at, ended_at, hidden, afk
+            "SELECT source, app_id, title, url, project_id, started_at, ended_at, hidden, afk,
+                    session_id
              FROM events
-             WHERE started_at < ?2 AND COALESCE(ended_at, started_at) >= ?1
+             WHERE started_at < ?2
+               AND (COALESCE(ended_at, max(started_at, COALESCE(?3, started_at))) > ?1
+                    OR started_at >= ?1)
              ORDER BY started_at, id",
         )?;
-        stmt.query_map([range.start_ms, range.end_ms], |r| {
-            Ok(EventRow {
-                source: r.get(0)?,
-                app_id: r.get(1)?,
-                title: r.get(2)?,
-                url: r.get(3)?,
-                project_id: r.get(4)?,
-                start_ms: r.get(5)?,
-                end_ms: r.get(6)?,
-                hidden: r.get(7)?,
-                afk: r.get(8)?,
+        let rows = stmt
+            .query_map(
+                rusqlite::params![range.start_ms, range.end_ms, open_end],
+                |r| {
+                    let start_ms: Millis = r.get(5)?;
+                    Ok((
+                        EventRow {
+                            source: r.get(0)?,
+                            app_id: r.get(1)?,
+                            title: r.get(2)?,
+                            url: r.get(3)?,
+                            project_id: r.get(4)?,
+                            start_ms,
+                            end_ms: r
+                                .get::<_, Option<Millis>>(6)?
+                                .or(open_end.map(|n| n.max(start_ms))),
+                            hidden: r.get(7)?,
+                            afk: r.get(8)?,
+                        },
+                        r.get::<_, Option<i64>>(9)?,
+                    ))
+                },
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows.into_iter()
+            .filter(|(e, session)| {
+                selected(*session) || (e.source == "manual" && session.is_none())
             })
-        })?
-        .collect::<Result<Vec<_>, _>>()?
+            .map(|(e, _)| e)
+            .collect::<Vec<_>>()
     };
     let tasks = {
         let mut stmt = conn.prepare(
-            "SELECT started_at, ended_at, title, category, apps, details, confidence
+            "SELECT started_at, ended_at, title, category, apps, details, confidence, session_id
              FROM tasks WHERE started_at < ?2 AND ended_at > ?1 ORDER BY started_at, ended_at, id",
         )?;
         let rows = stmt
             .query_map([range.start_ms, range.end_ms], |r| {
                 Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, Option<f64>>(6)?,
+                    (
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, Option<f64>>(6)?,
+                    ),
+                    r.get::<_, Option<i64>>(7)?,
                 ))
             })?
+            .filter(|row| row.as_ref().map_or(true, |(_, session)| selected(*session)))
+            .map(|row| row.map(|(task, _)| task))
             .collect::<Result<Vec<_>, _>>()?;
         let list = |s: &str, what: &str| {
             serde_json::from_str::<Vec<String>>(s)
@@ -643,11 +772,37 @@ pub async fn run_pass2(
     fallback_models: &[String],
 ) -> Pass2Report {
     let mut calls = Vec::new();
+    let result = run_pass2_into(
+        client,
+        clock,
+        sleeper,
+        policy,
+        input,
+        model,
+        fallback_models,
+        &mut calls,
+    )
+    .await;
+    Pass2Report { result, calls }
+}
+
+/// [`run_pass2`] with the attempt records pushed into `calls` as each one
+/// completes, so a caller that drops the future (a cancel) still holds the
+/// records of the attempts that reached the model and can store their
+/// spend.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_pass2_into(
+    client: &dyn LlmClient,
+    clock: &dyn Clock,
+    sleeper: &dyn Sleeper,
+    policy: &RetryPolicy,
+    input: &Pass2Input,
+    model: &str,
+    fallback_models: &[String],
+    calls: &mut Vec<LlmCallRecord>,
+) -> Result<Option<(EodDraft, LlmCompletion)>, LlmError> {
     if input.has_nothing() {
-        return Pass2Report {
-            result: Ok(None),
-            calls,
-        };
+        return Ok(None);
     }
     let env = Retrying {
         client,
@@ -661,11 +816,10 @@ pub async fn run_pass2(
     };
     let request = build_request(input, model, fallback_models);
     let accept = |done: &LlmCompletion| parse_draft(&done.content, input);
-    let result = complete_with_retries(&env, request, call, accept, &mut calls)
+    complete_with_retries(&env, request, call, accept, calls)
         .await
         .map(Some)
-        .map_err(BatchFailure::into_error);
-    Pass2Report { result, calls }
+        .map_err(BatchFailure::into_error)
 }
 
 #[cfg(test)]
@@ -859,6 +1013,159 @@ mod tests {
         assert_eq!(build(&s).work_minutes(), 20);
     }
 
+    /// A row that ended exactly at the day's start belongs to the day
+    /// before: neither its minutes nor its title count (nothing is
+    /// attributed to two days). A zero-length row at the start still does.
+    #[test]
+    fn a_row_ending_at_the_day_start_belongs_to_the_previous_day() {
+        let s = store_with_projects();
+        let row = |title: &str, start: i64, end: i64| {
+            ev(
+                &s,
+                "shell",
+                Some("code"),
+                Some(title),
+                Some(1),
+                start,
+                Some(end),
+                false,
+                false,
+            )
+        };
+        row("Late night fix", T0 - 30 * MIN, T0);
+        row("Morning plan", T0, T0 + 5 * MIN);
+        row("Instant", T0, T0);
+        let i = build(&s);
+        assert_eq!(i.work_minutes(), 5);
+        assert_eq!(
+            i.project_summaries[0].top_titles,
+            vec!["Instant", "Morning plan"]
+        );
+    }
+
+    /// One row per `(session, source, title, start, end)`; `session` must
+    /// exist in `sessions` when `Some`.
+    fn sev(s: &Store, session: Option<i64>, source: &str, title: &str, start: i64, end: i64) {
+        s.conn()
+            .execute(
+                "INSERT INTO events(session_id,source,app_id,title,started_at,ended_at)
+                 VALUES (?1,?2,?3,?4,?5,?6)",
+                rusqlite::params![
+                    session,
+                    source,
+                    (source == "shell").then_some("code"),
+                    title,
+                    start,
+                    end
+                ],
+            )
+            .unwrap();
+    }
+
+    fn task(s: &Store, session: Option<i64>, title: &str, start: i64, end: i64) {
+        s.conn()
+            .execute(
+                "INSERT INTO tasks(session_id,started_at,ended_at,title) VALUES (?1,?2,?3,?4)",
+                rusqlite::params![session, start, end, title],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn build_input_for_keeps_selected_sessions_and_unsessioned_manual_tasks() {
+        let s = store_with_projects();
+        s.conn()
+            .execute_batch(&format!(
+                "INSERT INTO sessions(id,started_at,ended_at,state) VALUES
+                 (1,{a},{b},'idle'),(2,{b},{c},'idle'),(3,{c},{d},'idle');",
+                a = T0,
+                b = T0 + 60 * MIN,
+                c = T0 + 120 * MIN,
+                d = T0 + 180 * MIN
+            ))
+            .unwrap();
+        sev(&s, Some(1), "shell", "Session one work", T0, T0 + 10 * MIN);
+        sev(
+            &s,
+            Some(2),
+            "shell",
+            "Session two work",
+            T0 + 60 * MIN,
+            T0 + 80 * MIN,
+        );
+        sev(
+            &s,
+            Some(3),
+            "shell",
+            "Session three work",
+            T0 + 120 * MIN,
+            T0 + 150 * MIN,
+        );
+        sev(
+            &s,
+            Some(1),
+            "manual",
+            "Manual in session one",
+            T0 + 15 * MIN,
+            T0 + 20 * MIN,
+        );
+        sev(
+            &s,
+            None,
+            "manual",
+            "Manual between sessions",
+            T0 + 200 * MIN,
+            T0 + 230 * MIN,
+        );
+        // Only a manual row is kept without a session.
+        sev(
+            &s,
+            None,
+            "shell",
+            "Unsessioned shell",
+            T0 + 300 * MIN,
+            T0 + 310 * MIN,
+        );
+        task(&s, Some(1), "Task one", T0, T0 + 10 * MIN);
+        task(&s, Some(2), "Task two", T0 + 60 * MIN, T0 + 80 * MIN);
+        task(&s, Some(3), "Task three", T0 + 120 * MIN, T0 + 150 * MIN);
+        task(
+            &s,
+            None,
+            "Task without session",
+            T0 + 400 * MIN,
+            T0 + 410 * MIN,
+        );
+
+        let i = build_input_for(&s, &range(), Some(&[1, 3]), vec![], Some("ref".into())).unwrap();
+        let titles: Vec<&str> = i
+            .project_summaries
+            .iter()
+            .flat_map(|p| p.top_titles.iter().map(String::as_str))
+            .collect();
+        assert_eq!(titles, vec!["Session one work", "Session three work"]);
+        let manual: Vec<&str> = i.manual_tasks.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(
+            manual,
+            vec!["Manual in session one", "Manual between sessions"]
+        );
+        let tasks: Vec<&str> = i.tasks.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(tasks, vec!["Task one", "Task three"]);
+        assert_eq!(i.work_minutes(), 10 + 30 + 5 + 30);
+        assert_eq!(i.yesterday_ref.as_deref(), Some("ref"));
+
+        // `None` keeps everything, exactly as `build_input`.
+        let all = build_input_for(&s, &range(), None, vec![], None).unwrap();
+        assert_eq!(all, build(&s));
+        assert_eq!(all.tasks.len(), 4);
+        assert_eq!(all.work_minutes(), 10 + 20 + 30 + 5 + 30 + 10);
+        // An empty selection keeps only the unsessioned manual rows.
+        let none = build_input_for(&s, &range(), Some(&[]), vec![], None).unwrap();
+        assert_eq!(none.manual_tasks.len(), 1);
+        assert!(none.tasks.is_empty());
+        assert_eq!(none.work_minutes(), 30);
+    }
+
     #[test]
     fn unassigned_events_use_rules_then_fall_back() {
         let s = store_with_projects();
@@ -980,6 +1287,79 @@ mod tests {
         let i = build(&s);
         assert!(i.project_summaries.is_empty());
         assert_eq!(i.hidden_minutes, 5);
+    }
+
+    #[test]
+    fn hidden_and_afk_browser_rows_add_no_minutes() {
+        let s = store_with_projects();
+        // A hidden shell row and the hidden browser row over it: 60, not 120.
+        for (src, app) in [("shell", "firefox"), ("browser", "firefox")] {
+            ev(
+                &s,
+                src,
+                Some(app),
+                None,
+                None,
+                T0,
+                Some(T0 + 60 * MIN),
+                true,
+                false,
+            );
+        }
+        // An away shell row and an away browser row over it: 30, not 60.
+        for src in ["shell", "browser"] {
+            ev(
+                &s,
+                src,
+                Some("firefox"),
+                None,
+                None,
+                T0 + 60 * MIN,
+                Some(T0 + 90 * MIN),
+                false,
+                true,
+            );
+        }
+        // A hidden browser row over visible work: the work keeps it.
+        ev(
+            &s,
+            "shell",
+            Some("firefox"),
+            Some("Docs"),
+            Some(1),
+            T0 + 90 * MIN,
+            Some(T0 + 120 * MIN),
+            false,
+            false,
+        );
+        ev(
+            &s,
+            "browser",
+            Some("firefox"),
+            None,
+            None,
+            T0 + 90 * MIN,
+            Some(T0 + 120 * MIN),
+            true,
+            false,
+        );
+        let i = build(&s);
+        assert_eq!(i.hidden_minutes, 60);
+        assert_eq!(i.afk_minutes, 30);
+        assert_eq!(i.work_minutes(), 30);
+        // A browser row no other row covers still counts its own time.
+        ev(
+            &s,
+            "browser",
+            None,
+            None,
+            None,
+            T0 + 200 * MIN,
+            Some(T0 + 208 * MIN),
+            true,
+            false,
+        );
+        assert_eq!(build(&s).hidden_minutes, 68);
     }
 
     #[test]

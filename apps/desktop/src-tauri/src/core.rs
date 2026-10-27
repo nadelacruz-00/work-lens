@@ -10,19 +10,30 @@
 //! * `pairing_gate` (async) does the same for the pairing lists and
 //!   `version`; `settings_gate` (async) serialises `save_settings` (read →
 //!   store → replace), taken before the session mutex.
+//! * `spend_cap_gate` (async) serialises `check_spend_cap` (read the cap and
+//!   this month's spend → pause or resume). Order: `spend_cap_gate` →
+//!   `status_gate` → the session mutex; it is never taken while
+//!   `status_gate`, `regen_gate` or `settings_gate` is held.
 //! * Every std mutex (`status`, `helper`, `last_focus`, `stop`,
-//!   `started_at`) is held only for a copy in or out, never across an await,
+//!   `started_at`, `cli`, `sticky_hidden`) is held only for a copy in or out, never across an await,
 //!   and never while another of them is taken.
 //! * Stop & Summarize runs on its own task; the `stop` slot is occupied
 //!   from the command until that task has its outcome, and while it is the
 //!   cached phase reads `summarizing` whatever the session says (the session
 //!   only turns `summarizing` once the task reaches it).
+//! * Regenerate (Report Studio) runs on its own task too; the `regen` slot
+//!   (std) holds its token and a done signal. `regen_gate` (async)
+//!   serialises "cancel and await the running one → check idle → occupy
+//!   the slot", so two quick clicks leave one run. Start and the exit
+//!   cancel the running one through its token.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use worklens_core::capture::policy::CaptureConfig;
+use worklens_core::eod::drafts;
 use worklens_core::events::ShellFocus;
 use worklens_core::llm::{LlmClient, RetryPolicy, Sleeper};
 use worklens_core::pairing::{self, BrowserProfile};
@@ -37,6 +48,7 @@ use worklens_core::time::{Clock, DayRange, Millis};
 use worklens_platform::Platform;
 
 use crate::adapter::{KeystoreFrameKeys, PlatformCapturer};
+use crate::clipboard::Clipboard;
 use crate::error::{CommandError, session_error_code};
 use crate::llm::{LlmHandle, SettingsSender};
 use crate::notices::disk::DiskWatch;
@@ -88,6 +100,28 @@ struct StopSlot {
     cancel: CancelToken,
 }
 
+struct RegenSlot {
+    id: u64,
+    cancel: CancelToken,
+    /// Turns true when the regenerate's task has finished.
+    done: tokio::sync::watch::Receiver<bool>,
+}
+
+/// Signals a Regenerate's end to [`AppCore::cancel_regenerate`] waiters.
+pub(crate) struct RegenDone(tokio::sync::watch::Sender<bool>);
+
+impl RegenDone {
+    pub(crate) fn finish(self) {
+        self.0.send_replace(true);
+    }
+}
+
+/// Completes once the regenerate behind `done` has finished (its task
+/// ended or its sender was dropped).
+pub(crate) async fn regenerate_finished(mut done: tokio::sync::watch::Receiver<bool>) {
+    let _ = done.wait_for(|d| *d).await;
+}
+
 #[derive(Default)]
 struct Helper {
     /// Live host connections and the browser each one reported.
@@ -137,9 +171,20 @@ pub struct AppCore {
     last_focus: Mutex<Option<ShellFocus>>,
     stop: Mutex<Option<StopSlot>>,
     next_stop: AtomicU64,
+    regen: Mutex<Option<RegenSlot>>,
+    next_regen: AtomicU64,
+    /// Held from a Regenerate's cancel-and-await of the previous one until
+    /// its own slot is taken.
+    regen_gate: tokio::sync::Mutex<()>,
+    /// Copy for Email's clipboard, once launch installed it.
+    clipboard: OnceLock<Arc<dyn Clipboard>>,
     pairing_gate: tokio::sync::Mutex<u64>,
     /// Held across read → store → replace in `save_settings`.
     settings_gate: tokio::sync::Mutex<()>,
+    /// Held across a whole `costs::check_spend_cap` (read spend and cap →
+    /// pause or resume), so a poll that read the old cap cannot apply it
+    /// after a Raise cap's own check.
+    pub(crate) spend_cap_gate: tokio::sync::Mutex<()>,
     quitting: AtomicBool,
     /// Start commands in flight (see [`Self::begin_start`]).
     starting: AtomicUsize,
@@ -156,6 +201,12 @@ pub struct AppCore {
     /// pushes the tray state to it even when unchanged.
     tray_generation: AtomicU64,
     disk_watch: OnceLock<DiskWatch>,
+    /// The `worklens` CLI the browser helper runs through
+    /// (`helper::cli_path` at launch).
+    cli: Mutex<PathBuf>,
+    /// Classes picked this session whose write to the extension's hidden
+    /// apps failed: kept hidden in core whatever the extension's list says.
+    sticky_hidden: Mutex<BTreeSet<String>>,
 }
 
 /// Degraded unless the platform reports focus and capture.
@@ -199,6 +250,9 @@ impl AppCore {
             sender.clone(),
             frame_keys.clone(),
         );
+        // The last hidden-apps list, so a hidden browser's events are
+        // dropped from launch on (the extension's list replaces it once read).
+        deps.hidden_apps = crate::commands::privacy::cached_hidden_apps(&parts.store);
         deps.capture = CaptureConfig::default()
             .with_period_ms(u64::from(settings.get().capture_period_s) * 1000);
         let session = Session::open(parts.store, deps).map_err(|e| {
@@ -250,8 +304,13 @@ impl AppCore {
             last_focus: Mutex::new(None),
             stop: Mutex::new(None),
             next_stop: AtomicU64::new(0),
+            regen: Mutex::new(None),
+            next_regen: AtomicU64::new(0),
+            regen_gate: tokio::sync::Mutex::new(()),
+            clipboard: OnceLock::new(),
             pairing_gate: tokio::sync::Mutex::new(0),
             settings_gate: tokio::sync::Mutex::new(()),
+            spend_cap_gate: tokio::sync::Mutex::new(()),
             quitting: AtomicBool::new(false),
             starting: AtomicUsize::new(0),
             shut_down: AtomicBool::new(false),
@@ -260,6 +319,8 @@ impl AppCore {
             window_hidden: AtomicBool::new(false),
             tray_generation: AtomicU64::new(0),
             disk_watch: OnceLock::new(),
+            cli: Mutex::new(crate::helper::cli_path()),
+            sticky_hidden: Mutex::default(),
         });
         Ok((core, recovery))
     }
@@ -372,11 +433,21 @@ impl AppCore {
         Ok(next)
     }
 
-    /// What pass 2 needs for `day`: the LLM handle, the default retry policy
-    /// and the model, fallbacks and never-include list of the settings.
+    /// What pass 2 needs for `day`: the LLM handle, the default retry policy,
+    /// the model, fallbacks and never-include list of the settings, and the
+    /// Yesterday's Ref override stored for the day (none when it cannot be
+    /// read: the finalized reference is sent). Every session of the day.
     pub async fn pass2_deps(&self, day: DayRange, cancel: CancelToken) -> Pass2Deps {
         let s = self.settings.get();
         let client: Arc<dyn LlmClient> = self.llm.clone();
+        let yesterday_override = self
+            .session
+            .with_store(|store| drafts::yesterday_override(store, day.day))
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "Yesterday's Ref override not read; finalized ref used");
+                None
+            });
         Pass2Deps {
             client,
             retry: RetryPolicy::default(),
@@ -385,6 +456,8 @@ impl AppCore {
             never_include: s.never_include,
             day,
             cancel,
+            yesterday_override,
+            sessions: None,
         }
     }
 
@@ -440,6 +513,13 @@ impl AppCore {
             h.rejected = false;
         }
         !h.live.is_empty()
+    }
+
+    /// The browsers with a live native-host connection, sorted.
+    pub(crate) fn connected_browsers(&self) -> Vec<String> {
+        let helper = lock(&self.helper);
+        let set: BTreeSet<String> = helper.live.values().cloned().collect();
+        set.into_iter().collect()
     }
 
     /// A host connection ended; whether any is still live.
@@ -515,6 +595,98 @@ impl AppCore {
         }
     }
 
+    /// Serialises Regenerate's cancel-await-occupy (see the module docs).
+    pub(crate) async fn regen_gate(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.regen_gate.lock().await
+    }
+
+    /// Occupies the regenerate slot with a fresh token (the caller holds
+    /// [`Self::regen_gate`] and has awaited the previous run).
+    pub(crate) fn begin_regenerate(&self) -> (u64, CancelToken, RegenDone) {
+        let id = self.next_regen.fetch_add(1, Ordering::SeqCst);
+        let cancel = CancelToken::new();
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        *lock(&self.regen) = Some(RegenSlot {
+            id,
+            cancel: cancel.clone(),
+            done: rx,
+        });
+        (id, cancel, RegenDone(tx))
+    }
+
+    /// [`Self::begin_regenerate`], then `quitting` read again: an exit
+    /// whose `cancel_regenerate` ran before the slot was taken saw no run
+    /// to cancel, so the slot is freed and `None` returned. `quitting` is
+    /// set (SeqCst) before the exit takes the `regen` lock, and read here
+    /// after this call took it, so one side always sees the other.
+    pub(crate) fn try_begin_regenerate(&self) -> Option<(u64, CancelToken, RegenDone)> {
+        let (id, cancel, done) = self.begin_regenerate();
+        if self.quitting.load(Ordering::SeqCst) {
+            cancel.cancel();
+            self.end_regenerate(id);
+            done.finish();
+            return None;
+        }
+        Some((id, cancel, done))
+    }
+
+    /// Frees the regenerate slot of run `id`.
+    pub(crate) fn end_regenerate(&self, id: u64) {
+        let mut slot = lock(&self.regen);
+        if slot.as_ref().is_some_and(|s| s.id == id) {
+            *slot = None;
+        }
+    }
+
+    /// Cancels the running Regenerate; its done signal to await, or `None`
+    /// when none runs.
+    pub(crate) fn cancel_regenerate(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
+        lock(&self.regen).as_ref().map(|s| {
+            s.cancel.cancel();
+            s.done.clone()
+        })
+    }
+
+    /// Whether a Regenerate is running.
+    pub fn regenerating(&self) -> bool {
+        lock(&self.regen).is_some()
+    }
+
+    /// Copy for Email's clipboard; the first install wins.
+    pub fn install_clipboard(&self, clipboard: Arc<dyn Clipboard>) {
+        let _ = self.clipboard.set(clipboard);
+    }
+
+    /// The installed clipboard (`None` before launch installed one).
+    pub fn clipboard(&self) -> Option<Arc<dyn Clipboard>> {
+        self.clipboard.get().cloned()
+    }
+
+    /// See `sticky_hidden`.
+    pub(crate) fn sticky_hidden(&self) -> Vec<String> {
+        lock(&self.sticky_hidden).iter().cloned().collect()
+    }
+
+    pub(crate) fn stick_hidden(&self, class: &str) {
+        lock(&self.sticky_hidden).insert(class.to_owned());
+    }
+
+    pub(crate) fn unstick_hidden(&self, class: &str) {
+        lock(&self.sticky_hidden).remove(class);
+    }
+
+    /// The `worklens` CLI for the browser helper commands.
+    pub fn cli_path(&self) -> PathBuf {
+        lock(&self.cli).clone()
+    }
+
+    /// Points the browser helper commands at another CLI (tests: a stub
+    /// script in a temp dir, never the real one).
+    #[cfg(test)]
+    pub(crate) fn set_cli_path(&self, path: PathBuf) {
+        *lock(&self.cli) = path;
+    }
+
     /// Where the disk recheck measures; the first install wins.
     pub fn install_disk_watch(&self, watch: DiskWatch) {
         let _ = self.disk_watch.set(watch);
@@ -543,7 +715,9 @@ impl AppCore {
     /// The app is exiting: sets `quitting` (the poll and the timers end),
     /// cancels a running Stop (its token, for a Stop that has not reached
     /// the session yet; `Session::shutdown` cancels and awaits one that
-    /// has), then runs `Session::shutdown` (closes the open rows, spills the
+    /// has) and a running Regenerate (its token; it is awaited before the
+    /// session shuts down, so it writes nothing afterwards), then runs
+    /// `Session::shutdown` (closes the open rows, spills the
     /// frames held in memory, encrypted), waiting at most
     /// [`SHUTDOWN_CEILING_MS`] (then it logs and gives up, so an exit never
     /// hangs on a keyring or disk that does not answer). Only the first
@@ -556,8 +730,17 @@ impl AppCore {
         if self.cancel_stop() {
             tracing::info!("exit: Stop & Summarize cancelled");
         }
+        let regen = self.cancel_regenerate();
+        if regen.is_some() {
+            tracing::info!("exit: Regenerate cancelled");
+        }
         use futures_util::future::{Either, select};
-        let shutdown = std::pin::pin!(self.session.shutdown());
+        let shutdown = std::pin::pin!(async {
+            if let Some(done) = regen {
+                regenerate_finished(done).await;
+            }
+            self.session.shutdown().await
+        });
         let ceiling = self.sleeper.sleep_ms(SHUTDOWN_CEILING_MS);
         match select(shutdown, ceiling).await {
             Either::Left((Ok(spilled), _)) => tracing::info!(spilled, "session shut down"),
@@ -732,6 +915,19 @@ mod tests {
         assert_eq!(deps.never_include, vec!["Project Zebra".to_string()]);
         assert_eq!(deps.day, day);
         assert_eq!(deps.retry, RetryPolicy::default());
+        assert_eq!(deps.yesterday_override, None);
+        assert_eq!(deps.sessions, None, "every session of the day");
+
+        t.core
+            .session
+            .with_store(|s| drafts::set_yesterday_override(s, day.day, "Done: edited"))
+            .await
+            .expect("override stored");
+        let deps = t.core.pass2_deps(day, CancelToken::new()).await;
+        assert_eq!(deps.yesterday_override.as_deref(), Some("Done: edited"));
+        let next = DayRange::in_zone(day.day.succ_opt().unwrap(), &chrono::Utc);
+        let deps = t.core.pass2_deps(next, CancelToken::new()).await;
+        assert_eq!(deps.yesterday_override, None, "the override is per day");
     }
 
     #[tokio::test]

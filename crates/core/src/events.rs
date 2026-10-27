@@ -31,6 +31,20 @@ pub enum HiddenReason {
 }
 
 impl HiddenReason {
+    /// Every reason, in the order of the shared `fixtures/ipc/hidden_reasons.json`.
+    pub const ALL: [HiddenReason; 5] = [
+        Self::NoWorkSignal,
+        Self::NotApproved,
+        Self::HiddenApp,
+        Self::HelperOffline,
+        Self::SelfApp,
+    ];
+
+    /// The reason stored as `s` (`as_str`'s inverse); `None` for anything else.
+    pub fn parse(s: &str) -> Option<HiddenReason> {
+        Self::ALL.into_iter().find(|r| r.as_str() == s)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::NoWorkSignal => "no_work_signal",
@@ -460,6 +474,31 @@ impl EventLog {
         Ok(n > 0)
     }
 
+    /// Hide already written browser rows (their browser app was hidden
+    /// after the fact): set `hidden` and the reason, drop title and URL; an
+    /// open one ends at `at_ms` (never before its own start). Only browser
+    /// rows are touched; returns how many changed.
+    pub fn hide_browser_rows(
+        &mut self,
+        store: &Store,
+        ids: &[i64],
+        reason: HiddenReason,
+        at_ms: Millis,
+    ) -> Result<usize, EventError> {
+        let tx = store.conn().unchecked_transaction()?;
+        let mut hidden = 0;
+        for &id in ids {
+            hidden += tx.execute(
+                "UPDATE events SET hidden = 1, hidden_reason = ?1, title = NULL, url = NULL,
+                        ended_at = coalesce(ended_at, max(?2, started_at))
+                 WHERE id = ?3 AND source = 'browser'",
+                params![reason.as_str(), at_ms, id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(hidden)
+    }
+
     /// Close every open event at `at_ms` (never before its own start).
     pub fn close_open(&mut self, store: &Store, at_ms: Millis) -> Result<usize, EventError> {
         Ok(store.conn().execute(
@@ -658,6 +697,25 @@ pub fn render_day(
 mod tests {
     use super::*;
     use crate::time::FakeClock;
+
+    /// Adding a variant breaks this match until `ALL` (and the shared
+    /// fixture) list it.
+    #[test]
+    fn all_lists_every_variant_once_in_order() {
+        fn index(r: HiddenReason) -> usize {
+            match r {
+                HiddenReason::NoWorkSignal => 0,
+                HiddenReason::NotApproved => 1,
+                HiddenReason::HiddenApp => 2,
+                HiddenReason::HelperOffline => 3,
+                HiddenReason::SelfApp => 4,
+            }
+        }
+        assert_eq!(HiddenReason::ALL.len(), 5);
+        for (i, r) in HiddenReason::ALL.iter().enumerate() {
+            assert_eq!(index(*r), i);
+        }
+    }
     use chrono::{NaiveDate, Utc};
 
     fn log_at(ms: Millis) -> (Store, EventLog, FakeClock) {

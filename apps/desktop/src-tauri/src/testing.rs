@@ -19,8 +19,9 @@ use worklens_core::settings::AppSettings;
 use worklens_core::store::Store;
 use worklens_core::time::{FakeClock, FakeTimer, Millis};
 use worklens_platform::{
-    BoxStream, Capabilities, CaptureError, CaptureRequest, CapturedFrame, Keystore, KeystoreError,
-    MemoryKeystore, Platform, PlatformEvent, SecretItem, TrayAction, TrayState,
+    BoxStream, Capabilities, CaptureError, CaptureRequest, CapturedFrame, ExtensionSettings,
+    ExtensionSettingsPatch, Keystore, KeystoreError, MemoryKeystore, Platform, PlatformEvent,
+    SecretItem, TrayAction, TrayState,
 };
 
 use crate::core::{AppCore, CoreParts, HostLink};
@@ -144,6 +145,14 @@ pub struct FakePlatform {
     picks: Mutex<VecDeque<Result<String, CaptureError>>>,
     tray_hangs: AtomicBool,
     tray_refuses: AtomicBool,
+    ext_settings: Mutex<ExtensionSettings>,
+    settings_patches: Mutex<Vec<ExtensionSettingsPatch>>,
+    settings_error: Mutex<Option<CaptureError>>,
+    /// Whether a pick adds its class to `hidden_apps` (the extension skips
+    /// it when disabled mid-pick).
+    pick_writes_list: AtomicBool,
+    /// While set, `set_extension_settings` fails (reads still answer).
+    writes_fail: AtomicBool,
 }
 
 impl Default for FakePlatform {
@@ -174,6 +183,14 @@ impl FakePlatform {
             picks: Mutex::default(),
             tray_hangs: AtomicBool::new(false),
             tray_refuses: AtomicBool::new(false),
+            ext_settings: Mutex::new(ExtensionSettings {
+                hidden_apps: Vec::new(),
+                idle_threshold_minutes: 5,
+            }),
+            settings_patches: Mutex::default(),
+            settings_error: Mutex::new(None),
+            pick_writes_list: AtomicBool::new(true),
+            writes_fail: AtomicBool::new(false),
         }
     }
 
@@ -214,6 +231,33 @@ impl FakePlatform {
     pub fn set_tray_refuses(&self, refuses: bool) {
         self.tray_refuses.store(refuses, Ordering::SeqCst);
     }
+    /// The in-memory extension settings (what the extension's GSettings
+    /// would hold).
+    pub fn extension_settings_now(&self) -> ExtensionSettings {
+        lock(&self.ext_settings).clone()
+    }
+    /// Replaces the in-memory extension settings.
+    pub fn set_extension_settings_now(&self, s: ExtensionSettings) {
+        *lock(&self.ext_settings) = s;
+    }
+    /// Every `set_extension_settings` patch, in call order.
+    pub fn settings_patches(&self) -> Vec<ExtensionSettingsPatch> {
+        lock(&self.settings_patches).clone()
+    }
+    /// While set, `extension_settings` and `set_extension_settings` fail
+    /// with this error (a patch is still recorded, never applied).
+    pub fn set_settings_error(&self, e: Option<CaptureError>) {
+        *lock(&self.settings_error) = e;
+    }
+    /// Whether a successful pick adds its class to the hidden apps.
+    pub fn set_pick_writes_list(&self, writes: bool) {
+        self.pick_writes_list.store(writes, Ordering::SeqCst);
+    }
+    /// While true, `set_extension_settings` fails with a backend error (the
+    /// patch is still recorded, never applied).
+    pub fn set_settings_writes_fail(&self, fail: bool) {
+        self.writes_fail.store(fail, Ordering::SeqCst);
+    }
     pub fn relink_count(&self) -> usize {
         self.relinks.load(Ordering::SeqCst)
     }
@@ -253,6 +297,16 @@ impl Platform for FakePlatform {
     }
     fn pick_window<'a>(&'a self) -> BoxFuture<'a, Result<String, CaptureError>> {
         let next = lock(&self.picks).pop_front();
+        // Like the extension: a picked class joins its hidden-apps list.
+        if let Some(Ok(class)) = next
+            .as_ref()
+            .filter(|_| self.pick_writes_list.load(Ordering::SeqCst))
+        {
+            let mut cur = lock(&self.ext_settings);
+            if !cur.hidden_apps.contains(class) {
+                cur.hidden_apps.push(class.clone());
+            }
+        }
         Box::pin(async move {
             next.unwrap_or_else(|| Err(CaptureError::Backend("fake: no scripted pick".into())))
         })
@@ -280,6 +334,51 @@ impl Platform for FakePlatform {
     fn relink(&self) -> BoxFuture<'_, ()> {
         self.relinks.fetch_add(1, Ordering::SeqCst);
         Box::pin(async {})
+    }
+    fn extension_settings(&self) -> BoxFuture<'_, Result<ExtensionSettings, CaptureError>> {
+        let result = match lock(&self.settings_error).clone() {
+            Some(e) => Err(e),
+            None => Ok(lock(&self.ext_settings).clone()),
+        };
+        Box::pin(async move { result })
+    }
+    fn set_extension_settings<'a>(
+        &'a self,
+        patch: &'a ExtensionSettingsPatch,
+    ) -> BoxFuture<'a, Result<(), CaptureError>> {
+        lock(&self.settings_patches).push(patch.clone());
+        let write_error = self
+            .writes_fail
+            .load(Ordering::SeqCst)
+            .then(|| CaptureError::Backend("fake: write refused".into()));
+        let result = match lock(&self.settings_error).clone().or(write_error) {
+            Some(e) => Err(e),
+            None if patch
+                .idle_threshold_minutes
+                .is_some_and(|m| !(1..=30).contains(&m)) =>
+            {
+                // All or nothing, like the extension.
+                Err(CaptureError::BadArgs("idleThresholdMinutes".into()))
+            }
+            None => {
+                let mut cur = lock(&self.ext_settings);
+                // Same rules as the extension: deduplicated, own app never stored.
+                if let Some(apps) = &patch.hidden_apps {
+                    let mut list: Vec<String> = Vec::new();
+                    for a in apps {
+                        if !a.is_empty() && a != "com.nadelacruz.worklens" && !list.contains(a) {
+                            list.push(a.clone());
+                        }
+                    }
+                    cur.hidden_apps = list;
+                }
+                if let Some(m) = patch.idle_threshold_minutes {
+                    cur.idle_threshold_minutes = m;
+                }
+                Ok(())
+            }
+        };
+        Box::pin(async move { result })
     }
 }
 
@@ -488,6 +587,13 @@ impl LlmClient for HeldLlm {
 /// A 16×16 white JPEG (decodes, so the capture policy keeps it).
 pub const WHITE_JPEG: &[u8] = include_bytes!("testdata/white16.jpg");
 
+/// A CLI path that never exists (`TestCore`'s default).
+pub fn no_cli() -> std::path::PathBuf {
+    std::env::temp_dir()
+        .join("worklens-tests-no-such-dir")
+        .join("worklens")
+}
+
 /// 2027-01-15 08:00:00 UTC.
 pub const T0: Millis = 1_800_000_000_000;
 pub const MIN: Millis = 60_000;
@@ -567,15 +673,20 @@ impl Rig {
             timer,
             host,
         } = self;
-        (parts, move |(core, recovery)| TestCore {
-            core,
-            recovery,
-            platform,
-            sink,
-            llm,
-            clock,
-            timer,
-            host,
+        (parts, move |(core, recovery)| {
+            // No test may run the real `worklens` CLI: a path that does
+            // not exist until a test points it at its own stub.
+            core.set_cli_path(no_cli());
+            TestCore {
+                core,
+                recovery,
+                platform,
+                sink,
+                llm,
+                clock,
+                timer,
+                host,
+            }
         })
     }
 
@@ -760,5 +871,43 @@ pub async fn record_one_frame_and_exit(path: &std::path::Path, fake: &Arc<FakePl
     match t.core.session.shutdown().await {
         Ok(1) => {}
         other => panic!("one frame spilled at exit, got {other:?}"),
+    }
+}
+
+#[cfg(test)]
+mod fake_settings_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn fake_platform_settings_round_trip_and_reject_atomically() {
+        let p = FakePlatform::new();
+        assert_eq!(
+            p.extension_settings().await.unwrap().idle_threshold_minutes,
+            5
+        );
+        p.set_extension_settings(&ExtensionSettingsPatch {
+            hidden_apps: Some(vec![
+                "a".into(),
+                "a".into(),
+                "com.nadelacruz.worklens".into(),
+            ]),
+            idle_threshold_minutes: Some(9),
+        })
+        .await
+        .unwrap();
+        let got = p.extension_settings().await.unwrap();
+        assert_eq!(
+            (got.hidden_apps, got.idle_threshold_minutes),
+            (vec!["a".to_owned()], 9)
+        );
+        let bad = p
+            .set_extension_settings(&ExtensionSettingsPatch {
+                hidden_apps: Some(vec!["b".into()]),
+                idle_threshold_minutes: Some(0),
+            })
+            .await;
+        assert!(matches!(bad, Err(CaptureError::BadArgs(_))));
+        assert_eq!(p.extension_settings_now().hidden_apps, ["a"]);
+        assert_eq!(p.settings_patches().len(), 2);
     }
 }
