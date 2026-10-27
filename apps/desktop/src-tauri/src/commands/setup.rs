@@ -33,7 +33,7 @@ pub struct SetupBrowser {
     pub manifest_installed: bool,
     /// A native host of this family is connected.
     pub host_connected: bool,
-    /// A profile of this family has asked to pair (pending, approved or ignored).
+    /// A profile of this family has asked to pair (pending or approved; an ignored one is not asking).
     pub requested: bool,
 }
 
@@ -61,7 +61,6 @@ pub async fn get_setup(core: &AppCore, include_helper: bool) -> Result<SetupStat
     };
     let pending = core.session.pending_profiles().await?;
     let approved = core.session.approved_profiles().await?;
-    let ignored = core.session.ignored_profiles().await?;
     let connected: Vec<BrowserFamily> = core
         .connected_browsers()
         .iter()
@@ -70,7 +69,6 @@ pub async fn get_setup(core: &AppCore, include_helper: bool) -> Result<SetupStat
     let asked: Vec<BrowserFamily> = pending
         .iter()
         .chain(&approved)
-        .chain(&ignored)
         .filter_map(|p| browser_family(&p.browser))
         .collect();
     let browsers = helper
@@ -153,6 +151,35 @@ mod tests {
         assert_eq!(setup.approved_count, 0);
         assert_eq!(setup.extension, "connected");
         assert!(setup.helper.is_some());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_ignored_profile_is_not_a_request() {
+        let t = TestCore::build();
+        let dir = tempfile::tempdir().expect("dir");
+        let cli = crate::helper::stub::write(
+            dir.path(),
+            r#"printf '%s\n' '{"appVersion":"0.1.0","hostVersion":"0.1.0","browsers":[{"family":"zen","state":"installed"}]}'"#,
+        );
+        t.core.set_cli_path(cli);
+        t.core
+            .session
+            .on_extension(ExtensionMessage {
+                browser: Some("zen".into()),
+                profile: "Work".into(),
+                token: PairingToken::parse(TOKEN).expect("token"),
+                kind: BrowserKind::Focus,
+                url: Some("https://example.com/doc".into()),
+                title: Some("Docs".into()),
+                ts_ms: T0,
+            })
+            .await
+            .expect("admitted");
+        let id = t.core.session.pending_profiles().await.expect("p")[0].id;
+        assert!(t.core.session.ignore_profile(id).await.expect("ignored"));
+        let setup = get_setup(&t.core, true).await.expect("setup");
+        assert!(!setup.browsers[0].requested);
     }
 
     #[cfg(unix)]

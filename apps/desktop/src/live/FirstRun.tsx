@@ -4,7 +4,7 @@ import { StatusDot } from "../components/primitives/StatusDot";
 import { copy } from "../copy";
 import { fill } from "../format";
 import { approveProfile, ignoreProfile, installBrowserHelper, openLink } from "../ipc/commands";
-import type { PairingState, ProfileView } from "../ipc/types";
+import type { PairingState, ProfileView, SetupState } from "../ipc/types";
 import { useNav } from "../layout/nav";
 import { useCommand, useToast } from "../notices/NoticeHost";
 import { hideSetupChecklist, useChecklistForced } from "../state/setupChecklist";
@@ -19,6 +19,22 @@ const browserName = (family: string): string =>
   Object.hasOwn(copy.settings.helper.browsers, family)
     ? copy.settings.helper.browsers[family as keyof typeof copy.settings.helper.browsers]
     : family;
+
+/** The extension step's own line: the install hint only while it is missing. */
+function extensionLine(state: SetupState["extension"]): string | undefined {
+  switch (state) {
+    case "missing":
+      return c.extensionHint;
+    case "too_old":
+      return copy.notices.conditions.extension.too_old_unknown;
+    case "not_paired":
+      return copy.notices.conditions.extension.not_paired;
+    case "unsupported":
+      return copy.live.session.degradedStart;
+    default:
+      return undefined;
+  }
+}
 
 function Step({ id, done, title, hint, children }: { id?: string; done: boolean; title: string; hint?: string; children?: ReactNode }) {
   return (
@@ -41,10 +57,10 @@ function Step({ id, done, title, hint, children }: { id?: string; done: boolean;
  * green; it then collapses to "Setup complete" until Settings asks for it again.
  */
 export function FirstRun({ model }: { model: SetupModel }) {
-  const { setup, steps, pairing, onPairing, reload, open } = model;
+  const { setup, steps, helperPending, pairing, onPairing, reload, open } = model;
   const command = useCommand();
   const toast = useToast();
-  const { openSettings } = useNav();
+  const { openSettings, go } = useNav();
   const forced = useChecklistForced();
   const [busy, setBusy] = useState(false);
   if (!setup || !steps) return null;
@@ -82,6 +98,13 @@ export function FirstRun({ model }: { model: SetupModel }) {
     return pairing.approved.find((a) => a.id === profile.supersedes)?.name ?? profile.name;
   };
   const pending = pairing?.pending ?? [];
+  const helperLine = helperPending
+    ? copy.settings.helper.checking
+    : setup.helper === null
+      ? c.helperUnavailable
+      : setup.browsers.length === 0
+        ? c.noBrowser
+        : undefined;
 
   return (
     <section aria-label={c.title} className="flex min-w-0 flex-col gap-1 border-t border-hairline pt-3">
@@ -101,15 +124,15 @@ export function FirstRun({ model }: { model: SetupModel }) {
             </PillButton>
           )}
         </Step>
-        <Step id="step-extension" done={steps.extension} title={c.extension} hint={c.extensionHint}>
-          {!steps.extension && (
+        <Step id="step-extension" done={steps.extension} title={c.extension} hint={extensionLine(setup.extension)}>
+          {(setup.extension === "missing" || setup.extension === "too_old") && (
             <PillButton variant="secondary" className="h-8 shrink-0 px-3" onClick={() => void command(openLink("extension_release"))}>
               {c.download}
             </PillButton>
           )}
         </Step>
-        <Step id="step-helper" done={steps.helper} title={c.helper} hint={setup.browsers.length === 0 ? c.noBrowser : undefined}>
-          {!steps.helper && (
+        <Step id="step-helper" done={steps.helper} title={c.helper} hint={helperLine}>
+          {!steps.helper && !helperPending && (
             <PillButton variant="secondary" className="h-8 shrink-0 px-3" disabled={busy} onClick={() => void install()}>
               {c.installHelper}
             </PillButton>
@@ -146,7 +169,17 @@ export function FirstRun({ model }: { model: SetupModel }) {
                 ))}
               </ul>
             ) : (
-              !steps.approve && <p className="text-sm text-muted">{c.waiting}</p>
+              !steps.approve &&
+              ((pairing?.ignored.length ?? 0) > 0 ? (
+                <div className="flex flex-wrap items-center gap-2 text-sm text-text">
+                  <span>{c.ignoredOnly}</span>
+                  <PillButton variant="quiet" className="h-8 px-3" onClick={() => go("privacy", "privacy-profiles")}>
+                    {c.openPrivacy}
+                  </PillButton>
+                </div>
+              ) : (
+                <p className="text-sm text-muted">{c.waiting}</p>
+              ))
             )}
           </li>
         )}

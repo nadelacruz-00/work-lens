@@ -10,7 +10,9 @@ const placeholder = <p className="text-sm text-muted">{copy.shell.settings.place
 
 /** The titles and DOM ids (`settings-<anchor>`) are the shell's; S7 replaces the Diagnostics body. */
 export const settingsSections: Record<SettingsAnchor, { title: string; body: ReactNode }> = {
-  openrouter: { title: copy.shell.settingsSections.openrouter, body: (
+  openrouter: {
+    title: copy.shell.settingsSections.openrouter,
+    body: (
       <div className="flex flex-col gap-4">
         <OpenRouter />
         <ShowSetupChecklist />

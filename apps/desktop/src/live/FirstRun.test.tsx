@@ -31,11 +31,23 @@ const green = () =>
   setupState({ keyVerified: true, extension: "connected", browsers: [browser({ hostConnected: true, requested: true })], approvedCount: 1 });
 
 function Probe() {
-  return <span data-testid="view">{useNav().view}</span>;
+  const nav = useNav();
+  return (
+    <>
+      <span data-testid="view">{nav.view}</span>
+      <span data-testid="settings">{String(nav.settingsOpen)}</span>
+      <button onClick={() => nav.openSettings("openrouter")}>open settings</button>
+    </>
+  );
 }
 
-async function mount(setup: SetupState, pairing: PairingState = pairingState(), extra: React.ReactNode = null) {
-  bridge.handle("get_setup", () => setup);
+async function mount(
+  setup: SetupState,
+  pairing: PairingState = pairingState(),
+  extra: React.ReactNode = null,
+  handler: (args: { includeHelper: boolean }) => unknown = () => setup,
+) {
+  bridge.handle("get_setup", handler);
   bridge.handle("get_pairing_state", () => pairing);
   bridge.handle("get_status", () => sessionView());
   bridge.handle("get_openrouter", () => ({ hasKey: setup.hasKey, keyVerified: setup.keyVerified, model: "m", fallbackModels: [] }));
@@ -85,7 +97,7 @@ describe("FirstRun", () => {
   it("Approve now goes to Privacy when the checklist is closed", () => {
     render(
       <NavProvider>
-        <StartNotes setup={{ setup: setupState(), steps: null, pairing: null, onPairing: () => {}, reload: () => {}, open: false }} />
+        <StartNotes setup={{ setup: setupState(), steps: null, helperPending: false, pairing: null, onPairing: () => {}, reload: () => {}, open: false }} />
         <Probe />
       </NavProvider>,
     );
@@ -108,17 +120,17 @@ describe("FirstRun", () => {
     let state = setupState();
     await mount(state);
     const quick = () => calls("get_setup").filter((c) => (c.args as { includeHelper: boolean }).includeHelper === false).length;
-    expect(quick()).toBe(0);
+    expect(quick()).toBe(1); // the first, cheap read
     await act(async () => void (await vi.advanceTimersByTimeAsync(5000)));
-    expect(quick()).toBe(1);
+    expect(quick()).toBe(2);
     await act(async () => void (await vi.advanceTimersByTimeAsync(10_000)));
-    expect(quick()).toBe(3);
+    expect(quick()).toBe(4);
     state = setupState({ extension: "connected" });
     bridge.handle("get_setup", () => state);
     await act(async () => void (await vi.advanceTimersByTimeAsync(5000)));
-    expect(quick()).toBe(4);
+    expect(quick()).toBe(5);
     await act(async () => void (await vi.advanceTimersByTimeAsync(30_000)));
-    expect(quick()).toBe(4);
+    expect(quick()).toBe(5);
   });
 
   it("step 4 turns green when the host connects and a request arrives", async () => {
@@ -184,5 +196,83 @@ describe("FirstRun", () => {
     expect(calls("open_link")[0]?.args).toEqual({ id: "extension_release" });
     fireEvent.click(screen.getByRole("button", { name: "Add key" }));
     expect(screen.getByTestId("view")).toBeInTheDocument();
+  });
+
+  it("a hung helper check doesn't blank the key and extension steps or stop the poll", async () => {
+    vi.useFakeTimers();
+    const never = new Promise<SetupState>(() => {});
+    await mount(setupState(), pairingState(), null, (a) => (a.includeHelper ? never : setupState()));
+    expect(screen.getByTestId("step-key")).toHaveAttribute("data-done", "false");
+    expect(screen.getByTestId("step-extension")).toBeInTheDocument();
+    expect(screen.getByText("No API key: capture paused until one works")).toBeInTheDocument();
+    expect(screen.getByTestId("step-helper")).toHaveTextContent("Checking the browser helper\u2026");
+    const quick = () => calls("get_setup").filter((c) => (c.args as { includeHelper: boolean }).includeHelper === false).length;
+    const before = quick();
+    await act(async () => void (await vi.advanceTimersByTimeAsync(5000)));
+    expect(quick()).toBe(before + 1);
+  });
+
+  it("a missing helper CLI says so and offers Install helper", async () => {
+    await mount(setupState({ helper: null, browsers: [] }));
+    const row = screen.getByTestId("step-helper");
+    expect(row).toHaveTextContent("Couldn't run the browser helper");
+    expect(row).not.toHaveTextContent("No supported browser found.");
+    expect(within(row).getByRole("button", { name: "Install helper" })).toBeInTheDocument();
+  });
+
+  it("only an ignored profile points to Privacy", async () => {
+    await mount(setupState(), pairingState({ ignored: [profile()] }));
+    expect(screen.getByTestId("step-approve")).toHaveTextContent("ignored");
+    fireEvent.click(screen.getByRole("button", { name: "Open Privacy" }));
+    expect(screen.getByTestId("view")).toHaveTextContent("privacy");
+  });
+
+  it("a slower older response never overwrites a newer one", async () => {
+    let releaseQuick!: (s: SetupState) => void;
+    const slow = new Promise<SetupState>((r) => (releaseQuick = r));
+    await mount(setupState(), pairingState(), null, (a) => (a.includeHelper ? setupState({ extension: "connected" }) : slow));
+    expect(screen.getByTestId("step-extension")).toHaveAttribute("data-done", "true");
+    await act(async () => releaseQuick(setupState({ extension: "missing" })));
+    expect(screen.getByTestId("step-extension")).toHaveAttribute("data-done", "true");
+  });
+
+  it("a failed read is retried on the next poll", async () => {
+    vi.useFakeTimers();
+    let broken = true;
+    await mount(setupState(), pairingState(), null, () => {
+      if (broken) throw { code: "internal", message: "x" };
+      return setupState();
+    });
+    expect(screen.queryByTestId("step-key")).toBeNull();
+    broken = false;
+    await act(async () => void (await vi.advanceTimersByTimeAsync(5000)));
+    expect(screen.getByTestId("step-key")).toBeInTheDocument();
+    expect(screen.getByTestId("step-helper")).not.toHaveTextContent("Checking");
+  });
+
+  it("the extension hint follows the state", async () => {
+    const ext = (extension: SetupState["extension"]) => setupState({ extension });
+    await mount(ext("missing"));
+    expect(screen.getByTestId("step-extension")).toHaveTextContent("Install the zip, then log out and back in");
+    expect(screen.getByRole("button", { name: "Download zip" })).toBeInTheDocument();
+  });
+
+  it.each([
+    ["too_old", "Update the WorkLens extension"],
+    ["not_paired", "Pairing failed; reinstall extension"],
+    ["unsupported", "Recording needs the WorkLens GNOME extension."],
+  ] as const)("extension %s shows its own line, not the install hint", async (state, line) => {
+    await mount(setupState({ extension: state }));
+    const row = screen.getByTestId("step-extension");
+    expect(row).toHaveTextContent(line);
+    expect(row).not.toHaveTextContent("log out and back in");
+  });
+
+  it("Show setup checklist closes the Settings overlay", async () => {
+    await mount(green(), pairingState(), <ShowSetupChecklist />);
+    fireEvent.click(screen.getByRole("button", { name: "open settings" }));
+    expect(screen.getByTestId("settings")).toHaveTextContent("true");
+    fireEvent.click(screen.getByRole("button", { name: "Show setup checklist" }));
+    expect(screen.getByTestId("settings")).toHaveTextContent("false");
   });
 });
