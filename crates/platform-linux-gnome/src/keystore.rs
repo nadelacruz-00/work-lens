@@ -15,6 +15,13 @@ impl SecretServiceKeystore {
     pub fn new() -> Self {
         Self
     }
+
+    /// Whether the default collection can be opened and is unlocked, without
+    /// reading any item (the doctor's check). A locked keyring is
+    /// `Unavailable`; no unlock prompt is raised.
+    pub async fn check_available(&self) -> Result<(), KeystoreError> {
+        open_collection().await.map(|_| ())
+    }
 }
 
 fn item_name(item: SecretItem) -> &'static str {

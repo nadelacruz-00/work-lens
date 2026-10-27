@@ -112,6 +112,54 @@ fn read_existing(path: &Path) -> io::Result<Option<Secret<String>>> {
     }
 }
 
+/// What a read-only look at the pair file found ([`inspect_pair_file`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairFileState {
+    Missing,
+    /// A symlink, FIFO, directory or other non-regular file.
+    NotRegular,
+    /// A regular file with this permission mode (not 0600).
+    BadMode(u32),
+    /// Mode 0600 but not 64 lowercase hex characters.
+    BadToken,
+    /// Mode 0600 and a well-formed token.
+    Good,
+}
+
+/// Looks at the pair file without creating, repairing or following anything:
+/// it never writes, never chmods, and never returns the token.
+pub fn inspect_pair_file(path: &Path) -> io::Result<PairFileState> {
+    let opened = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path);
+    let file = match opened {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(PairFileState::Missing),
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Ok(PairFileState::NotRegular),
+        Err(e) => return Err(e),
+    };
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Ok(PairFileState::NotRegular);
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if mode != 0o600 {
+        return Ok(PairFileState::BadMode(mode));
+    }
+    let mut bytes = Vec::new();
+    (&file).take(MAX_READ).read_to_end(&mut bytes)?;
+    let ok = std::str::from_utf8(&bytes)
+        .ok()
+        .map(str::trim_end)
+        .is_some_and(is_token);
+    Ok(if ok {
+        PairFileState::Good
+    } else {
+        PairFileState::BadToken
+    })
+}
+
 /// Exactly 64 lowercase hex characters.
 fn is_token(t: &str) -> bool {
     t.len() == 64 && t.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))

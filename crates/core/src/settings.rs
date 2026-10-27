@@ -187,6 +187,25 @@ pub fn load(store: &Store) -> Result<AppSettings, StoreError> {
     }
 }
 
+/// The stored settings read from the database file at `path`, opened
+/// read-only: nothing is created, migrated or written (the doctor's bundle).
+/// Absent or unparsable gives the defaults; an unreadable file is an error.
+pub fn load_read_only(path: &std::path::Path) -> Result<AppSettings, StoreError> {
+    let conn = crate::store::open_read_only(path)?;
+    let text: Option<String> = conn
+        .query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            [APP_KEY],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let mut s = text
+        .and_then(|t| serde_json::from_str::<AppSettings>(&t).ok())
+        .unwrap_or_default();
+    s.repair();
+    Ok(s)
+}
+
 /// Validates, then stores `s` as the one `app` row.
 pub fn save(store: &Store, s: &AppSettings) -> Result<(), SettingsError> {
     s.validate()?;

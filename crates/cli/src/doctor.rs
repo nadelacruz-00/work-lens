@@ -3,7 +3,11 @@
 //!
 //! Every check reads a path or a probe it is given, so tests run them
 //! against temp dirs and fakes; only `run` looks at the real environment.
-//! Nothing here creates, repairs or migrates anything.
+//! The doctor is read-only: it never creates, repairs, pairs or migrates
+//! anything. The extension is only asked `GetInfo` (no `Pair`), the pair file
+//! is only inspected, the IPC socket is only stat'ed, the database is opened
+//! read-only, and the keystore check opens the default collection without
+//! reading any secret. Pairing itself is therefore not checked.
 //!
 //! Severity: `fail` is something that breaks WorkLens where it is installed.
 //! Parts of the environment that may simply not exist (no GNOME extension or
@@ -14,19 +18,18 @@
 
 use std::fmt;
 use std::io::ErrorKind;
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use clap::Args;
 use worklens_core::browser_protocol::socket_path;
 use worklens_core::diagnostics::{self, BundleSources};
 use worklens_core::settings::{self, AppSettings};
-use worklens_core::store::{SCHEMA_VERSION, Store, read_user_version};
-use worklens_platform::{Keystore, SecretItem};
+use worklens_core::store::{SCHEMA_VERSION, read_user_version};
 use worklens_platform_linux_gnome::protocol::INTERFACE_VERSION;
 use worklens_platform_linux_gnome::{
-    BusTarget, GnomeConfig, GnomePlatform, LinkStatus, SecretServiceKeystore,
+    BusTarget, ExtensionProbeResult, PairFileState, SecretServiceKeystore, inspect_pair_file,
+    probe_extension,
 };
 
 use crate::browser_host::install;
@@ -106,9 +109,10 @@ pub enum ExtensionState {
     TooOld {
         found: u32,
     },
-    NotPaired,
-    /// Paired, so its interface is at least [`INTERFACE_VERSION`].
-    Paired,
+    /// Present and new enough (pairing is not checked).
+    Present {
+        interface: u32,
+    },
 }
 
 /// Looks for the extension (a fake in tests, the D-Bus client in `run`).
@@ -116,33 +120,39 @@ pub trait ExtensionProbe {
     async fn probe(&self) -> ExtensionState;
 }
 
-/// The real probe: `GnomePlatform::connect` on the chosen bus.
+/// The real probe: a read-only `GetInfo` on the chosen bus.
 pub struct BusProbe {
-    pub config: GnomeConfig,
+    pub bus: BusTarget,
 }
-
-const BUS_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl ExtensionProbe for BusProbe {
     async fn probe(&self) -> ExtensionState {
-        let connect = GnomePlatform::connect(self.config.clone());
-        match tokio::time::timeout(BUS_TIMEOUT, connect).await {
-            Err(_) => ExtensionState::BusUnreachable("timed out".into()),
-            Ok(Err(e)) => ExtensionState::BusUnreachable(e.to_string()),
-            Ok(Ok(platform)) => match platform.status() {
-                LinkStatus::ExtensionGone => ExtensionState::Absent,
-                LinkStatus::ExtensionTooOld { found } => ExtensionState::TooOld { found },
-                LinkStatus::NotPaired => ExtensionState::NotPaired,
-                LinkStatus::Paired => ExtensionState::Paired,
-            },
+        match probe_extension(&self.bus).await {
+            ExtensionProbeResult::BusUnreachable(why) => ExtensionState::BusUnreachable(why),
+            ExtensionProbeResult::Absent => ExtensionState::Absent,
+            ExtensionProbeResult::TooOld { found } => ExtensionState::TooOld { found },
+            ExtensionProbeResult::Present { interface } => ExtensionState::Present { interface },
         }
+    }
+}
+
+/// Whether the keystore can be used (a fake in tests).
+pub trait KeystoreProbe {
+    /// `Err` is a message for people; it never holds a secret.
+    async fn check(&self) -> Result<(), String>;
+}
+
+impl KeystoreProbe for SecretServiceKeystore {
+    async fn check(&self) -> Result<(), String> {
+        self.check_available().await.map_err(|e| e.to_string())
     }
 }
 
 /// Where the checks look.
 pub struct Paths {
-    pub home: PathBuf,
-    pub data_dir: PathBuf,
+    /// `None` when HOME is unknown: the checks that need it warn.
+    pub home: Option<PathBuf>,
+    pub data_dir: Option<PathBuf>,
     pub runtime_dir: Option<PathBuf>,
     pub pair_file: Option<PathBuf>,
 }
@@ -172,15 +182,10 @@ pub async fn check_extension(probe: &impl ExtensionProbe, offline: bool) -> Chec
                 "interface {found} is older than the {INTERFACE_VERSION} this WorkLens needs; update the extension"
             ),
         ),
-        ExtensionState::NotPaired => Check::new(
-            absent(offline),
-            name,
-            "on the bus but did not accept the pair token",
-        ),
-        ExtensionState::Paired => Check::new(
+        ExtensionState::Present { interface } => Check::new(
             Status::Ok,
             name,
-            format!("paired, interface >= {INTERFACE_VERSION}"),
+            format!("present, interface {interface} (pairing is not checked)"),
         ),
     }
 }
@@ -194,44 +199,54 @@ pub fn check_pair_file(path: Option<&Path>) -> Check {
             "no location (set HOME or XDG_DATA_HOME)",
         );
     };
-    match std::fs::symlink_metadata(path) {
-        Err(e) if e.kind() == ErrorKind::NotFound => Check::new(
-            Status::Warn,
-            name,
-            format!("{} does not exist yet", path.display()),
-        ),
+    match inspect_pair_file(path) {
         Err(e) => Check::new(
             Status::Fail,
             name,
             format!("cannot read {}: {e}", path.display()),
         ),
-        Ok(meta) if !meta.is_file() => Check::new(
+        Ok(PairFileState::Missing) => Check::new(
+            Status::Warn,
+            name,
+            format!(
+                "{} does not exist yet (WorkLens creates it)",
+                path.display()
+            ),
+        ),
+        Ok(PairFileState::NotRegular) => Check::new(
             Status::Fail,
             name,
             format!("{} is not a regular file", path.display()),
         ),
-        Ok(meta) => match meta.permissions().mode() & 0o777 {
-            0o600 => Check::new(Status::Ok, name, "mode 0600"),
-            mode => Check::new(
-                Status::Fail,
-                name,
-                format!(
-                    "mode {mode:04o}, expected 0600 (chmod 600 {})",
-                    path.display()
-                ),
+        Ok(PairFileState::BadMode(mode)) => Check::new(
+            Status::Fail,
+            name,
+            format!(
+                "mode {mode:04o}, expected 0600 (chmod 600 {})",
+                path.display()
             ),
-        },
+        ),
+        Ok(PairFileState::BadToken) => Check::new(
+            Status::Warn,
+            name,
+            "mode 0600 but the token is malformed (WorkLens replaces it)",
+        ),
+        Ok(PairFileState::Good) => Check::new(Status::Ok, name, "mode 0600, token well-formed"),
     }
 }
 
-pub async fn check_keystore(keystore: &dyn Keystore, offline: bool) -> Check {
+pub async fn check_keystore(keystore: &impl KeystoreProbe, offline: bool) -> Check {
     let name = "keystore";
     if offline {
         return Check::new(Status::Ok, name, "skipped (--offline)");
     }
-    match keystore.get(SecretItem::FrameKey).await {
-        Ok(_) => Check::new(Status::Ok, name, "reachable"),
-        Err(e) => Check::new(Status::Fail, name, e.to_string()),
+    match keystore.check().await {
+        Ok(()) => Check::new(Status::Ok, name, "reachable and unlocked"),
+        Err(e) => Check::new(
+            Status::Fail,
+            name,
+            format!("{e} (a locked keyring fails this check: unlock it)"),
+        ),
     }
 }
 
@@ -274,15 +289,11 @@ pub fn check_ipc_socket(runtime_dir: Option<&Path>) -> Check {
             name,
             format!("{} exists but is not a socket", path.display()),
         ),
-        Ok(_) => match std::os::unix::net::UnixStream::connect(&path) {
-            Ok(_) => Check::new(Status::Ok, name, "listening"),
-            Err(e) if e.kind() == ErrorKind::ConnectionRefused => Check::new(
-                Status::Warn,
-                name,
-                "stale socket (WorkLens is not running; it is replaced at launch)",
-            ),
-            Err(e) => Check::new(Status::Warn, name, format!("cannot connect: {e}")),
-        },
+        Ok(_) => Check::new(
+            Status::Ok,
+            name,
+            "socket present (not connected to; a leftover socket from a closed app also shows here)",
+        ),
     }
 }
 
@@ -318,7 +329,7 @@ pub fn check_schema(db: &Path) -> Check {
 /// All checks, in output order.
 pub async fn run_checks(
     probe: &impl ExtensionProbe,
-    keystore: &dyn Keystore,
+    keystore: &impl KeystoreProbe,
     paths: &Paths,
     offline: bool,
     app_version: &str,
@@ -327,9 +338,19 @@ pub async fn run_checks(
         check_extension(probe, offline).await,
         check_pair_file(paths.pair_file.as_deref()),
         check_keystore(keystore, offline).await,
-        check_browser_host(&paths.home, app_version),
+        match &paths.home {
+            Some(home) => check_browser_host(home, app_version),
+            None => Check::new(Status::Warn, "browser-host", "HOME is not set"),
+        },
         check_ipc_socket(paths.runtime_dir.as_deref()),
-        check_schema(&paths.data_dir.join("worklens.db")),
+        match &paths.data_dir {
+            Some(dir) => check_schema(&dir.join("worklens.db")),
+            None => Check::new(
+                Status::Warn,
+                "database",
+                "no data directory (HOME is not set)",
+            ),
+        },
     ]
 }
 
@@ -343,64 +364,54 @@ fn absolute_env(name: &str) -> Option<PathBuf> {
         .filter(|p| p.is_absolute())
 }
 
-/// Settings for the bundle: read only when the database is already at the
-/// current schema (opening an older one would migrate it); defaults otherwise.
-fn bundle_settings(db: &Path) -> AppSettings {
-    if read_user_version(db).is_ok_and(|v| v == SCHEMA_VERSION)
-        && let Ok(store) = Store::open(db)
-    {
-        return settings::load(&store).unwrap_or_default();
-    }
-    AppSettings::default()
+/// Settings for the bundle, read from the database without touching it; the
+/// reason when they cannot be read.
+fn bundle_settings(db: Option<&Path>) -> Result<AppSettings, String> {
+    let db = db.filter(|p| p.is_file()).ok_or("no database yet")?;
+    settings::load_read_only(db).map_err(|e| e.to_string())
 }
 
 pub fn run(args: Doctor) -> Result<(), Failure> {
     let fail = |message: String| Failure { code: 1, message };
-    let home = args
-        .home
-        .or_else(|| absolute_env("HOME"))
-        .ok_or_else(|| Failure {
-            code: 2,
-            message: "HOME is not set; pass --home <dir>".into(),
-        })?;
-    let explicit_data_dir = args.data_dir.is_some();
-    let data_dir = args
-        .data_dir
-        .or_else(|| absolute_env("XDG_DATA_HOME").map(|d| d.join("worklens")))
-        .unwrap_or_else(|| home.join(".local/share/worklens"));
+    let home = args.home.or_else(|| absolute_env("HOME"));
+    let xdg_data = std::env::var_os("XDG_DATA_HOME");
+    let data_dir = args.data_dir.clone().or_else(|| {
+        absolute_env("XDG_DATA_HOME")
+            .map(|d| d.join("worklens"))
+            .or_else(|| home.as_ref().map(|h| h.join(".local/share/worklens")))
+    });
     let log_dir = args
         .log_dir
-        .or_else(|| explicit_data_dir.then(|| data_dir.join("logs")))
+        .or_else(|| args.data_dir.as_ref().map(|d| d.join("logs")))
         .or_else(|| {
             worklens_core::telemetry::default_log_dir_from(
-                std::env::var_os("XDG_DATA_HOME").as_deref(),
-                Some(home.as_os_str()),
+                xdg_data.as_deref(),
+                home.as_deref().map(Path::as_os_str),
             )
         })
-        .unwrap_or_else(|| data_dir.join("logs"));
+        .unwrap_or_default();
     let pair_file = args.pair_file.or_else(|| {
         worklens_platform_linux_gnome::default_pair_file(
-            std::env::var_os("XDG_DATA_HOME").as_deref(),
-            Some(home.as_os_str()),
+            xdg_data.as_deref(),
+            home.as_deref().map(Path::as_os_str),
         )
     });
     let paths = Paths {
         home,
         data_dir,
         runtime_dir: args.runtime_dir.or_else(|| absolute_env("XDG_RUNTIME_DIR")),
-        pair_file: pair_file.clone(),
+        pair_file,
     };
-    let target = args
+    let bus = args
         .bus_address
         .map_or(BusTarget::Session, BusTarget::Address);
-    let config = GnomeConfig::new(pair_file.unwrap_or_default(), target);
     let app_version = env!("CARGO_PKG_VERSION");
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(|e| fail(format!("cannot start the async runtime: {e}")))?;
     let checks = runtime.block_on(run_checks(
-        &BusProbe { config },
+        &BusProbe { bus },
         &SecretServiceKeystore::new(),
         &paths,
         args.offline,
@@ -409,12 +420,13 @@ pub fn run(args: Doctor) -> Result<(), Failure> {
     let text = render(&checks);
     print!("{text}");
     if let Some(zip) = args.bundle {
-        let settings = bundle_settings(&paths.data_dir.join("worklens.db"));
+        let db = paths.data_dir.as_ref().map(|d| d.join("worklens.db"));
+        let settings = bundle_settings(db.as_deref());
         diagnostics::bundle(
             &zip,
             &BundleSources {
                 log_dir: &log_dir,
-                settings: &settings,
+                settings: settings.as_ref().map_err(String::as_str),
                 app_version,
                 extension_interface: INTERFACE_VERSION,
                 doctor_output: &text,
@@ -433,15 +445,24 @@ pub fn run(args: Doctor) -> Result<(), Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
-    use worklens_platform::{MemoryKeystore, UnavailableKeystore};
-
-    const CANARY: &str = "sk-or-CANARY-91b2c4";
+    use worklens_core::store::Store;
 
     struct Fake(ExtensionState);
 
     impl ExtensionProbe for Fake {
         async fn probe(&self) -> ExtensionState {
+            self.0.clone()
+        }
+    }
+
+    /// A keystore probe with a fixed answer; it holds a canary "secret" that
+    /// the check has no way to reach.
+    struct FakeKeystore(Result<(), String>);
+
+    impl KeystoreProbe for FakeKeystore {
+        async fn check(&self) -> Result<(), String> {
             self.0.clone()
         }
     }
@@ -452,7 +473,7 @@ mod tests {
 
     fn pair_file(dir: &Path, mode: u32) -> PathBuf {
         let p = dir.join("pair");
-        std::fs::write(&p, "token").unwrap();
+        std::fs::write(&p, "ab".repeat(32)).unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
         p
     }
@@ -461,10 +482,9 @@ mod tests {
     async fn extension_states_map_to_statuses_online_and_offline() {
         use ExtensionState::*;
         let cases = [
-            (Paired, Status::Ok, Status::Ok),
+            (Present { interface: 2 }, Status::Ok, Status::Ok),
             (Absent, Status::Fail, Status::Warn),
             (BusUnreachable("no bus".into()), Status::Fail, Status::Warn),
-            (NotPaired, Status::Fail, Status::Warn),
             (TooOld { found: 1 }, Status::Fail, Status::Fail),
         ];
         for (state, online, offline) in cases {
@@ -478,36 +498,44 @@ mod tests {
     }
 
     #[test]
-    fn pair_file_must_be_0600() {
+    fn pair_file_is_inspected_never_repaired() {
         let dir = tempfile::tempdir().unwrap();
-        let ok = check_pair_file(Some(&pair_file(dir.path(), 0o600)));
+        let good = pair_file(dir.path(), 0o600);
+        let ok = check_pair_file(Some(&good));
         assert_eq!(ok.status, Status::Ok, "{ok}");
         let bad = check_pair_file(Some(&pair_file(dir.path(), 0o644)));
         assert_eq!(bad.status, Status::Fail, "{bad}");
         assert!(bad.detail.contains("0644"), "{bad}");
-        let missing = check_pair_file(Some(&dir.path().join("nope")));
-        assert_eq!(missing.status, Status::Warn);
+        // Still 0644: the check did not tighten it.
+        let mode = std::fs::metadata(&good).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644);
+
+        std::fs::write(&good, "short").unwrap();
+        std::fs::set_permissions(&good, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(check_pair_file(Some(&good)).status, Status::Warn);
+        assert_eq!(std::fs::read_to_string(&good).unwrap(), "short");
+
+        let missing = dir.path().join("sub/nope");
+        assert_eq!(check_pair_file(Some(&missing)).status, Status::Warn);
+        assert!(!missing.exists() && !missing.parent().unwrap().exists());
         assert_eq!(check_pair_file(None).status, Status::Warn);
         let link = dir.path().join("link");
-        std::os::unix::fs::symlink(dir.path().join("pair"), &link).unwrap();
+        std::os::unix::fs::symlink(&good, &link).unwrap();
         assert_eq!(check_pair_file(Some(&link)).status, Status::Fail);
     }
 
     #[tokio::test]
-    async fn keystore_is_skipped_offline_and_never_asked() {
-        // UnavailableKeystore would fail the check if it were consulted.
-        let c = check_keystore(&UnavailableKeystore, true).await;
+    async fn keystore_is_skipped_offline_and_a_locked_one_fails_online() {
+        // A failing probe would fail the check if it were consulted.
+        let c = check_keystore(&FakeKeystore(Err("locked".into())), true).await;
         assert_eq!(c.status, Status::Ok);
         assert!(c.detail.contains("skipped"), "{c}");
-        let down = check_keystore(&UnavailableKeystore, false).await;
+        let down =
+            check_keystore(&FakeKeystore(Err("secret service is locked".into())), false).await;
         assert_eq!(down.status, Status::Fail, "{down}");
-        let ks = MemoryKeystore::new();
-        ks.set(SecretItem::OpenRouterApiKey, CANARY.as_bytes())
-            .await
-            .unwrap();
-        let up = check_keystore(&ks, false).await;
+        assert!(down.detail.contains("locked keyring"), "{down}");
+        let up = check_keystore(&FakeKeystore(Ok(())), false).await;
         assert_eq!(up.status, Status::Ok, "{up}");
-        assert!(!up.to_string().contains(CANARY));
     }
 
     #[test]
@@ -549,10 +577,11 @@ mod tests {
         let listener = UnixListener::bind(&sock).unwrap();
         let live = check_ipc_socket(Some(run.path()));
         assert_eq!(live.status, Status::Ok, "{live}");
-        drop(listener); // the socket file stays behind: stale
-        let stale = check_ipc_socket(Some(run.path()));
-        assert_eq!(stale.status, Status::Warn, "{stale}");
-        assert!(stale.detail.contains("stale"), "{stale}");
+        // Stat only: no connection is made to the listener.
+        listener.set_nonblocking(true).unwrap();
+        assert!(listener.accept().is_err(), "the check connected");
+        drop(listener); // the socket file stays behind
+        assert_eq!(check_ipc_socket(Some(run.path())).status, Status::Ok);
     }
 
     #[test]
@@ -581,13 +610,20 @@ mod tests {
     async fn offline_in_a_bare_environment_has_no_fail_and_prints_one_line_per_check() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths {
-            home: dir.path().join("home"),
-            data_dir: dir.path().join("data"),
+            home: Some(dir.path().join("home")),
+            data_dir: Some(dir.path().join("data")),
             runtime_dir: None,
             pair_file: Some(dir.path().join("pair")),
         };
         let probe = Fake(ExtensionState::BusUnreachable("no bus".into()));
-        let checks = run_checks(&probe, &UnavailableKeystore, &paths, true, "1.0.0").await;
+        let checks = run_checks(
+            &probe,
+            &FakeKeystore(Err("x".into())),
+            &paths,
+            true,
+            "1.0.0",
+        )
+        .await;
         assert!(
             checks.iter().all(|c| c.status != Status::Fail),
             "{checks:?}"
@@ -600,5 +636,70 @@ mod tests {
             assert!(rest.contains(": "), "{line}");
         }
         assert!(text.contains("warn extension:"), "{text}");
+    }
+}
+
+#[cfg(test)]
+mod more_tests {
+    use super::*;
+
+    struct Gone;
+    impl ExtensionProbe for Gone {
+        async fn probe(&self) -> ExtensionState {
+            ExtensionState::Absent
+        }
+    }
+    struct Down;
+    impl KeystoreProbe for Down {
+        async fn check(&self) -> Result<(), String> {
+            Err("down".into())
+        }
+    }
+
+    #[tokio::test]
+    async fn without_home_everything_warns_and_nothing_fails_offline() {
+        let paths = Paths {
+            home: None,
+            data_dir: None,
+            runtime_dir: None,
+            pair_file: None,
+        };
+        let checks = run_checks(&Gone, &Down, &paths, true, "1").await;
+        assert!(
+            checks.iter().all(|c| c.status != Status::Fail),
+            "{checks:?}"
+        );
+        assert_eq!(checks.len(), 6);
+    }
+
+    #[test]
+    fn bundle_settings_read_the_database_without_touching_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("worklens.db");
+        let store = worklens_core::store::Store::open(&db).unwrap();
+        let saved = AppSettings {
+            never_include: vec!["secret client".into()],
+            ..AppSettings::default()
+        };
+        settings::save(&store, &saved).unwrap();
+        drop(store);
+        let names = |d: &Path| {
+            let mut v: Vec<_> = std::fs::read_dir(d)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            v.sort();
+            v
+        };
+        let before = names(dir.path());
+        let got = bundle_settings(Some(&db)).unwrap();
+        assert_eq!(got.never_include, saved.never_include);
+        assert_eq!(
+            names(dir.path()),
+            before,
+            "-wal/-shm or other files appeared"
+        );
+        assert!(bundle_settings(Some(&dir.path().join("missing.db"))).is_err());
+        assert!(bundle_settings(None).is_err());
     }
 }

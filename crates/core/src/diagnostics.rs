@@ -2,8 +2,10 @@
 //!
 //! Entries (exactly these): `logs/<file>` for the newest seven
 //! `worklens-*.json` files of the log directory, `settings.json` (the app
-//! settings, which never hold a secret: the API key lives only in the
-//! keystore), `versions.json` and `doctor.txt` (the doctor output).
+//! settings without the never-include phrases, which are user content: only
+//! `neverIncludeCount` is kept; no secret lives in settings, the API key is
+//! only in the keystore, or `{"unavailable": "<reason>"}` when they could not
+//! be read), `versions.json` and `doctor.txt` (the doctor output).
 
 use std::path::{Path, PathBuf};
 
@@ -16,7 +18,8 @@ pub const LOG_FILES: usize = 7;
 pub struct BundleSources<'a> {
     /// Directory holding `worklens-YYYY-MM-DD.json` files.
     pub log_dir: &'a Path,
-    pub settings: &'a AppSettings,
+    /// The settings, or why they could not be read (recorded in the bundle).
+    pub settings: Result<&'a AppSettings, &'a str>,
     pub app_version: &'a str,
     /// The GNOME extension interface version this build expects.
     pub extension_interface: u32,
@@ -54,6 +57,25 @@ pub fn recent_logs(dir: &Path) -> Vec<PathBuf> {
     files
 }
 
+/// The settings as JSON without the never-include phrases (user content):
+/// their count stays.
+fn redacted_settings(settings: Result<&AppSettings, &str>) -> serde_json::Value {
+    let settings = match settings {
+        Ok(s) => s,
+        Err(why) => return serde_json::json!({ "unavailable": why }),
+    };
+    let mut value = serde_json::to_value(settings)
+        .unwrap_or_else(|_| serde_json::json!({ "unavailable": "not serialisable" }));
+    if let Some(obj) = value.as_object_mut() {
+        obj.remove("neverInclude");
+        obj.insert(
+            "neverIncludeCount".into(),
+            settings.never_include.len().into(),
+        );
+    }
+    value
+}
+
 fn zip_err(e: zip::result::ZipError) -> DiagnosticsError {
     DiagnosticsError::Zip(e.to_string())
 }
@@ -79,27 +101,26 @@ pub fn bundle(out_zip: &Path, sources: &BundleSources<'_>) -> Result<(), Diagnos
     let opts = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Stored)
         .unix_permissions(0o600);
-    let mut add = |name: &str, data: &[u8]| -> Result<(), DiagnosticsError> {
-        zip.start_file(name, opts).map_err(zip_err)?;
-        zip.write_all(data)?;
-        Ok(())
-    };
     for path in recent_logs(sources.log_dir) {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        add(&format!("logs/{name}"), &std::fs::read(&path)?)?;
+        zip.start_file(format!("logs/{name}"), opts)
+            .map_err(zip_err)?;
+        std::io::copy(&mut std::fs::File::open(&path)?, &mut zip)?;
     }
-    let settings = serde_json::to_vec_pretty(sources.settings)
-        .map_err(|e| DiagnosticsError::Zip(e.to_string()))?;
-    add("settings.json", &settings)?;
+    let settings = redacted_settings(sources.settings);
+    zip.start_file("settings.json", opts).map_err(zip_err)?;
+    zip.write_all(settings.to_string().as_bytes())?;
     let versions = serde_json::json!({
         "app": sources.app_version,
         "extensionInterface": sources.extension_interface,
         "schema": crate::store::SCHEMA_VERSION,
     });
-    add("versions.json", versions.to_string().as_bytes())?;
-    add("doctor.txt", sources.doctor_output.as_bytes())?;
+    zip.start_file("versions.json", opts).map_err(zip_err)?;
+    zip.write_all(versions.to_string().as_bytes())?;
+    zip.start_file("doctor.txt", opts).map_err(zip_err)?;
+    zip.write_all(sources.doctor_output.as_bytes())?;
     zip.finish().map_err(zip_err)?;
     Ok(())
 }
@@ -160,13 +181,17 @@ mod tests {
         std::fs::create_dir(&logs).unwrap();
         write_logs(&logs, &["2026-10-01", "2026-10-02"]);
         std::fs::write(logs.join("notes.json"), CANARY).unwrap();
-        let settings = AppSettings::default();
+        let settings = AppSettings {
+            never_include: vec![CANARY.to_owned(), "other phrase".to_owned()],
+            fallback_models: vec!["a/b".to_owned()],
+            ..AppSettings::default()
+        };
         let out = dir.path().join("diag.zip");
         bundle(
             &out,
             &BundleSources {
                 log_dir: &logs,
-                settings: &settings,
+                settings: Ok(&settings),
                 app_version: "1.2.3",
                 extension_interface: 2,
                 doctor_output: "ok schema: 3\n",
@@ -191,6 +216,12 @@ mod tests {
                 "{name} holds the canary"
             );
         }
+        let stored: serde_json::Value =
+            serde_json::from_slice(&got.iter().find(|(n, _)| n == "settings.json").unwrap().1)
+                .unwrap();
+        assert_eq!(stored["neverIncludeCount"], 2);
+        assert!(stored.get("neverInclude").is_none());
+        assert_eq!(stored["fallbackModels"][0], "a/b");
         let versions: serde_json::Value =
             serde_json::from_slice(&got.iter().find(|(n, _)| n == "versions.json").unwrap().1)
                 .unwrap();
@@ -203,7 +234,6 @@ mod tests {
 
     #[test]
     fn a_missing_log_dir_still_yields_a_bundle_and_the_file_is_private() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("diag.zip");
         let settings = AppSettings::default();
@@ -211,7 +241,7 @@ mod tests {
             &out,
             &BundleSources {
                 log_dir: &dir.path().join("nope"),
-                settings: &settings,
+                settings: Ok(&settings),
                 app_version: "0",
                 extension_interface: 2,
                 doctor_output: "",
@@ -219,7 +249,32 @@ mod tests {
         )
         .unwrap();
         assert_eq!(entries(&out).len(), 3);
-        let mode = std::fs::metadata(&out).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&out).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn unreadable_settings_are_recorded_not_defaulted() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("diag.zip");
+        bundle(
+            &out,
+            &BundleSources {
+                log_dir: dir.path(),
+                settings: Err("database is locked"),
+                app_version: "0",
+                extension_interface: 2,
+                doctor_output: "",
+            },
+        )
+        .unwrap();
+        let got = entries(&out);
+        let text = &got.iter().find(|(n, _)| n == "settings.json").unwrap().1;
+        let v: serde_json::Value = serde_json::from_slice(text).unwrap();
+        assert_eq!(v["unavailable"], "database is locked");
     }
 }
