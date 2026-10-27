@@ -62,6 +62,11 @@ jobs:
         shell: bash
         run: npm test
 
+      # tauri-build requires the externalBin sidecar to exist for every cargo build of the desktop crate.
+      - name: Prepare the sidecar
+        shell: bash
+        run: scripts/prepare-sidecar.sh
+
       - name: cargo fmt
         if: matrix.os == 'ubuntu-24.04'
         shell: bash
