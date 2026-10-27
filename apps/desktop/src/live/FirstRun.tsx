@@ -6,6 +6,7 @@ import { fill } from "../format";
 import { approveProfile, ignoreProfile, installBrowserHelper, openLink } from "../ipc/commands";
 import type { PairingState, ProfileView, SetupState } from "../ipc/types";
 import { useNav } from "../layout/nav";
+import { extensionTooOldText } from "../notices/conditions";
 import { useCommand, useToast } from "../notices/NoticeHost";
 import { hideSetupChecklist, useChecklistForced } from "../state/setupChecklist";
 import { PairingRow } from "../privacy/PairingRow";
@@ -21,12 +22,12 @@ const browserName = (family: string): string =>
     : family;
 
 /** The extension step's own line: the install hint only while it is missing. */
-function extensionLine(state: SetupState["extension"]): string | undefined {
+function extensionLine(state: SetupState["extension"], need: number | null): string | undefined {
   switch (state) {
     case "missing":
       return c.extensionHint;
     case "too_old":
-      return copy.notices.conditions.extension.too_old_unknown;
+      return extensionTooOldText(need);
     case "not_paired":
       return copy.notices.conditions.extension.not_paired;
     case "unsupported":
@@ -124,7 +125,7 @@ export function FirstRun({ model }: { model: SetupModel }) {
             </PillButton>
           )}
         </Step>
-        <Step id="step-extension" done={steps.extension} title={c.extension} hint={extensionLine(setup.extension)}>
+        <Step id="step-extension" done={steps.extension} title={c.extension} hint={extensionLine(setup.extension, setup.extensionNeed)}>
           {(setup.extension === "missing" || setup.extension === "too_old") && (
             <PillButton variant="secondary" className="h-8 shrink-0 px-3" onClick={() => void command(openLink("extension_release"))}>
               {c.download}

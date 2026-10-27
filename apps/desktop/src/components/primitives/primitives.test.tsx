@@ -299,3 +299,33 @@ describe("StatusDot pulse", () => {
     expect(pulsing()).toBe(true);
   });
 });
+
+describe("Chip description", () => {
+  afterEach(cleanup);
+
+  it("reaches assistive tech through aria-describedby, not only title", () => {
+    render(
+      <div>
+        <Chip tone="neutral" description="Hidden by a rule">
+          Plain
+        </Chip>
+        <Chip tone="neutral" onClick={() => {}} description="Opens the batch">
+          Tap
+        </Chip>
+        <Chip tone="neutral">Bare</Chip>
+      </div>,
+    );
+    for (const [el, text] of [
+      [screen.getByText("Plain"), "Hidden by a rule"],
+      [screen.getByRole("button", { name: "Tap" }), "Opens the batch"],
+    ] as const) {
+      const id = el.getAttribute("aria-describedby");
+      expect(id).toBeTruthy();
+      const desc = document.getElementById(id!);
+      expect(desc).toHaveTextContent(text);
+      expect(desc!.className).toContain("sr-only");
+      expect(el).toHaveAccessibleDescription(text);
+    }
+    expect(screen.getByText("Bare")).not.toHaveAttribute("aria-describedby");
+  });
+});

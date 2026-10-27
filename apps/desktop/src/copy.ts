@@ -255,9 +255,6 @@ export const copy = {
       markSent: "Mark as sent",
       filter: "Markdown",
       fileName: "worklens-{day}.md",
-      // Core's refusals of a save path (commands/studio.rs EXPORT_PATH_*).
-      pathFull: "Choose where to save the report",
-      pathMd: "Save the report as a .md file",
     },
     toasts: {
       copied: "Copied \u00b7 saved as today's final",
@@ -408,7 +405,8 @@ export const copy = {
       label: "Monthly spending cap",
       save: "Save",
       saved: "Spending cap saved",
-      invalid: "Enter an amount above $0",
+      // Same text as core's validation (settings.rs).
+      invalid: "Enter an amount from $0.01 to $10,000",
       hint: "Recording pauses when this month's spend reaches the cap.",
     },
     openOpenRouter: "Open OpenRouter",

@@ -80,7 +80,7 @@ export function useSetup(): SetupModel {
         appliedAny.current = seq;
         // The helper's browsers (and their flags) come from a full read only.
         setSetup((prev) =>
-          prev ? { ...prev, extension: s.extension, hasKey: s.hasKey, keyVerified: s.keyVerified, approvedCount: s.approvedCount } : s,
+          prev ? { ...prev, extension: s.extension, extensionNeed: s.extensionNeed, hasKey: s.hasKey, keyVerified: s.keyVerified, approvedCount: s.approvedCount } : s,
         );
       })
       .catch(() => {});

@@ -22,6 +22,7 @@ const setupState = (over: Partial<SetupState> = {}): SetupState => ({
   hasKey: true,
   keyVerified: false,
   extension: "missing",
+  extensionNeed: null,
   helper: { appVersion: "0.1.0", hostVersion: "0.1.0", browsers: [{ family: "firefox", state: "installed" }] },
   browsers: [browser()],
   approvedCount: 0,
@@ -266,6 +267,11 @@ describe("FirstRun", () => {
     const row = screen.getByTestId("step-extension");
     expect(row).toHaveTextContent(line);
     expect(row).not.toHaveTextContent("log out and back in");
+  });
+
+  it("too_old names the needed interface when the extension reported it", async () => {
+    await mount(setupState({ extension: "too_old", extensionNeed: 3 }));
+    expect(screen.getByTestId("step-extension")).toHaveTextContent("Update the WorkLens extension (need interface 3)");
   });
 
   it("Show setup checklist closes the Settings overlay", async () => {

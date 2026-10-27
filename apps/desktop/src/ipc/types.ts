@@ -355,6 +355,8 @@ export interface SetupState {
   hasKey: boolean;
   keyVerified: boolean;
   extension: ExtensionState;
+  /** The interface the app needs while `extension` is "too_old" (null when unknown). */
+  extensionNeed: number | null;
   /** Null when the CLI wasn't asked, is missing or didn't answer. */
   helper: HelperStatus | null;
   browsers: SetupBrowser[];

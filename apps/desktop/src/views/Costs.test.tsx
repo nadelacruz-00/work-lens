@@ -116,10 +116,12 @@ describe("Costs", () => {
     await mount();
     const field = screen.getByLabelText("Monthly spending cap");
     expect(field).toHaveValue("15.00");
-    fireEvent.change(field, { target: { value: "0" } });
-    fireEvent.click(screen.getByRole("button", { name: "Save" }));
-    await flush();
-    expect(screen.getByText("Enter an amount above $0")).toBeInTheDocument();
+    for (const bad of ["0", "0.00", "10000.01", "20000"]) {
+      fireEvent.change(field, { target: { value: bad } });
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      await flush();
+      expect(screen.getByText("Enter an amount from $0.01 to $10,000")).toBeInTheDocument();
+    }
     fireEvent.change(field, { target: { value: "abc" } });
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     await flush();
@@ -133,17 +135,48 @@ describe("Costs", () => {
   });
 
   it("the server's validation message shows inline", async () => {
-    bridge.handle("set_spend_cap", () => Promise.reject({ code: "validation", message: "Enter an amount above $0" }));
+    bridge.handle("set_spend_cap", () => Promise.reject({ code: "validation", message: "Server says no" }));
     await mount();
-    fireEvent.change(screen.getByLabelText("Monthly spending cap"), { target: { value: "20000" } });
+    fireEvent.change(screen.getByLabelText("Monthly spending cap"), { target: { value: "20" } });
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     await flush();
-    expect(screen.getByText("Enter an amount above $0")).toBeInTheDocument();
+    expect(screen.getByText("Server says no")).toBeInTheDocument();
   });
 
   it("Raise cap anchor focuses the field", async () => {
     await mount("costs-cap");
     expect(document.activeElement).toBe(screen.getByLabelText("Monthly spending cap"));
+  });
+
+  it("a repeated Raise cap focuses the field again", async () => {
+    function RaiseCap() {
+      const nav = useNav();
+      return (
+        <button type="button" onClick={() => nav.go("costs", "costs-cap")}>
+          raise
+        </button>
+      );
+    }
+    render(
+      <NavProvider>
+        <NoticeHost>
+          <RaiseCap />
+          <Costs />
+        </NoticeHost>
+      </NavProvider>,
+    );
+    await flush();
+    await flush();
+    const field = screen.getByLabelText("Monthly spending cap");
+    const raise = screen.getByRole("button", { name: "raise" });
+    fireEvent.click(raise);
+    await flush();
+    expect(document.activeElement).toBe(field);
+    raise.focus();
+    expect(document.activeElement).not.toBe(field);
+    fireEvent.click(raise);
+    await flush();
+    expect(document.activeElement).toBe(field);
   });
 
   it("a summary event reloads the figures", async () => {

@@ -171,10 +171,12 @@ describe("Feed", () => {
       expect(screen.getByTestId("nav")).toHaveTextContent(`privacy|${anchor}`);
       // Back to Live for the next chip (the feed stays mounted in this harness).
     }
-    // The description is read once: from the chip's description, not also as separate text.
-    expect(screen.queryAllByText(/^Personal and unnamed profiles/)).toHaveLength(0);
-    // The no-work-signal chip says why.
+    // The no-work-signal chip says why: its description is one sr-only node the chip points at, not loose text.
     const chip = screen.getByRole("button", { name: /^No work-profile signal/ });
+    const desc = screen.getAllByText(/^Personal and unnamed profiles/);
+    expect(desc).toHaveLength(1);
+    expect(desc[0]!.id).toBe(chip.getAttribute("aria-describedby"));
+    expect(desc[0]!.className).toContain("sr-only");
     expect(chip).toHaveAccessibleDescription(
       "Personal and unnamed profiles never send anything; a work profile needs the helper connected",
     );

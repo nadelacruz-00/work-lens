@@ -27,6 +27,8 @@ export interface Nav {
   settingsOpen: boolean;
   /** Bumps on every openSettings call, so the sheet re-scrolls for a repeated anchor. */
   settingsRequest: number;
+  /** Bumps on every go call, so a view re-focuses its anchor when the same one is asked for again. */
+  goRequest: number;
   mode: LayoutMode;
 }
 
@@ -37,12 +39,14 @@ export function NavProvider({ children }: { children: ReactNode }) {
   const [anchor, setAnchor] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsRequest, setSettingsRequest] = useState(0);
+  const [goRequest, setGoRequest] = useState(0);
   const mode = layoutMode();
 
   const go = useCallback((next: ViewId, to?: string) => {
     setView(next);
     setAnchor(to ?? null);
     setSettingsOpen(false);
+    setGoRequest((n) => n + 1);
   }, []);
   const openSettings = useCallback((to?: SettingsAnchor) => {
     setAnchor(to ?? null);
@@ -55,8 +59,8 @@ export function NavProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const value = useMemo<Nav>(
-    () => ({ view, anchor, go, openSettings, closeSettings, settingsOpen, settingsRequest, mode }),
-    [view, anchor, go, openSettings, closeSettings, settingsOpen, settingsRequest, mode],
+    () => ({ view, anchor, go, openSettings, closeSettings, settingsOpen, settingsRequest, goRequest, mode }),
+    [view, anchor, go, openSettings, closeSettings, settingsOpen, settingsRequest, goRequest, mode],
   );
   return createElement(NavContext.Provider, { value }, children);
 }

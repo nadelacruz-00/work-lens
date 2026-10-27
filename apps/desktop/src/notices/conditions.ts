@@ -22,12 +22,18 @@ const CORAL: ReadonlySet<ConditionId> = new Set(["keystore_locked", "disk_full",
 const fill = (template: string, values: Record<string, string | number | null>): string =>
   template.replace(/\{(\w+)\}/g, (_, k: string) => String(values[k] ?? ""));
 
+/** The "extension too old" line: with the needed interface when known. Shared by the notice and the setup checklist. */
+export function extensionTooOldText(need: number | null): string {
+  const c = copy.notices.conditions.extension;
+  return need === null ? c.too_old_unknown : fill(c.too_old, { need });
+}
+
 function textOf(id: ConditionId, payload: NoticePayload): string {
   const c = copy.notices.conditions;
   switch (id) {
     case "extension":
       if (payload.kind !== "extension") return c.extension.gone;
-      if (payload.state === "too_old" && payload.need === null) return c.extension.too_old_unknown;
+      if (payload.state === "too_old") return extensionTooOldText(payload.need);
       return fill(c.extension[payload.state], { need: payload.need });
     case "api_key":
       return payload.kind === "apiKey" && payload.state === "rejected" ? c.api_key.rejected : c.api_key.missing;

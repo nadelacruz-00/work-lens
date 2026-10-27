@@ -8,9 +8,14 @@ import { useToast } from "../notices/NoticeHost";
 
 const c = copy.costs.cap;
 
+/** The bounds core's validation enforces (settings.rs MIN_CAP_USD, MAX_CAP_USD). */
+const MIN_USD = 0.01;
+const MAX_USD = 10_000;
+
 /**
  * The monthly spending cap. `focusRequest` (the status bar's Raise cap lands
- * here) focuses the field once it is true.
+ * here) focuses the field each time it changes to a new non-zero value, so a
+ * repeated Raise cap focuses it again.
  */
 export function CapEditor({
   capUsd,
@@ -18,7 +23,7 @@ export function CapEditor({
   onSaved,
 }: {
   capUsd: number;
-  focusRequest: boolean;
+  focusRequest: number;
   onSaved: () => void;
 }) {
   const toast = useToast();
@@ -29,7 +34,7 @@ export function CapEditor({
 
   useEffect(() => setText(capUsd.toFixed(2)), [capUsd]);
   useEffect(() => {
-    if (!focusRequest) return;
+    if (focusRequest === 0) return;
     const el = input.current;
     el?.scrollIntoView?.({ block: "center" });
     el?.focus();
@@ -39,7 +44,7 @@ export function CapEditor({
     if (busy) return;
     const trimmed = text.trim().replace(/^\$/, "");
     const usd = /^\d+(\.\d{1,2})?$/.test(trimmed) ? Number(trimmed) : Number.NaN;
-    if (!(usd > 0)) {
+    if (!(usd >= MIN_USD && usd <= MAX_USD)) {
       setError(c.invalid);
       return;
     }

@@ -38,7 +38,7 @@ function Skeleton() {
 /** API Credits & Costs: the month's spend against the cap, the chart, the table and the cap field. */
 export function Costs() {
   const command = useCommand();
-  const { anchor } = useNav();
+  const { anchor, goRequest } = useNav();
   const [range, setRange] = useState<ChartRange>("month");
   const [view, setView] = useState<CostsView | null>(null);
   const [failed, setFailed] = useState(false);
@@ -124,7 +124,7 @@ export function Costs() {
         </div>
       </SurfaceCard>
       <SurfaceCard>
-        <CapEditor capUsd={view.capUsd} focusRequest={anchor === "costs-cap"} onSaved={() => load(range)} />
+        <CapEditor capUsd={view.capUsd} focusRequest={anchor === "costs-cap" ? goRequest : 0} onSaved={() => load(range)} />
       </SurfaceCard>
       <div>
         <PillButton variant="quiet" className="h-8 px-0" onClick={() => void command(openLink("openrouter_credits"))}>

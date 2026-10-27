@@ -46,6 +46,7 @@ export const setupState = (over: Partial<SetupState> = {}): SetupState => ({
   hasKey: true,
   keyVerified: true,
   extension: "connected",
+  extensionNeed: null,
   helper: { appVersion: "0.1.0", hostVersion: "0.1.0", browsers: [{ family: "firefox", state: "installed" }] },
   browsers: [{ family: "firefox", manifestInstalled: true, hostConnected: true, requested: true }],
   approvedCount: 1,

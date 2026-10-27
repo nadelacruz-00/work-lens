@@ -99,7 +99,7 @@ function resolveRef([path, vars]: Ref): string {
   return vars ? fill(raw, vars) : raw;
 }
 
-const BAR = "[role='status'].order-2";
+const BAR = "[role='status'][data-status-bar]";
 const TOAST = "[role='region'][aria-label='Notifications']";
 const MODAL = "[role='dialog']:not([aria-labelledby='settings-title'])";
 function inside(el: Element, primitive: Primitive): boolean {
@@ -976,13 +976,18 @@ describe("docs/design-states.md", () => {
     for (const c of CELLS) expect(doc, `row for ${c.id}`).toContain(`\`${c.id}\``);
   });
   it("names every copy constant its cell shows, and only constants that exist", () => {
+    const lines = doc.split("\n");
+    const cols = (l: string) => l.split("|").slice(1, -1).map((cell: string) => cell.trim());
+    const header = cols(lines.find((l: string) => l.startsWith("| Screen |")) ?? "");
+    const primitiveCol = header.indexOf("Primitive");
+    expect(primitiveCol, "the table has a Primitive column").toBeGreaterThan(-1);
     for (const c of CELLS) {
-      const line = doc.split("\n").find((l: string) => l.includes(`\`${c.id}\``)) ?? "";
+      const line = lines.find((l: string) => l.includes(`\`${c.id}\``)) ?? "";
       for (const [path] of c.texts.flatMap(refs)) {
         expect(lookup(path), `copy.${path} exists`).toBeTypeOf("string");
         expect(line, `${c.id} names copy.${path}`).toContain(`copy.${path}`);
       }
-      expect(line, `${c.id} names its primitive`).toContain(c.primitive);
+      expect(cols(line)[primitiveCol], `${c.id}'s Primitive column`).toBe(c.primitive);
     }
   });
 });
