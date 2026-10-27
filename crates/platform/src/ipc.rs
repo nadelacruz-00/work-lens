@@ -555,7 +555,10 @@ async fn read_messages(
             Err(_) if is_unknown_type(&body) => {
                 // Forward compatible: a newer host may send more types.
                 if !std::mem::replace(&mut warned, true) {
-                    tracing::warn!("ignoring a browser-host message of an unknown type");
+                    tracing::warn!(
+                        code = "host_msg_unknown_type",
+                        "ignoring a browser-host message of an unknown type"
+                    );
                 }
                 continue;
             }

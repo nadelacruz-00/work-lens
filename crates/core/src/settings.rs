@@ -170,12 +170,18 @@ pub fn load(store: &Store) -> Result<AppSettings, StoreError> {
     match serde_json::from_str::<AppSettings>(&text) {
         Ok(mut s) => {
             if s.repair() {
-                tracing::warn!("stored app settings had out-of-range fields; defaults used");
+                tracing::warn!(
+                    code = "settings_out_of_range",
+                    "stored app settings had out-of-range fields; defaults used"
+                );
             }
             Ok(s)
         }
         Err(_) => {
-            tracing::warn!("stored app settings are unreadable; using the defaults");
+            tracing::warn!(
+                code = "settings_unreadable",
+                "stored app settings are unreadable; using the defaults"
+            );
             Ok(AppSettings::default())
         }
     }

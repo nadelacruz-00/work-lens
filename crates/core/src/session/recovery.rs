@@ -86,7 +86,7 @@ pub(super) fn on_launch(
         closed_rows,
         ended_sessions,
         closed_at_ms = ?last,
-        "recovered rows left open by the last exit"
+        code = "recovered_open_rows", "recovered rows left open by the last exit"
     );
     Ok(LaunchRecovery {
         lost_frames,

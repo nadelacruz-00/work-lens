@@ -445,7 +445,7 @@ impl AppCore {
             .with_store(|store| drafts::yesterday_override(store, day.day))
             .await
             .unwrap_or_else(|e| {
-                tracing::warn!(error = %e, "Yesterday's Ref override not read; finalized ref used");
+                tracing::warn!(error = %e, code = "yesterday_override_unread", "Yesterday's Ref override not read; finalized ref used");
                 None
             });
         Pass2Deps {

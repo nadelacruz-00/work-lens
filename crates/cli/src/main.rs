@@ -44,6 +44,12 @@ enum Command {
     Probe(probe::Probe),
 }
 
+/// Drains the log writer, then exits: `process::exit` runs no destructors.
+fn exit(code: i32) -> ! {
+    worklens_core::telemetry::flush_logs();
+    std::process::exit(code)
+}
+
 fn main() {
     match Cli::parse().command {
         Some(Command::DenylistHash { phrase }) => {
@@ -51,60 +57,58 @@ fn main() {
                 Ok(line) => println!("{line}"),
                 Err(err) => {
                     eprintln!("worklens: {err}");
-                    std::process::exit(2);
+                    exit(2);
                 }
             }
         }
         Some(Command::ImportV1(args)) => {
             if let Err(f) = import_v1::run(args) {
                 eprintln!("worklens: {}", f.message);
-                std::process::exit(f.code);
+                exit(f.code);
             }
         }
         Some(Command::Eod(args)) => {
             if let Err(f) = eod::run(args) {
                 eprintln!("worklens: {}", f.message);
-                std::process::exit(f.code);
+                exit(f.code);
             }
         }
         Some(Command::Day(args)) => {
             if let Err(f) = day::run(args) {
                 eprintln!("worklens: {}", f.message);
-                std::process::exit(f.code);
+                exit(f.code);
             }
         }
         Some(Command::SynthFixture(args)) => {
             if let Err(f) = synth_fixture::run(args) {
                 eprintln!("worklens: {}", f.message);
-                std::process::exit(f.code);
+                exit(f.code);
             }
         }
         #[cfg(unix)]
         Some(Command::BrowserHost(args)) => {
-            // Stdout is the native-messaging channel: logs go to the file only.
-            let _logs = worklens_core::telemetry::default_log_dir().and_then(|dir| {
-                worklens_core::telemetry::init_logging(&dir, worklens_core::telemetry::KEEP_DAYS)
-                    .ok()
-            });
+            // Stdout is the native-messaging channel: logs go to the file (or stderr), never stdout.
+            worklens_core::telemetry::init_default_logging();
             if let Err(f) = browser_host::run(args) {
                 eprintln!("worklens: {}", f.message);
-                std::process::exit(f.code);
+                exit(f.code);
             }
         }
         #[cfg(unix)]
         Some(Command::BrowserHelper(args)) => {
             if let Err(f) = browser_host::install::run(args) {
                 eprintln!("worklens: {}", f.message);
-                std::process::exit(f.code);
+                exit(f.code);
             }
         }
         #[cfg(target_os = "linux")]
         Some(Command::Probe(args)) => {
             if let Err(f) = probe::run(args) {
                 eprintln!("worklens: {}", f.message);
-                std::process::exit(f.code);
+                exit(f.code);
             }
         }
         None => {}
     }
+    worklens_core::telemetry::flush_logs();
 }

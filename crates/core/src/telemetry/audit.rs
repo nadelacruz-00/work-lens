@@ -27,8 +27,10 @@ pub enum AuditEvent {
     },
     /// The API key changed. The value is never part of the event.
     ChangeApiKey,
+    /// The model or the fallback list changed; both are carried.
     ChangeModel {
         model: String,
+        fallback_models: Vec<String>,
     },
 }
 
@@ -63,8 +65,12 @@ pub fn audit(event: &AuditEvent) {
         AuditEvent::ChangeApiKey => {
             tracing::info!(target: "worklens::audit", audit = kind, "audit");
         }
-        AuditEvent::ChangeModel { model } => {
-            tracing::info!(target: "worklens::audit", audit = kind, model = %model, "audit");
+        AuditEvent::ChangeModel {
+            model,
+            fallback_models,
+        } => {
+            let fallbacks = fallback_models.join(",");
+            tracing::info!(target: "worklens::audit", audit = kind, model = %model, fallback_models = %fallbacks, "audit");
         }
     }
 }

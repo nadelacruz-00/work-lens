@@ -18,11 +18,14 @@ mod counters;
 mod logging;
 mod redact;
 mod ring;
+#[cfg(any(test, feature = "test-util"))]
+pub mod testing;
 
 pub use audit::{AuditEvent, audit};
 pub use counters::{Counter, Counters, CountersSnapshot, counters};
 pub use logging::{
-    KEEP_DAYS, LogGuard, default_log_dir, default_log_dir_from, init_logging, open_logs, prune_logs,
+    KEEP_DAYS, LogGuard, default_log_dir, default_log_dir_from, flush_logs, init_default_logging,
+    init_logging, open_logs, prune_logs,
 };
 pub use ring::{ErrorRecord, LastErrors, last_errors};
 

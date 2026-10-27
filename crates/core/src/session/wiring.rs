@@ -280,7 +280,7 @@ impl SessionState {
     ) -> Result<(), SessionError> {
         let was = std::mem::replace(&mut self.helper_connected, connected);
         if !was && connected {
-            counters().reconnects.inc();
+            counters().helper_connects.inc();
         }
         // A browser window denied only because no host was connected is
         // checked again, dated now: the host that just connected sends the
@@ -504,7 +504,7 @@ impl FrameSink for Storage {
         match self.frames.accept(&self.store, frame) {
             Ok(()) => self.store_failing = false,
             Err(e) => {
-                tracing::error!(event_id, error = %e, "frame not stored");
+                tracing::error!(event_id, error = %e, code = "frame_not_stored", "frame not stored");
                 if !self.store_failing {
                     self.store_failing = true;
                     self.notices.push(FrameNotice::FrameNotStored {

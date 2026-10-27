@@ -74,7 +74,11 @@ impl ShellFocus {
         match String::from_utf8_lossy(bytes) {
             std::borrow::Cow::Borrowed(s) => (s.to_owned(), false),
             std::borrow::Cow::Owned(s) => {
-                tracing::warn!(len = bytes.len(), "focus title was not valid UTF-8");
+                tracing::warn!(
+                    len = bytes.len(),
+                    code = "title_not_utf8",
+                    "focus title was not valid UTF-8"
+                );
                 (s, true)
             }
         }

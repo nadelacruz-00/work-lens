@@ -463,6 +463,7 @@ fn trim_to_cap(input: &mut Pass2Input, counts: &mut [Vec<u32>]) {
             tracing::warn!(
                 len = input.serialized_len(),
                 cap = MAX_INPUT_CHARS,
+                code = "pass2_input_cap",
                 "pass-2 input exceeds the cap with no titles left to trim"
             );
             return;

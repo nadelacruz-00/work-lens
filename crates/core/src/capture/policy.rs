@@ -382,7 +382,11 @@ impl CapturePolicy {
             return;
         }
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            tracing::error!(event_id, "no tokio runtime: capture not scheduled");
+            tracing::error!(
+                event_id,
+                code = "capture_no_runtime",
+                "no tokio runtime: capture not scheduled"
+            );
             return;
         };
         let token = self.new_token();

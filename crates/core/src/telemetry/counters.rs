@@ -71,8 +71,8 @@ counters! {
     gate_denied,
     /// A browser focus waited its full time and was denied (no work signal).
     gate_timeout,
-    /// The browser helper connected again.
-    reconnects,
+    /// The browser helper connected (the first connect included).
+    helper_connects,
     /// Capture paused because the keystore was locked or absent.
     keystore_pauses,
 }

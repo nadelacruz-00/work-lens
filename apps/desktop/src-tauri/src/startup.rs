@@ -134,18 +134,21 @@ fn bind_listener(
 ) -> Result<Option<worklens_platform::ipc::IpcListener>, StartupFailure> {
     use worklens_platform::ipc::{IpcError, IpcListener};
     let Some(dir) = runtime_dir else {
-        tracing::warn!("XDG_RUNTIME_DIR is not set: running without the browser listener");
+        tracing::warn!(
+            code = "runtime_dir_unset",
+            "XDG_RUNTIME_DIR is not set: running without the browser listener"
+        );
         return Ok(None);
     };
     match IpcListener::bind(dir) {
         Ok(l) => Ok(Some(l)),
         Err(IpcError::AlreadyRunning) => Err(StartupFailure::AlreadyRunning),
         Err(IpcError::UnsafeDir(why)) => {
-            tracing::warn!(reason = %why, "unsafe socket directory: running without the browser listener");
+            tracing::warn!(reason = %why, code = "socket_dir_unsafe", "unsafe socket directory: running without the browser listener");
             Ok(None)
         }
         Err(IpcError::Io(e)) => {
-            tracing::warn!(error = %e, "browser listener not bound: running without it");
+            tracing::warn!(error = %e, code = "listener_not_bound", "browser listener not bound: running without it");
             Ok(None)
         }
     }
@@ -163,7 +166,7 @@ pub fn show_running_instance(runtime_dir: Option<&Path>) -> bool {
         return match worklens_platform::ipc::request_show(dir, SHOW_TIMEOUT) {
             Ok(()) => true,
             Err(e) => {
-                tracing::warn!(error = %e, "the running instance did not take the show request");
+                tracing::warn!(error = %e, code = "show_request_failed", "the running instance did not take the show request");
                 false
             }
         };
@@ -205,13 +208,13 @@ pub async fn launch_core(
     disk: Option<crate::notices::disk::DiskWatch>,
 ) -> Result<(Arc<AppCore>, LaunchRecovery), StartupFailure> {
     parts.settings = settings::load(&parts.store).unwrap_or_else(|e| {
-        tracing::warn!(error = %e, "settings unreadable; using the defaults");
+        tracing::warn!(error = %e, code = "settings_unreadable", "settings unreadable; using the defaults");
         settings::AppSettings::default()
     });
     match client_from_keystore(parts.platform.keystore()).await {
         Ok(Some(client)) => parts.llm.set(Some(client)),
         Ok(None) => tracing::info!("no API key in the keystore"),
-        Err(e) => tracing::warn!(error = %e, "API key not read"),
+        Err(e) => tracing::warn!(error = %e, code = "api_key_not_read", "API key not read"),
     }
     let (core, recovery) = AppCore::new(parts)?;
     if let Some(watch) = disk {
@@ -247,7 +250,10 @@ fn spawn_tasks(core: &Arc<AppCore>, db_dir: PathBuf, app: &tauri::AppHandle) {
         core.clone(),
         win,
         crate::window::terminate_signals(),
-        || std::process::exit(130),
+        || {
+            worklens_core::telemetry::flush_logs();
+            std::process::exit(130)
+        },
     ));
     #[cfg(not(unix))]
     drop(win);
@@ -275,9 +281,14 @@ async fn connect_platform() -> Arc<dyn worklens_platform::Platform> {
         match GnomeConfig::session_default() {
             Some(config) => match GnomePlatform::connect(config).await {
                 Ok(p) => return Arc::new(p),
-                Err(e) => tracing::warn!(error = %e, "GNOME platform unavailable; degraded"),
+                Err(e) => {
+                    tracing::warn!(error = %e, code = "gnome_unavailable", "GNOME platform unavailable; degraded")
+                }
             },
-            None => tracing::warn!("no pair-file location (HOME unset); degraded"),
+            None => tracing::warn!(
+                code = "pair_file_no_home",
+                "no pair-file location (HOME unset); degraded"
+            ),
         }
     }
     Arc::new(worklens_platform::null::NullPlatform)
@@ -357,6 +368,7 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             // The running instance shows its window instead of a dialog.
             tracing::info!("already running: asked the running instance to show its window");
             eprintln!("{}", StartupFailure::AlreadyRunning.copy());
+            worklens_core::telemetry::flush_logs();
             std::process::exit(StartupFailure::AlreadyRunning.exit_code());
         }
         Err(failure) => show_failure(&handle, &failure),
@@ -367,7 +379,7 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 /// The pre-webview dialog: non-blocking, its callback exits.
 fn show_failure(app: &tauri::AppHandle, failure: &StartupFailure) {
     use tauri_plugin_dialog::DialogExt;
-    tracing::error!(?failure, "launch failed");
+    tracing::error!(?failure, code = "launch_failed", "launch failed");
     let code = failure.exit_code();
     let exit = app.clone();
     app.dialog()

@@ -4,6 +4,7 @@ use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use tracing::Dispatch;
 use tracing_appender::non_blocking::{NonBlocking, WorkerGuard};
@@ -120,16 +121,23 @@ impl Write for DailyFile {
     }
 }
 
-/// Keeps the log writer thread alive; dropping it flushes the file.
+/// Keeps the log writer thread alive; dropping it (or [`LogGuard::flush`])
+/// drains every queued line to the file.
 pub struct LogGuard {
     dispatch: Dispatch,
-    _worker: WorkerGuard,
+    worker: Option<WorkerGuard>,
 }
 
 impl LogGuard {
     /// The subscriber, for tests that scope it to a closure.
     pub fn dispatch(&self) -> &Dispatch {
         &self.dispatch
+    }
+
+    /// Drains the writer thread now: every line logged before this call is
+    /// on disk when it returns. Later lines are lost, so call it only at exit.
+    pub fn flush(&mut self) {
+        self.worker = None;
     }
 }
 
@@ -149,16 +157,92 @@ pub fn open_logs(dir: &Path, keep_days: usize) -> io::Result<LogGuard> {
         .with(RingLayer.with_filter(LevelFilter::WARN));
     Ok(LogGuard {
         dispatch: Dispatch::new(subscriber),
-        _worker: worker,
+        worker: Some(worker),
     })
 }
 
+/// The subscriber used when no log file can be opened: warn and error lines
+/// go (redacted) to stderr and into the last-errors ring.
+pub(crate) fn fallback_dispatch<W>(writer: W) -> Dispatch
+where
+    W: Write + Clone + Send + Sync + 'static,
+{
+    let fmt = tracing_subscriber::fmt::layer()
+        .json()
+        .with_ansi(false)
+        .with_writer(RedactingWriter(writer));
+    Dispatch::new(
+        Registry::default()
+            .with(fmt.with_filter(LevelFilter::WARN))
+            .with(RingLayer.with_filter(LevelFilter::WARN)),
+    )
+}
+
+static LOG_GUARD: Mutex<Option<LogGuard>> = Mutex::new(None);
+
+fn install(dispatch: &Dispatch) -> io::Result<()> {
+    tracing::dispatcher::set_global_default(dispatch.clone())
+        .map_err(|e| io::Error::other(e.to_string()))
+}
+
 /// Installs the JSON subscriber for the process, writing into `dir`. Call
-/// once from an entry point, with [`default_log_dir`] at runtime; keep the
-/// guard alive until exit. Errors when a global subscriber is already set.
-pub fn init_logging(dir: &Path, keep_days: usize) -> io::Result<LogGuard> {
-    let guard = open_logs(dir, keep_days)?;
-    tracing::dispatcher::set_global_default(guard.dispatch.clone())
-        .map_err(|e| io::Error::other(e.to_string()))?;
-    Ok(guard)
+/// once from an entry point (see [`init_default_logging`]). The guard is
+/// kept in a process-wide slot: call [`flush_logs`] before the process ends
+/// (an event loop that never returns or `process::exit` skips destructors).
+/// When the file cannot be opened, the ring and a stderr fallback are
+/// installed instead and the open error is returned. Errors also when a
+/// global subscriber is already set.
+pub fn init_logging(dir: &Path, keep_days: usize) -> io::Result<()> {
+    match open_logs(dir, keep_days) {
+        Ok(guard) => {
+            install(guard.dispatch())?;
+            *LOG_GUARD.lock().unwrap_or_else(PoisonError::into_inner) = Some(guard);
+            Ok(())
+        }
+        Err(e) => {
+            let _ = install(&fallback_dispatch(StderrWriter));
+            Err(e)
+        }
+    }
+}
+
+/// [`init_logging`] on [`default_log_dir`] with [`KEEP_DAYS`]; without a
+/// usable home only the ring and stderr fallback run. Failures are reported
+/// on stderr; the app keeps running.
+pub fn init_default_logging() {
+    let result = match default_log_dir() {
+        Some(dir) => init_logging(&dir, KEEP_DAYS),
+        None => {
+            let _ = install(&fallback_dispatch(StderrWriter));
+            Err(io::Error::other("no home directory"))
+        }
+    };
+    if let Err(e) = result {
+        eprintln!("worklens: log file disabled: {e}");
+    }
+}
+
+/// Drains the log writer so every line logged so far is on disk. Call at the
+/// end of the process and right before any `process::exit`.
+pub fn flush_logs() {
+    let guard = LOG_GUARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    if let Some(mut guard) = guard {
+        guard.flush();
+    }
+}
+
+#[derive(Clone)]
+struct StderrWriter;
+
+impl Write for StderrWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        io::stderr().write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        io::stderr().flush()
+    }
 }

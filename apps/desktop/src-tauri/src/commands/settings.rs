@@ -78,7 +78,7 @@ pub async fn set_api_key(core: &AppCore, key: String) -> Result<OpenRouterView, 
         .set(SecretItem::OpenRouterApiKey, key.as_bytes())
         .await
         .map_err(|e| {
-            tracing::warn!(error = %e, "api key not saved");
+            tracing::warn!(error = %e, code = "api_key_not_saved", "api key not saved");
             CommandError::new("keystore")
         })?;
     // The client is installed first: a settings write that fails must not
@@ -125,6 +125,7 @@ pub async fn set_models(
     fallback_models: Vec<String>,
 ) -> Result<OpenRouterView, CommandError> {
     let model = model.trim().to_owned();
+    let before = core.settings.get();
     let fallbacks: Vec<String> = fallback_models
         .iter()
         .map(|m| m.trim())
@@ -133,10 +134,15 @@ pub async fn set_models(
         .collect();
     core.save_settings(|s| {
         s.model = model.clone();
-        s.fallback_models = fallbacks;
+        s.fallback_models = fallbacks.clone();
     })
     .await?;
-    audit(&AuditEvent::ChangeModel { model });
+    if before.model != model || before.fallback_models != fallbacks {
+        audit(&AuditEvent::ChangeModel {
+            model,
+            fallback_models: fallbacks,
+        });
+    }
     Ok(openrouter_view(core))
 }
 
@@ -192,7 +198,7 @@ pub async fn set_capture_settings(
             })
             .await
             .map_err(|e: CaptureError| {
-                tracing::warn!(error = %e, "idle threshold not written");
+                tracing::warn!(error = %e, code = "idle_threshold_not_written", "idle threshold not written");
                 CommandError::new("platform")
             })?;
     }
@@ -383,6 +389,51 @@ mod tests {
         assert!(held.contains(&PauseReason::KeyRejected), "{held:?}");
         assert!(t.core.notices.is_active(Condition::ApiKey), "untouched");
         assert!(t.core.notices.is_active(Condition::CreditsExhausted));
+    }
+
+    #[tokio::test]
+    async fn saving_a_key_writes_one_audit_line_without_the_key() {
+        use worklens_core::telemetry::testing::AuditCapture;
+        let t = TestCore::build();
+        let audit = AuditCapture::start();
+        set_api_key(&t.core, "sk-or-audit-secret".into())
+            .await
+            .expect("saved");
+        assert_eq!(audit.kinds(), ["change_api_key"]);
+        let text = format!("{:?}", audit.lines());
+        assert!(!text.contains("audit-secret"));
+        let _ = set_api_key(&t.core, "  ".into()).await;
+        assert_eq!(audit.kinds().len(), 1, "a refused key is not audited");
+    }
+
+    #[tokio::test]
+    async fn the_model_audit_fires_on_a_model_or_fallback_change_and_carries_both() {
+        use worklens_core::telemetry::testing::AuditCapture;
+        let t = TestCore::build();
+        let audit = AuditCapture::start();
+        set_models(&t.core, "vendor/a".into(), vec!["vendor/f1".into()])
+            .await
+            .expect("saved");
+        assert_eq!(audit.kinds(), ["change_model"]);
+        assert_eq!(audit.lines()[0].fields["model"], "vendor/a");
+        assert_eq!(audit.lines()[0].fields["fallback_models"], "vendor/f1");
+        // Nothing changed (whitespace aside): no line.
+        set_models(&t.core, " vendor/a ".into(), vec![" vendor/f1 ".into()])
+            .await
+            .expect("same");
+        assert_eq!(audit.kinds().len(), 1);
+        // Only the fallbacks changed.
+        set_models(
+            &t.core,
+            "vendor/a".into(),
+            vec!["vendor/f1".into(), "vendor/f2".into()],
+        )
+        .await
+        .expect("fallbacks");
+        let lines = audit.lines();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[1].fields["model"], "vendor/a");
+        assert_eq!(lines[1].fields["fallback_models"], "vendor/f1,vendor/f2");
     }
 
     #[tokio::test]

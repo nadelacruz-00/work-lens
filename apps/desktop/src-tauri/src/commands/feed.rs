@@ -336,6 +336,16 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn discarding_a_batch_writes_one_audit_line() {
+        use worklens_core::telemetry::testing::AuditCapture;
+        let (t, id, _dir) = permanent_batch(0).await;
+        let audit = AuditCapture::start();
+        discard_batch(&t.core, id).await.expect("discard");
+        assert_eq!(audit.kinds(), ["discard_frames"]);
+        assert_eq!(audit.lines()[0].fields["batch_id"], format!("Some({id})"));
+    }
+
+    #[tokio::test]
     async fn discard_batch_purges_that_batch_and_clears_the_notice() {
         let (t, id, _dir) = permanent_batch(0).await;
         assert!(t.core.notices.is_active(Condition::FramesWaiting));

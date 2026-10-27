@@ -199,7 +199,7 @@ fn draft_view(d: &StoredDraft, projects: &[Project]) -> DraftView {
 
 /// A draft id the webview passed that no row has (never deleted, so a bug).
 fn unknown_draft(draft_id: i64) -> CommandError {
-    tracing::warn!(draft_id, "unknown draft");
+    tracing::warn!(draft_id, code = "draft_unknown", "unknown draft");
     CommandError::new("internal")
 }
 
@@ -685,7 +685,7 @@ pub async fn assign_title(
         Ok(_) => Ok(()),
         Err(RuleError::Store(e)) => Err(e.into()),
         Err(e) => {
-            tracing::warn!(error = %e, "title rule refused");
+            tracing::warn!(error = %e, code = "title_rule_refused", "title rule refused");
             Err(CommandError::new("validation"))
         }
     }

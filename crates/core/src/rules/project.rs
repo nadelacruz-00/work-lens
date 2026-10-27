@@ -318,7 +318,11 @@ pub fn list_rule_rows(store: &Store) -> Result<Vec<RuleRow>, StoreError> {
                 mode,
                 project_id,
             }),
-            _ => tracing::warn!(rule_id = id, "skipping a rule of unknown kind or mode"),
+            _ => tracing::warn!(
+                rule_id = id,
+                code = "rule_unknown_kind",
+                "skipping a rule of unknown kind or mode"
+            ),
         }
     }
     Ok(out)
@@ -430,7 +434,7 @@ pub fn list_rules(store: &Store) -> Result<Vec<CompiledRule>, StoreError> {
                 c.project_id = project_id;
                 out.push(c);
             }
-            None => tracing::warn!(rule_id = id, "skipping invalid rule"),
+            None => tracing::warn!(rule_id = id, code = "rule_invalid", "skipping invalid rule"),
         }
     }
     Ok(out)

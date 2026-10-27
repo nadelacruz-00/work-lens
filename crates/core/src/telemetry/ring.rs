@@ -19,6 +19,8 @@ pub struct ErrorRecord {
     pub ts: String,
     pub code: String,
     pub message: String,
+    /// The `error` field (the cause) when the event had one, redacted.
+    pub error: Option<String>,
 }
 
 /// A ring of the newest [`CAPACITY`] errors.
@@ -32,10 +34,16 @@ impl LastErrors {
 
     /// Records an error; both strings pass the redactor.
     pub fn push(&self, code: &str, message: &str) {
+        self.push_with(code, message, None);
+    }
+
+    /// [`Self::push`] with the error cause.
+    pub fn push_with(&self, code: &str, message: &str, error: Option<&str>) {
         let record = ErrorRecord {
             ts: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
             code: redact(code),
             message: redact(message),
+            error: error.map(redact),
         };
         let mut ring = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if ring.len() == CAPACITY {
@@ -70,6 +78,7 @@ pub(crate) struct RingLayer;
 struct Fields {
     message: String,
     code: Option<String>,
+    error: Option<String>,
 }
 
 impl Visit for Fields {
@@ -77,6 +86,7 @@ impl Visit for Fields {
         match field.name() {
             "message" => self.message = value.to_owned(),
             "code" => self.code = Some(value.to_owned()),
+            "error" => self.error = Some(value.to_owned()),
             _ => {}
         }
     }
@@ -85,6 +95,7 @@ impl Visit for Fields {
         match field.name() {
             "message" => self.message = format!("{value:?}"),
             "code" => self.code = Some(format!("{value:?}")),
+            "error" => self.error = Some(format!("{value:?}")),
             _ => {}
         }
     }
@@ -100,6 +111,6 @@ impl<S: Subscriber> Layer<S> for RingLayer {
         let code = fields
             .code
             .unwrap_or_else(|| event.metadata().target().to_owned());
-        last_errors().push(&code, &fields.message);
+        last_errors().push_with(&code, &fields.message, fields.error.as_deref());
     }
 }

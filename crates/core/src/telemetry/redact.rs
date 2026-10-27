@@ -9,8 +9,7 @@ use tracing_subscriber::fmt::MakeWriter;
 const MARK: &str = "[redacted]";
 
 /// Field names whose value is never written.
-const SECRET_FIELDS: &str =
-    "token|pair_token|api_key|apikey|key|secret|password|passphrase|authorization|bearer|frame_key";
+const SECRET_FIELDS: &str = "token|pair_token|api_key|apikey|key|secret|password|passphrase|authorization|bearer|frame_key|title|window_title|jpeg|image|frame|bytes";
 
 fn field_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();

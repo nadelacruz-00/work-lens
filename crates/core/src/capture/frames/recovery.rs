@@ -58,7 +58,11 @@ impl FrameStore {
             return Ok(0);
         }
         if self.key.is_none() {
-            tracing::warn!("frame key unavailable: spilled frames not retried");
+            tracing::warn!(
+                code = "frame_key_missing",
+                session_id = self.session_id,
+                "frame key unavailable: spilled frames not retried"
+            );
             return Ok(0);
         }
         if self.stopped {
@@ -122,7 +126,7 @@ impl FrameStore {
                         tracing::error!(
                             frame_id = id,
                             error = %e,
-                            "spilled frame envelope does not open (other key or corrupt); purged"
+                            code = "envelope_unreadable", session_id = self.session_id, "spilled frame envelope does not open (other key or corrupt); purged"
                         );
                         unreadable += store.conn().execute(
                             "UPDATE frames SET state = 'purged', bytes_encrypted = NULL WHERE id = ?1",
@@ -160,7 +164,7 @@ impl FrameStore {
                     sent += 1;
                 }
                 Err(e) => {
-                    tracing::error!(batch_id, error = %e, "spilled batch not retried");
+                    tracing::error!(batch_id, error = %e, code = "retry_batch_failed", session_id = self.session_id, "spilled batch not retried");
                     self.note_disk_full(&e);
                     self.notices.push(FrameNotice::BatchError {
                         batch_id,
@@ -356,6 +360,7 @@ pub fn lost_frames_on_launch(store: &Store) -> Result<Option<LostFrames>, StoreE
     if let Some(lost) = &lost {
         tracing::warn!(
             frames = lost.frames,
+            code = "frames_lost_on_exit",
             "frames lost from memory when the app last exited"
         );
     }

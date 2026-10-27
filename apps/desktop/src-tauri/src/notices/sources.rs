@@ -89,9 +89,15 @@ pub async fn probe_keystore_now(core: &AppCore) -> bool {
         Err(e) => {
             match e {
                 Some(KeystoreError::Backend(_)) => {
-                    tracing::warn!("keystore backend error; treated as unavailable");
+                    tracing::warn!(
+                        code = "keystore_backend_error",
+                        "keystore backend error; treated as unavailable"
+                    );
                 }
-                None => tracing::warn!("frame key unavailable; treated as locked"),
+                None => tracing::warn!(
+                    code = "frame_key_unavailable",
+                    "frame key unavailable; treated as locked"
+                ),
                 Some(_) => {}
             }
             core.session
@@ -126,7 +132,7 @@ async fn check_api_key(core: &AppCore) {
                 NoticePayload::ApiKey { state: "missing" },
             );
         }
-        Err(e) => tracing::warn!(error = %e, "API key not read"),
+        Err(e) => tracing::warn!(error = %e, code = "api_key_not_read", "API key not read"),
     }
 }
 
@@ -140,8 +146,11 @@ pub async fn key_saved(core: &AppCore) {
             clear_key_conditions(core).await;
         }
         // No client: the conditions and pauses stay as they are.
-        Ok(None) => tracing::warn!("key saved but the keystore has none"),
-        Err(e) => tracing::warn!(error = %e, "saved key not read"),
+        Ok(None) => tracing::warn!(
+            code = "key_missing_after_save",
+            "key saved but the keystore has none"
+        ),
+        Err(e) => tracing::warn!(error = %e, code = "saved_key_not_read", "saved key not read"),
     }
 }
 

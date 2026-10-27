@@ -55,14 +55,20 @@ impl Drop for StopGuard {
         let Some(done) = self.done.take() else {
             return;
         };
-        tracing::warn!("Stop & Summarize dropped before it finished; ending it");
+        tracing::warn!(
+            code = "stop_dropped",
+            "Stop & Summarize dropped before it finished; ending it"
+        );
         if let Ok(mut st) = self.shared.try_lock() {
             st.abandon_stop();
             done.send_replace(true);
             return;
         }
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            tracing::error!("no tokio runtime: the session stays summarizing");
+            tracing::error!(
+                code = "stop_no_runtime",
+                "no tokio runtime: the session stays summarizing"
+            );
             return;
         };
         let shared = self.shared.clone();
@@ -146,7 +152,10 @@ impl Session {
                 tracing::info!(batches = retried, "spilled batches retried by Stop");
             }
         } else {
-            tracing::warn!("Stop ceiling reached: spilled batches not retried");
+            tracing::warn!(
+                code = "stop_ceiling",
+                "Stop ceiling reached: spilled batches not retried"
+            );
         }
         let second =
             FrameStore::await_in_flight_or(&self.shared, remaining, cancel.cancelled()).await?;
@@ -157,6 +166,7 @@ impl Session {
         if stragglers > 0 {
             tracing::warn!(
                 stragglers,
+                code = "stop_stragglers",
                 "uploads still running at the Stop ceiling were spilled"
             );
         }
@@ -277,7 +287,7 @@ impl Session {
                 // The previous draft (if any) stays; events and tasks are
                 // untouched.
                 record_calls(store, &calls)?;
-                tracing::warn!(day = %deps.day.day, error = %error, "pass 2 failed; draft unchanged");
+                tracing::warn!(day = %deps.day.day, error = %error, code = "pass2_failed", "pass 2 failed; draft unchanged");
                 Ok(SummaryOutcome::Failed(error))
             }
         }
@@ -334,9 +344,15 @@ impl SessionState {
     /// spilled (no batch left `sending`), then summarizing → idle.
     fn abandon_stop(&mut self) {
         match self.storage.frames.fail_in_flight(&self.storage.store) {
-            Ok(n) if n > 0 => tracing::warn!(batches = n, "uploads of a dropped Stop spilled"),
+            Ok(n) if n > 0 => tracing::warn!(
+                batches = n,
+                code = "stop_uploads_spilled",
+                "uploads of a dropped Stop spilled"
+            ),
             Ok(_) => {}
-            Err(e) => tracing::error!(error = %e, "uploads of a dropped Stop not spilled"),
+            Err(e) => {
+                tracing::error!(error = %e, code = "stop_uploads_not_spilled", "uploads of a dropped Stop not spilled")
+            }
         }
         self.end_stop();
     }
@@ -349,7 +365,7 @@ impl SessionState {
         self.storage.frames.reopen_queue();
         self.log.set_session(None);
         if let Err(e) = self.write_phase(Phase::Idle, None) {
-            tracing::error!(error = %e, "sessions row not marked idle");
+            tracing::error!(error = %e, code = "session_idle_not_marked", "sessions row not marked idle");
         }
         tracing::info!(session_id = ?self.session_id, "session stopped");
     }

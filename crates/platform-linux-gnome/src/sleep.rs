@@ -40,11 +40,17 @@ async fn subscribe_within(
     match tokio::time::timeout(limit, try_subscribe(target)).await {
         Ok(Ok(subscribed)) => Some(subscribed),
         Ok(Err(e)) => {
-            tracing::warn!("sleep and wake will not be reported: {e}");
+            tracing::warn!(
+                code = "sleep_unavailable",
+                "sleep and wake will not be reported: {e}"
+            );
             None
         }
         Err(_) => {
-            tracing::warn!("system bus did not answer; sleep and wake will not be reported");
+            tracing::warn!(
+                code = "sleep_bus_timeout",
+                "system bus did not answer; sleep and wake will not be reported"
+            );
             None
         }
     }
@@ -70,10 +76,16 @@ pub(crate) async fn pump(conn: Connection, mut stream: MessageStream, events: Ar
         let Ok(msg) = msg else { continue };
         match msg.body().deserialize::<(bool,)>() {
             Ok((sleeping,)) => events.push(PlatformEvent::Session(signal_for(sleeping))),
-            Err(_) => tracing::warn!("dropping PrepareForSleep with an unexpected signature"),
+            Err(_) => tracing::warn!(
+                code = "sleep_bad_signature",
+                "dropping PrepareForSleep with an unexpected signature"
+            ),
         }
     }
-    tracing::warn!("system bus connection ended; sleep and wake are no longer reported");
+    tracing::warn!(
+        code = "sleep_bus_ended",
+        "system bus connection ended; sleep and wake are no longer reported"
+    );
 }
 
 #[cfg(test)]

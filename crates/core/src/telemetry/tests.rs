@@ -172,7 +172,7 @@ fn counters_snapshot_serialises_every_counter() {
         "gate_allowed",
         "gate_denied",
         "gate_timeout",
-        "reconnects",
+        "helper_connects",
         "keystore_pauses",
     ] {
         assert!(v.get(key).is_some(), "{key}");
@@ -197,6 +197,7 @@ fn each_audit_kind_writes_one_line_without_secret_values() {
         AuditEvent::ChangeApiKey,
         AuditEvent::ChangeModel {
             model: "openai/gpt-4o".into(),
+            fallback_models: vec!["a/b".into()],
         },
     ];
     let kinds = [
@@ -243,4 +244,124 @@ fn the_default_log_dir_is_under_the_data_dir() {
     let relative = default_log_dir_from(Some(OsStr::new("data")), home).expect("dir");
     assert_eq!(relative, Path::new("/home/u/.local/share/worklens/logs"));
     assert_eq!(default_log_dir_from(None, None), None);
+}
+
+#[test]
+fn flush_drains_the_writer_while_the_guard_is_still_alive() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut guard = open_logs(dir.path(), 7).expect("open");
+    tracing::dispatcher::with_default(guard.dispatch(), || {
+        tracing::error!(code = "last_words", "final line before exit");
+    });
+    guard.flush();
+    // The guard is not dropped: the line must already be on disk.
+    let lines = read_lines(dir.path());
+    assert!(
+        lines
+            .iter()
+            .any(|l| l["fields"]["message"] == "final line before exit"),
+        "{lines:?}"
+    );
+    drop(guard);
+}
+
+#[test]
+fn flush_logs_without_an_installed_guard_is_harmless() {
+    flush_logs();
+    flush_logs();
+}
+
+#[test]
+fn redaction_covers_titles_fragments_nested_urls_and_plain_strings() {
+    let (_dir, lines, raw) = logs(|| {
+        let title = String::from("Quarterly payroll - Confidential");
+        tracing::info!(title = %title, window_title = "Secret plans", "focus");
+        // A plain String named like a secret: only the redactor can stop it.
+        let api_key = String::from("plain-string-key-12345");
+        tracing::info!(api_key = %api_key, "a plain string key");
+        tracing::info!(
+            url = "https://example.com/page#access_token=frag999",
+            "fragment only"
+        );
+        tracing::info!(
+            payload = r#"{"link":"https://example.com/x?sig=nested777"}"#,
+            "nested"
+        );
+        tracing::info!(jpeg = 1234, bytes = 99, "sizes");
+    });
+    for needle in [
+        "Quarterly payroll",
+        "Secret plans",
+        "plain-string-key-12345",
+        "frag999",
+        "nested777",
+    ] {
+        assert!(!raw.contains(needle), "{needle} leaked: {raw}");
+    }
+    assert!(raw.contains("https://example.com/page"));
+    assert!(raw.contains("https://example.com/x"));
+    // Still one JSON object per line.
+    assert!(lines.len() >= 5);
+    let key_line = lines
+        .iter()
+        .find(|l| l["fields"]["message"] == "a plain string key")
+        .expect("line");
+    assert_eq!(key_line["fields"]["api_key"], "[redacted]");
+}
+
+#[test]
+fn the_ring_keeps_the_error_cause_redacted() {
+    let (_dir, _l, _r) = logs(|| {
+        tracing::warn!(
+            code = "cause_probe",
+            error = "failed at https://h.example/p?token=zz11",
+            "step failed"
+        );
+    });
+    let rec = last_errors()
+        .snapshot()
+        .into_iter()
+        .find(|e| e.code == "cause_probe")
+        .expect("record");
+    assert_eq!(rec.message, "step failed");
+    let cause = rec.error.expect("cause");
+    assert!(cause.contains("https://h.example/p"));
+    assert!(!cause.contains("zz11"));
+}
+
+#[test]
+fn without_a_log_file_the_ring_and_a_stderr_fallback_still_work() {
+    #[derive(Clone, Default)]
+    struct Buf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Buf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("lock").extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let buf = Buf::default();
+    let dispatch = logging::fallback_dispatch(buf.clone());
+    tracing::dispatcher::with_default(&dispatch, || {
+        tracing::error!(code = "fallback_probe", "no file but still counted");
+        tracing::info!(code = "fallback_info", "info is dropped by the fallback");
+    });
+    assert!(
+        last_errors()
+            .snapshot()
+            .iter()
+            .any(|e| e.code == "fallback_probe")
+    );
+    let text = String::from_utf8(buf.0.lock().expect("lock").clone()).expect("utf8");
+    assert!(text.contains("no file but still counted"), "{text}");
+    assert!(!text.contains("fallback_info"));
+}
+
+#[test]
+fn an_unopenable_log_dir_is_an_error_not_a_panic() {
+    let file = tempfile::NamedTempFile::new().expect("file");
+    // A path below a regular file cannot be created.
+    assert!(open_logs(&file.path().join("logs"), 7).is_err());
 }

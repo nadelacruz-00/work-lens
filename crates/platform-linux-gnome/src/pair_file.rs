@@ -79,13 +79,19 @@ fn read_existing(path: &Path) -> io::Result<Option<Secret<String>>> {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
-            tracing::warn!("pair file is a symlink; replacing it");
+            tracing::warn!(
+                code = "pair_file_symlink",
+                "pair file is a symlink; replacing it"
+            );
             return Ok(None);
         }
         Err(e) => return Err(e),
     };
     if !file.metadata()?.file_type().is_file() {
-        tracing::warn!("pair file is not a regular file; replacing it");
+        tracing::warn!(
+            code = "pair_file_not_regular",
+            "pair file is not a regular file; replacing it"
+        );
         return Ok(None);
     }
     let mut bytes = Vec::new();
@@ -97,7 +103,10 @@ fn read_existing(path: &Path) -> io::Result<Option<Secret<String>>> {
             Ok(Some(Secret::new(t.to_owned())))
         }
         _ => {
-            tracing::warn!("pair file does not hold a valid token; writing a fresh one");
+            tracing::warn!(
+                code = "pair_file_invalid",
+                "pair file does not hold a valid token; writing a fresh one"
+            );
             Ok(None)
         }
     }

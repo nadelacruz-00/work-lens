@@ -90,7 +90,7 @@ pub async fn open_link(app: &tauri::AppHandle, id: LinkId) -> Result<(), Command
     app.opener()
         .open_url(link_url(id), None::<&str>)
         .map_err(|e| {
-            tracing::warn!(link = ?id, error = %e, "link not opened");
+            tracing::warn!(link = ?id, error = %e, code = "link_not_opened", "link not opened");
             CommandError::new("platform")
         })
 }
@@ -253,7 +253,10 @@ mod tests {
         assert!(eventually(|| t.llm.requests().len() == 2).await);
         settle().await;
         assert!(t.core.notices.is_active(Condition::FramesWaiting));
+        let audit = worklens_core::telemetry::testing::AuditCapture::start();
         assert_eq!(discard_spilled(&t.core).await.expect("discard"), 1);
+        assert_eq!(audit.kinds(), ["discard_frames"]);
+        assert_eq!(audit.lines()[0].fields["batch_id"], "None");
         assert!(!t.core.notices.is_active(Condition::FramesWaiting));
         assert_eq!(discard_spilled(&t.core).await.expect("again"), 0);
     }
