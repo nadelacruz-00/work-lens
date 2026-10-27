@@ -16,14 +16,18 @@ export function Segmented<T extends string>({
   value: T;
   onChange: (value: T) => void;
 }) {
+  const selected = options.findIndex((o) => o.value === value);
+  const tabStop = selected === -1 ? 0 : selected;
   const refs = useRef<(HTMLButtonElement | null)[]>([]);
 
   function onKeyDown(e: KeyboardEvent, index: number) {
-    const step =
-      e.key === "ArrowRight" || e.key === "ArrowDown" ? 1 : e.key === "ArrowLeft" || e.key === "ArrowUp" ? -1 : 0;
-    if (step === 0) return;
+    let next: number;
+    if (e.key === "ArrowRight" || e.key === "ArrowDown") next = (index + 1) % options.length;
+    else if (e.key === "ArrowLeft" || e.key === "ArrowUp") next = (index - 1 + options.length) % options.length;
+    else if (e.key === "Home") next = 0;
+    else if (e.key === "End") next = options.length - 1;
+    else return;
     e.preventDefault();
-    const next = (index + step + options.length) % options.length;
     const opt = options[next];
     if (!opt) return;
     onChange(opt.value);
@@ -34,7 +38,7 @@ export function Segmented<T extends string>({
     <div
       role="radiogroup"
       aria-label={label}
-      className="inline-flex rounded-full border border-hairline bg-surface p-1"
+      className="inline-flex rounded-full border border-muted bg-surface p-1"
     >
       {options.map((o, i) => {
         const checked = o.value === value;
@@ -47,7 +51,7 @@ export function Segmented<T extends string>({
             type="button"
             role="radio"
             aria-checked={checked}
-            tabIndex={checked ? 0 : -1}
+            tabIndex={i === tabStop ? 0 : -1}
             onClick={() => onChange(o.value)}
             onKeyDown={(e) => onKeyDown(e, i)}
             className={`wl-focus rounded-full px-4 py-1.5 text-sm font-semibold transition-colors duration-[120ms] ${

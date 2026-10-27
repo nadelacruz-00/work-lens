@@ -6,6 +6,7 @@ export function TextField({
   onChange,
   error,
   className = "",
+  "aria-describedby": describedBy,
   ...rest
 }: {
   label: string;
@@ -25,9 +26,9 @@ export function TextField({
         value={value}
         onChange={(e) => onChange(e.target.value)}
         aria-invalid={error ? true : undefined}
-        aria-describedby={error ? errorId : undefined}
+        aria-describedby={[describedBy, error ? errorId : undefined].filter(Boolean).join(" ") || undefined}
         className={`wl-focus h-10 rounded-input border bg-surface px-3 text-sm text-text placeholder:text-placeholder ${
-          error ? "border-coral" : "border-hairline"
+          error ? "border-coral" : "border-muted"
         } ${className}`}
         {...rest}
       />

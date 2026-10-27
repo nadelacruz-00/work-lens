@@ -87,6 +87,33 @@ describe("Segmented", () => {
     expect(r(1)).toHaveFocus();
   });
 
+  it("Home and End jump to the first and last item", () => {
+    render(<SegmentedHarness />);
+    const r = (i: number) => screen.getAllByRole("radio")[i]!;
+    r(0).focus();
+    fireEvent.keyDown(r(0), { key: "End" });
+    expect(r(2)).toHaveAttribute("aria-checked", "true");
+    expect(r(2)).toHaveFocus();
+    fireEvent.keyDown(r(2), { key: "Home" });
+    expect(r(0)).toHaveAttribute("aria-checked", "true");
+    expect(r(0)).toHaveFocus();
+  });
+
+  it("stays reachable by Tab when the value matches no option", () => {
+    render(
+      <Segmented
+        label="Mode"
+        value={"zzz" as "a"}
+        onChange={() => {}}
+        options={[
+          { value: "a", label: "Alpha" },
+          { value: "b", label: "Beta" },
+        ]}
+      />,
+    );
+    expect(screen.getAllByRole("radio").map((x) => x.getAttribute("tabindex"))).toEqual(["0", "-1"]);
+  });
+
   it("clicking an item selects it", () => {
     render(<SegmentedHarness />);
     fireEvent.click(screen.getByRole("radio", { name: "Gamma" }));
@@ -102,6 +129,13 @@ describe("CircularCheckbox", () => {
     expect(box).toHaveAttribute("aria-checked", "false");
     fireEvent.keyDown(box, { key: " " });
     expect(onChange).toHaveBeenCalledWith(true);
+  });
+
+  it("ignores auto-repeat of Space", () => {
+    const onChange = vi.fn();
+    render(<CircularCheckbox checked={false} onChange={onChange} label="Done" />);
+    fireEvent.keyDown(screen.getByRole("checkbox"), { key: " ", repeat: true });
+    expect(onChange).not.toHaveBeenCalled();
   });
 
   it("click toggles and reflects checked", () => {
@@ -122,6 +156,18 @@ describe("TextField", () => {
     const err = screen.getByText("Check this value.");
     expect(input.getAttribute("aria-describedby")).toBe(err.id);
     expect(err.className).toContain("text-coral-ink");
+  });
+
+  it("merges a caller's aria-describedby with the error id", () => {
+    render(<TextField label="Key" value="" onChange={() => {}} error="Bad." aria-describedby="hint" />);
+    const input = screen.getByLabelText("Key");
+    const err = screen.getByText("Bad.");
+    expect(input.getAttribute("aria-describedby")).toBe(`hint ${err.id}`);
+  });
+
+  it("keeps a caller's aria-describedby when there is no error", () => {
+    render(<TextField label="Key" value="" onChange={() => {}} aria-describedby="hint" />);
+    expect(screen.getByLabelText("Key")).toHaveAttribute("aria-describedby", "hint");
   });
 
   it("has no invalid state without an error and reports typing", () => {
@@ -167,6 +213,30 @@ describe("wl-focus on every primitive", () => {
     for (const el of interactive) expect(el.className).toContain("wl-focus");
   });
 
+  it("functional boundaries use muted, never the hairline token", () => {
+    const { container } = render(
+      <div>
+        <TextField label="Key" value="" onChange={() => {}} />
+        <SegmentedHarness />
+        <Chip tone="neutral">Plain</Chip>
+        <Chip tone="neutral" onClick={() => {}}>
+          Tap
+        </Chip>
+      </div>,
+    );
+    const boundaries = [
+      screen.getByLabelText("Key"),
+      screen.getByRole("radiogroup"),
+      screen.getByText("Plain"),
+      screen.getByRole("button", { name: "Tap" }),
+    ];
+    for (const el of boundaries) {
+      expect(el.className).toContain("border-muted");
+      expect(el.className).not.toContain("border-hairline");
+    }
+    expect(container.querySelectorAll("[class*='border-hairline']").length).toBe(0);
+  });
+
   it("renders the static primitives", () => {
     render(
       <SurfaceCard title="Today">
@@ -207,21 +277,20 @@ describe("StatusDot pulse", () => {
     expect(pulsing()).toBe(true);
   });
 
-  it("stops after window-hidden {hidden:true} and returns after {hidden:false}", async () => {
-    render(dot());
-    await act(async () => {});
-    act(() => bridge.emit("window-hidden", { hidden: true }));
-    expect(pulsing()).toBe(false);
-    act(() => bridge.emit("window-hidden", { hidden: false }));
-    expect(pulsing()).toBe(true);
-  });
-
-  it("also understands the bare boolean payload Rust emits", async () => {
+  it("stops after window-hidden true and returns after false", async () => {
     render(dot());
     await act(async () => {});
     act(() => bridge.emit("window-hidden", true));
     expect(pulsing()).toBe(false);
     act(() => bridge.emit("window-hidden", false));
+    expect(pulsing()).toBe(true);
+  });
+
+  it("ignores a null or malformed window-hidden payload", async () => {
+    render(dot());
+    await act(async () => {});
+    act(() => bridge.emit("window-hidden", null));
+    act(() => bridge.emit("window-hidden", { hidden: true }));
     expect(pulsing()).toBe(true);
   });
 });

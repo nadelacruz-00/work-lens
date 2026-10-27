@@ -15,10 +15,13 @@ export function CircularCheckbox({
       aria-label={label}
       onClick={() => onChange(!checked)}
       onKeyDown={(e) => {
-        if (e.key === " ") {
-          e.preventDefault();
-          onChange(!checked);
-        }
+        if (e.key !== " ") return;
+        e.preventDefault();
+        if (!e.repeat) onChange(!checked);
+      }}
+      onKeyUp={(e) => {
+        // Stops the browser's own click on Space release (it would toggle twice).
+        if (e.key === " ") e.preventDefault();
       }}
       className={`wl-focus inline-flex size-6 items-center justify-center rounded-full border-2 transition-colors duration-[120ms] ${
         checked ? "border-accent bg-accent" : "border-muted bg-surface"

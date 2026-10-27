@@ -5,6 +5,7 @@ import "@fontsource/playfair-display/600.css";
 import "@fontsource/plus-jakarta-sans/400.css";
 import "@fontsource/plus-jakarta-sans/600.css";
 import "@fontsource/jetbrains-mono/400.css";
+import "@fontsource/jetbrains-mono/600.css";
 import "./styles/theme.css";
 
 const root = document.getElementById("root");

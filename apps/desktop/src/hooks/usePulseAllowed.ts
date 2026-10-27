@@ -2,8 +2,7 @@ import { useEffect, useState } from "react";
 import { subscribe } from "../ipc/bridge";
 import { useMediaQuery } from "./useMediaQuery";
 
-// Rust emits a bare bool; `{ hidden }` is accepted too.
-type WindowHidden = boolean | { hidden: boolean };
+// Rust emits `window-hidden` with a bare bool payload.
 
 /** False while the page or the window (hidden to the tray) is hidden, or under
  *  reduced motion, so an all-day session does not keep the compositor busy. */
@@ -22,8 +21,8 @@ export function usePulseAllowed(): boolean {
   useEffect(() => {
     let cancelled = false;
     let unlisten: (() => void) | undefined;
-    subscribe<WindowHidden>("window-hidden", (p) => {
-      setWindowHidden(typeof p === "boolean" ? p : p.hidden);
+    subscribe<boolean | null>("window-hidden", (p) => {
+      if (typeof p === "boolean") setWindowHidden(p);
     })
       .then((u) => {
         if (cancelled) u();

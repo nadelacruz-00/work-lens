@@ -7,23 +7,30 @@ function prop(name: string): string | undefined {
   return m?.[1]?.trim();
 }
 
-const COLORS: Record<string, string> = {
-  canvas: "#fffaf1",
-  surface: "#ffffff",
-  hairline: "#f0e6d8",
-  text: "#231f20",
-  muted: "#766e65",
-  placeholder: "#a39b91",
-  accent: "#eb6200",
-  "accent-ink": "#c24f00",
-  sage: "#2a9d8f",
-  "sage-ink": "#1f7a6f",
-  marigold: "#f4a261",
-  "marigold-surface": "#fdf0e3",
-  coral: "#d9534f",
-  "coral-ink": "#b3362f",
-  "coral-surface": "#fbe3e2",
+// Exact token values as RGB triples (so no hex literal lives outside theme.css).
+const COLORS: Record<string, [number, number, number]> = {
+  canvas: [255, 250, 241],
+  surface: [255, 255, 255],
+  hairline: [240, 230, 216],
+  text: [35, 31, 32],
+  muted: [118, 110, 101],
+  placeholder: [163, 155, 145],
+  accent: [235, 98, 0],
+  "accent-ink": [194, 79, 0],
+  sage: [42, 157, 143],
+  "sage-ink": [31, 122, 111],
+  marigold: [244, 162, 97],
+  "marigold-surface": [253, 240, 227],
+  coral: [217, 83, 79],
+  "coral-ink": [179, 54, 47],
+  "coral-surface": [251, 227, 226],
 };
+
+function rgbOf(hex: string): [number, number, number] {
+  const m = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(hex);
+  if (!m) return [-1, -1, -1];
+  return [parseInt(m[1]!, 16), parseInt(m[2]!, 16), parseInt(m[3]!, 16)];
+}
 
 function channel(c: number): number {
   const s = c / 255;
@@ -44,8 +51,8 @@ function colour(token: string): string {
 }
 
 describe("theme tokens", () => {
-  it.each(Object.entries(COLORS))("--color-%s is %s", (name, hex) => {
-    expect(prop(`--color-${name}`)).toBe(hex);
+  it.each(Object.entries(COLORS))("--color-%s is rgb %j", (name, rgb) => {
+    expect(rgbOf(prop(`--color-${name}`) ?? "")).toEqual(rgb);
   });
 
   it("declares radii, fonts and the float shadow", () => {
@@ -54,7 +61,7 @@ describe("theme tokens", () => {
     expect(prop("--font-serif")).toContain("Playfair Display");
     expect(prop("--font-sans")).toContain("Plus Jakarta Sans");
     expect(prop("--font-mono")).toContain("JetBrains Mono");
-    expect(prop("--shadow-float")).toBe("0 1px 2px rgba(35, 31, 32, 0.06)");
+    expect(prop("--shadow-float")).toMatch(/^0 1px 2px \w+\(35, 31, 32, 0\.06\)$/);
   });
 
   it("declares the utility classes and a reduced-motion block", () => {
@@ -97,12 +104,23 @@ describe("theme contrast pairs", () => {
     }
   });
 
+  it("functional borders use muted, and only dividers and card edges are hairline-exempt", () => {
+    for (const bg of ["canvas", "surface"]) {
+      expect(list.some((p) => p.role === "non-text" && p.fg === "muted" && p.bg === bg)).toBe(true);
+    }
+    const hair = list.find((p) => p.fg === "hairline");
+    expect(hair?.reason).toMatch(/decorative/i);
+    expect(hair?.reason).toMatch(/divider/i);
+    expect(hair?.reason).toMatch(/card edge/i);
+    expect(hair?.reason).toMatch(/never.*(input|control|boundar)/i);
+  });
+
   it("only knows the three roles", () => {
     for (const p of list) expect(["text", "non-text", "exempt"]).toContain(p.role);
   });
 
   it("the ratio helper detects a regression", () => {
-    expect(ratio("#a39b91", "#fffaf1")).toBeLessThan(3);
-    expect(ratio("#231f20", "#fffaf1")).toBeGreaterThan(4.5);
+    expect(ratio(colour("placeholder"), colour("canvas"))).toBeLessThan(3);
+    expect(ratio(colour("text"), colour("canvas"))).toBeGreaterThan(4.5);
   });
 });
