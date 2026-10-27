@@ -15,6 +15,7 @@ use worklens_core::eod::drafts::{self, RefSource, StoredDraft};
 use worklens_core::eod::model::{EodDraft, EodItem, Project};
 use worklens_core::eod::pass2::{self, Pass2Input};
 use worklens_core::eod::render::{self, ClientGroup, Format};
+use worklens_core::projects;
 use worklens_core::reports::sessions;
 use worklens_core::rules::browser_title::sanitize_title_pattern;
 use worklens_core::rules::project::{self, MAX_PATTERN_BYTES, RuleError, RuleKind, RuleMode};
@@ -246,7 +247,7 @@ async fn render_draft(
                 };
                 let out = match view {
                     ViewKind::Client => {
-                        let projects = project::list_projects(s)?;
+                        let projects = projects::all(s)?;
                         formats
                             .iter()
                             .map(|f| render::render_client(&d.draft, &projects, group.into(), *f))
@@ -286,7 +287,7 @@ pub async fn get_studio(core: &AppCore) -> Result<StudioView, CommandError> {
     let (draft, yesterday, spans) = core
         .session
         .with_store(|s| -> Result<_, StoreError> {
-            let projects = project::list_projects(s)?;
+            let projects = projects::all(s)?;
             let draft = drafts::latest_draft(s, today.day)?.map(|d| draft_view(&d, &projects));
             let yesterday = drafts::effective_yesterday_ref(s, today.day)?;
             let spans = sessions::day_sessions(s, &today)?;
@@ -335,7 +336,7 @@ pub async fn get_client_sections(
                     Ok(d) => d,
                     Err(e) => return Ok(Err(e)),
                 };
-                let projects = project::list_projects(s)?;
+                let projects = projects::all(s)?;
                 Ok(Ok(render::client_sections(
                     &d.draft,
                     &projects,
@@ -740,7 +741,7 @@ mod tests {
         let name = name.to_string();
         t.core
             .session
-            .with_store(move |s| project::insert_project(s, &name))
+            .with_store(move |s| projects::create(s, &name))
             .await
             .expect("project")
     }

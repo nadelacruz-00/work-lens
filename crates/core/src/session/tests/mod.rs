@@ -22,6 +22,7 @@ use crate::llm::{BatchFailure, BatchOutcome, SummariseReport};
 use crate::secret::Secret;
 use crate::time::{FakeClock, FakeTimer};
 
+mod browser_hiding;
 mod e2e;
 mod lifecycle;
 mod pairing;

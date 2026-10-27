@@ -696,7 +696,10 @@ impl Session {
     /// * ignored or revoked → `None`; nothing stored;
     /// * approved but reported from another (or an unknown) browser family
     ///   than its bound one → `Some(BrowserOutcome::WrongBrowser)`, in any
-    ///   phase: nothing stored, the gate never sees it (warned once).
+    ///   phase: nothing stored, the gate never sees it (warned once);
+    /// * approved, of a browser family whose app is hidden
+    ///   ([`Self::hide_app`], [`Self::set_hidden_apps`]) → `None`: nothing
+    ///   stored or gated until it is unhidden.
     pub async fn on_extension(
         &self,
         msg: ExtensionMessage,
@@ -704,6 +707,10 @@ impl Session {
         let mut st = self.shared.lock().await;
         let now = st.now();
         match pairing::admit(&st.storage.store, &msg, now)? {
+            Admission::Event { event, .. } if event.token_ok && st.family_hidden(&event) => {
+                tracing::debug!("browser event of a hidden browser dropped");
+                Ok(None)
+            }
             Admission::Event { event, .. } => st.route_browser(&self.shared, &event),
             Admission::Refused { .. } => Ok(None),
             Admission::WrongBrowser { profile } => {
@@ -816,16 +823,29 @@ impl Session {
     /// hidden, their frames discarded, and its later focuses are hidden
     /// until [`Self::unhide_app`]. Forward-only for what is already
     /// summarised: pass-1 tasks are not rewritten (S6's picker copy says
-    /// so). Returns the rows hidden.
+    /// so). A browser app (one with a `browser_family`) also hides that
+    /// family's browser rows of the same span (title and URL dropped) and
+    /// drops the family's extension events until it is unhidden. Returns
+    /// the rows hidden.
     pub async fn hide_app(&self, app_id: &str, day: &DayRange) -> Result<usize, SessionError> {
         let mut st = self.shared.lock().await;
         st.hide_app(&self.shared, app_id, day)
     }
 
+    /// Replaces the after-the-fact hidden list with `apps` (S6 passes the
+    /// extension's persistent list after each pairing and each Privacy
+    /// read, so the browser-family rule of [`Self::hide_app`] survives a
+    /// restart). Rewrites no rows.
+    pub async fn set_hidden_apps(&self, apps: Vec<String>) {
+        let mut st = self.shared.lock().await;
+        st.set_hidden_apps(apps);
+    }
+
     /// The user took `app_id` off Hide Windows: its later focuses are
     /// recorded and captured again, and when it has the focus now it is
-    /// recorded at once (a new, visible row). Rows hidden before stay
-    /// hidden: their titles are gone.
+    /// recorded at once (a new, visible row). A browser family's events
+    /// are stored again. Rows hidden before stay hidden: their titles are
+    /// gone.
     pub async fn unhide_app(&self, app_id: &str) -> Result<(), SessionError> {
         let mut st = self.shared.lock().await;
         st.unhide_app(&self.shared, app_id)

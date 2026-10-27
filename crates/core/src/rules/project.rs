@@ -248,28 +248,6 @@ pub fn resolve_project(rules: &[CompiledRule], facts: &EventFacts<'_>) -> Option
     None
 }
 
-/// Every project, ordered by id.
-pub fn list_projects(store: &Store) -> Result<Vec<crate::eod::model::Project>, StoreError> {
-    let mut stmt = store
-        .conn()
-        .prepare("SELECT id, name FROM projects ORDER BY id")?;
-    let rows = stmt.query_map([], |r| {
-        Ok(crate::eod::model::Project {
-            id: r.get(0)?,
-            name: r.get(1)?,
-        })
-    })?;
-    Ok(rows.collect::<Result<Vec<_>, _>>()?)
-}
-
-/// Stores a project named `name` and returns its id.
-pub fn insert_project(store: &Store, name: &str) -> Result<i64, StoreError> {
-    store
-        .conn()
-        .execute("INSERT INTO projects(name) VALUES (?1)", [name])?;
-    Ok(store.conn().last_insert_rowid())
-}
-
 /// Validate and store a rule; invalid patterns are never stored.
 pub fn insert_rule(
     store: &Store,
@@ -287,6 +265,121 @@ pub fn insert_rule(
         )
         .map_err(StoreError::from)?;
     Ok(store.conn().last_insert_rowid())
+}
+
+/// A stored rule as the Privacy view lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleRow {
+    pub id: i64,
+    pub pattern: String,
+    pub kind: RuleKind,
+    pub mode: RuleMode,
+    pub project_id: i64,
+}
+
+/// Every stored rule, ordered by id (the order `resolve_project` breaks
+/// ties in). A row whose kind or mode no longer parses is skipped like in
+/// [`list_rules`].
+pub fn list_rule_rows(store: &Store) -> Result<Vec<RuleRow>, StoreError> {
+    let mut stmt = store
+        .conn()
+        .prepare("SELECT id, pattern, kind, mode, project_id FROM rules ORDER BY id")?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, i64>(4)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (id, pattern, kind, mode, project_id) = row?;
+        match (RuleKind::parse(&kind), RuleMode::parse(&mode)) {
+            (Some(kind), Some(mode)) => out.push(RuleRow {
+                id,
+                pattern,
+                kind,
+                mode,
+                project_id,
+            }),
+            _ => tracing::warn!(rule_id = id, "skipping a rule of unknown kind or mode"),
+        }
+    }
+    Ok(out)
+}
+
+/// Deletes rule `id`; whether it existed.
+pub fn delete_rule(store: &Store, id: i64) -> Result<bool, StoreError> {
+    Ok(store
+        .conn()
+        .execute("DELETE FROM rules WHERE id = ?1", [id])?
+        > 0)
+}
+
+/// The project a new rule points at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleTarget<'a> {
+    Existing(i64),
+    /// A project to create; a name that exists (any case) is that project.
+    New(&'a str),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum AddRuleError {
+    #[error(transparent)]
+    Rule(#[from] RuleError),
+    #[error(transparent)]
+    Project(#[from] crate::projects::ProjectError),
+    #[error("no such project")]
+    UnknownProject,
+}
+
+impl From<StoreError> for AddRuleError {
+    fn from(e: StoreError) -> Self {
+        Self::Rule(RuleError::Store(e))
+    }
+}
+
+impl From<rusqlite::Error> for AddRuleError {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::from(StoreError::from(e))
+    }
+}
+
+/// Validates a rule, resolves its project (creating a new one) and stores
+/// both in one transaction: a refused rule creates no project.
+pub fn add_rule(
+    store: &Store,
+    pattern: &str,
+    kind: RuleKind,
+    mode: RuleMode,
+    target: RuleTarget<'_>,
+) -> Result<RuleRow, AddRuleError> {
+    Rule::compile(pattern, kind, mode)?;
+    let tx = store.conn().unchecked_transaction()?;
+    let project_id = match target {
+        RuleTarget::Existing(id) => {
+            if !crate::projects::all(store)?.iter().any(|p| p.id == id) {
+                return Err(AddRuleError::UnknownProject);
+            }
+            id
+        }
+        RuleTarget::New(name) => match crate::projects::create(store, name) {
+            Ok(id) | Err(crate::projects::ProjectError::Duplicate(id)) => id,
+            Err(e) => return Err(e.into()),
+        },
+    };
+    let id = insert_rule(store, pattern, kind, mode, project_id)?;
+    tx.commit()?;
+    Ok(RuleRow {
+        id,
+        pattern: pattern.to_owned(),
+        kind,
+        mode,
+        project_id,
+    })
 }
 
 /// All stored rules, compiled, ordered by id. Rules that no longer compile are
@@ -471,20 +564,6 @@ mod tests {
     }
 
     #[test]
-    fn projects_insert_and_list_by_id() {
-        let s = Store::open_in_memory().unwrap();
-        assert!(list_projects(&s).unwrap().is_empty());
-        let a = insert_project(&s, "Client A").unwrap();
-        let b = insert_project(&s, "Project B").unwrap();
-        let names: Vec<(i64, String)> = list_projects(&s)
-            .unwrap()
-            .into_iter()
-            .map(|p| (p.id, p.name))
-            .collect();
-        assert_eq!(names, vec![(a, "Client A".into()), (b, "Project B".into())]);
-    }
-
-    #[test]
     fn insert_and_list_roundtrip_and_reject_invalid() {
         let (s, p) = store_with_project();
         let a = insert_rule(&s, "demo", RuleKind::Title, RuleMode::Substring, p).unwrap();
@@ -524,5 +603,131 @@ mod tests {
             insert_rule(&s, "a", RuleKind::App, RuleMode::Substring, 999),
             Err(RuleError::Store(_))
         ));
+    }
+
+    #[test]
+    fn rule_rows_round_trip_and_delete() {
+        let (s, p) = store_with_project();
+        let a = insert_rule(
+            &s,
+            "tracker.example.com",
+            RuleKind::Url,
+            RuleMode::Substring,
+            p,
+        )
+        .unwrap();
+        let b = insert_rule(&s, "Client A *", RuleKind::Title, RuleMode::Glob, p).unwrap();
+        let c = insert_rule(&s, r"^proj-\d+$", RuleKind::App, RuleMode::Regex, p).unwrap();
+        let rows = list_rule_rows(&s).unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                RuleRow {
+                    id: a,
+                    pattern: "tracker.example.com".into(),
+                    kind: RuleKind::Url,
+                    mode: RuleMode::Substring,
+                    project_id: p
+                },
+                RuleRow {
+                    id: b,
+                    pattern: "Client A *".into(),
+                    kind: RuleKind::Title,
+                    mode: RuleMode::Glob,
+                    project_id: p
+                },
+                RuleRow {
+                    id: c,
+                    pattern: r"^proj-\d+$".into(),
+                    kind: RuleKind::App,
+                    mode: RuleMode::Regex,
+                    project_id: p
+                },
+            ]
+        );
+        assert!(delete_rule(&s, b).unwrap());
+        assert!(!delete_rule(&s, b).unwrap(), "already gone");
+        assert_eq!(
+            list_rule_rows(&s)
+                .unwrap()
+                .iter()
+                .map(|r| r.id)
+                .collect::<Vec<_>>(),
+            vec![a, c]
+        );
+        assert_eq!(list_rules(&s).unwrap().len(), 2, "the matcher list follows");
+    }
+
+    #[test]
+    fn add_rule_creates_its_project_in_one_transaction() {
+        let s = Store::open_in_memory().unwrap();
+        let count = |sql: &str| -> i64 { s.conn().query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert!(matches!(
+            add_rule(
+                &s,
+                "(",
+                RuleKind::Title,
+                RuleMode::Regex,
+                RuleTarget::New("Client A")
+            ),
+            Err(AddRuleError::Rule(RuleError::InvalidRegex(_)))
+        ));
+        assert_eq!(
+            count("SELECT count(*) FROM projects"),
+            0,
+            "no project for a refused rule"
+        );
+        let a = add_rule(
+            &s,
+            "a*",
+            RuleKind::App,
+            RuleMode::Glob,
+            RuleTarget::New("Client A"),
+        )
+        .unwrap();
+        let b = add_rule(
+            &s,
+            "b",
+            RuleKind::Url,
+            RuleMode::Substring,
+            RuleTarget::New("client a"),
+        )
+        .unwrap();
+        assert_eq!(
+            a.project_id, b.project_id,
+            "an existing name is that project"
+        );
+        let c = add_rule(
+            &s,
+            "c",
+            RuleKind::Title,
+            RuleMode::Substring,
+            RuleTarget::Existing(a.project_id),
+        )
+        .unwrap();
+        assert_eq!(list_rule_rows(&s).unwrap(), vec![a, b, c]);
+        assert!(matches!(
+            add_rule(
+                &s,
+                "d",
+                RuleKind::Title,
+                RuleMode::Substring,
+                RuleTarget::Existing(999)
+            ),
+            Err(AddRuleError::UnknownProject)
+        ));
+        assert!(matches!(
+            add_rule(
+                &s,
+                "d",
+                RuleKind::Title,
+                RuleMode::Substring,
+                RuleTarget::New(" ")
+            ),
+            Err(AddRuleError::Project(
+                crate::projects::ProjectError::Invalid("Name the project")
+            ))
+        ));
+        assert_eq!(count("SELECT count(*) FROM rules"), 3);
     }
 }

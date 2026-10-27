@@ -474,6 +474,31 @@ impl EventLog {
         Ok(n > 0)
     }
 
+    /// Hide already written browser rows (their browser app was hidden
+    /// after the fact): set `hidden` and the reason, drop title and URL; an
+    /// open one ends at `at_ms` (never before its own start). Only browser
+    /// rows are touched; returns how many changed.
+    pub fn hide_browser_rows(
+        &mut self,
+        store: &Store,
+        ids: &[i64],
+        reason: HiddenReason,
+        at_ms: Millis,
+    ) -> Result<usize, EventError> {
+        let tx = store.conn().unchecked_transaction()?;
+        let mut hidden = 0;
+        for &id in ids {
+            hidden += tx.execute(
+                "UPDATE events SET hidden = 1, hidden_reason = ?1, title = NULL, url = NULL,
+                        ended_at = coalesce(ended_at, max(?2, started_at))
+                 WHERE id = ?3 AND source = 'browser'",
+                params![reason.as_str(), at_ms, id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(hidden)
+    }
+
     /// Close every open event at `at_ms` (never before its own start).
     pub fn close_open(&mut self, store: &Store, at_ms: Millis) -> Result<usize, EventError> {
         Ok(store.conn().execute(

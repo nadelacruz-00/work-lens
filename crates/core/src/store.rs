@@ -127,6 +127,13 @@ impl Store {
     pub(crate) fn conn(&self) -> &Connection {
         &self.conn
     }
+
+    /// The raw connection, for other crates' tests that need rows no public
+    /// API writes (an earlier day's events). Never in a release build.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn test_conn(&self) -> &Connection {
+        &self.conn
+    }
 }
 
 fn configure(conn: &Connection) -> Result<(), StoreError> {
