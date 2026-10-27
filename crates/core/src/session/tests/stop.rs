@@ -482,6 +482,12 @@ async fn cancelling_stop_during_pass_2_keeps_the_previous_draft() {
     assert_eq!(h.i64("SELECT count(*) FROM eod_drafts").await, 1);
     h.advance(10 * MIN).await;
     assert_eq!(client.requests().len(), 1, "no retry after the cancel");
+    assert_eq!(
+        h.i64("SELECT count(*) FROM llm_calls WHERE kind = 'pass2' AND draft_id IS NULL")
+            .await,
+        1,
+        "the attempt that reached the model is recorded (spend)"
+    );
 }
 
 /// M5: shutdown while summarizing cancels Stop and waits for it, so the

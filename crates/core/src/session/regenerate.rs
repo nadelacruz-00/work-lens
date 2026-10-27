@@ -14,9 +14,14 @@ impl Session {
     /// failure records the attempts and keeps every row.
     ///
     /// [`Pass2Deps::cancel`] ends it at any await with
-    /// [`SummaryOutcome::Cancelled`] and nothing written (S6 cancels the
-    /// running one when the user clicks Regenerate again). Core does not
-    /// serialise concurrent regenerates beyond the idle check.
+    /// [`SummaryOutcome::Cancelled`] and no draft row (S6 cancels the
+    /// running one when the user clicks Regenerate again). When the
+    /// session is no longer idle with the same last recording by the time
+    /// pass 2 returns (Start, or a whole recording and its Stop, happened
+    /// meanwhile) the result is stale: no draft row, also
+    /// [`SummaryOutcome::Cancelled`]. Either way the pass-2 attempts that
+    /// reached the model are recorded with no draft id. Core does not
+    /// serialise concurrent regenerates beyond this.
     pub async fn regenerate(&self, deps: Pass2Deps) -> Result<SummaryOutcome, SessionError> {
         tracing::info!(day = %deps.day.day, "regenerate requested");
         self.draft_day(&deps, Some(Command::Regenerate)).await

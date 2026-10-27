@@ -686,11 +686,37 @@ pub async fn run_pass2(
     fallback_models: &[String],
 ) -> Pass2Report {
     let mut calls = Vec::new();
+    let result = run_pass2_into(
+        client,
+        clock,
+        sleeper,
+        policy,
+        input,
+        model,
+        fallback_models,
+        &mut calls,
+    )
+    .await;
+    Pass2Report { result, calls }
+}
+
+/// [`run_pass2`] with the attempt records pushed into `calls` as each one
+/// completes, so a caller that drops the future (a cancel) still holds the
+/// records of the attempts that reached the model and can store their
+/// spend.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_pass2_into(
+    client: &dyn LlmClient,
+    clock: &dyn Clock,
+    sleeper: &dyn Sleeper,
+    policy: &RetryPolicy,
+    input: &Pass2Input,
+    model: &str,
+    fallback_models: &[String],
+    calls: &mut Vec<LlmCallRecord>,
+) -> Result<Option<(EodDraft, LlmCompletion)>, LlmError> {
     if input.has_nothing() {
-        return Pass2Report {
-            result: Ok(None),
-            calls,
-        };
+        return Ok(None);
     }
     let env = Retrying {
         client,
@@ -704,11 +730,10 @@ pub async fn run_pass2(
     };
     let request = build_request(input, model, fallback_models);
     let accept = |done: &LlmCompletion| parse_draft(&done.content, input);
-    let result = complete_with_retries(&env, request, call, accept, &mut calls)
+    complete_with_retries(&env, request, call, accept, calls)
         .await
         .map(Some)
-        .map_err(BatchFailure::into_error);
-    Pass2Report { result, calls }
+        .map_err(BatchFailure::into_error)
 }
 
 #[cfg(test)]

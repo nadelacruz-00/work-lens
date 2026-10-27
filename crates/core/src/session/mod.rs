@@ -79,8 +79,10 @@
 //! Day [`Pass2Deps::sessions`]), pass 2 runs without the lock, and a new
 //! draft row is inserted; the older rows stay until one is finalized. It
 //! does not change the phase. Its [`CancelToken`] ends it at any await
-//! with nothing written; S6 holds the token so a second Regenerate cancels
-//! the first.
+//! with no draft row (the pass-2 attempts made are still recorded); S6
+//! holds the token so a second Regenerate cancels the first. A result that
+//! arrives after a recording started (or ran and stopped) is stale and
+//! dropped the same way, so it can never become the day's latest draft.
 //!
 //! # Spilled frames
 //!
@@ -288,7 +290,10 @@ impl From<rusqlite::Error> for SessionError {
 pub enum SummaryOutcome {
     /// Cancelled through [`Pass2Deps::cancel`] (or by [`Session::shutdown`]):
     /// the uploads still running were failed and spilled, pass 2 did not
-    /// run (or its result was dropped), the draft is untouched.
+    /// run (or its result was dropped), the draft is untouched; the pass-2
+    /// attempts that reached the model are recorded with no draft id. A
+    /// Regenerate whose result went stale (a recording started after it
+    /// was checked) also ends here, with no draft row.
     Cancelled,
     /// Pass 2 wrote a new draft for the day.
     Drafted(StoredDraft),

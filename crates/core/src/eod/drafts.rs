@@ -173,15 +173,21 @@ fn override_key(day: NaiveDate) -> String {
     format!("yesterday_ref_override/{}", day_text(day))
 }
 
-/// The Yesterday's Ref override stored for `day`, if any.
+/// The Yesterday's Ref override stored for `day`, if any (a blank stored
+/// value reads as none).
 pub fn yesterday_override(store: &Store, day: NaiveDate) -> Result<Option<String>, StoreError> {
-    crate::settings::get_text(store, &override_key(day))
+    Ok(crate::settings::get_text(store, &override_key(day))?.filter(|t| !is_blank(t)))
+}
+
+/// Blank (whitespace-only) override text means "no override".
+fn is_blank(text: &str) -> bool {
+    text.trim().is_empty()
 }
 
 /// Stores `text` as `day`'s Yesterday's Ref override (spec: "edit stored as
 /// override for that day"). Blank (whitespace-only) text clears it.
 pub fn set_yesterday_override(store: &Store, day: NaiveDate, text: &str) -> Result<(), StoreError> {
-    if text.trim().is_empty() {
+    if is_blank(text) {
         clear_yesterday_override(store, day)?;
         return Ok(());
     }
@@ -200,8 +206,21 @@ pub fn effective_yesterday_ref(
     store: &Store,
     day: NaiveDate,
 ) -> Result<Option<(String, RefSource)>, StoreError> {
-    if let Some(text) = yesterday_override(store, day)? {
-        return Ok(Some((text, RefSource::Override)));
+    let stored = yesterday_override(store, day)?;
+    resolve_yesterday_ref(store, day, stored.as_deref())
+}
+
+/// The one Yesterday's Ref rule: `override_text` when given and not blank,
+/// else [`reference_text`] of [`yesterday_ref`]`(day)`. Pass 2 calls it
+/// with the override the caller read for the day (`Pass2Deps`);
+/// [`effective_yesterday_ref`] with the stored one.
+pub fn resolve_yesterday_ref(
+    store: &Store,
+    day: NaiveDate,
+    override_text: Option<&str>,
+) -> Result<Option<(String, RefSource)>, StoreError> {
+    if let Some(text) = override_text.filter(|t| !is_blank(t)) {
+        return Ok(Some((text.to_string(), RefSource::Override)));
     }
     Ok(yesterday_ref(store, day)?.map(|d| {
         (
@@ -572,6 +591,29 @@ mod tests {
         );
         set_yesterday_override(&s, today, "").unwrap();
         assert_eq!(yesterday_override(&s, today).unwrap(), None);
+
+        // One rule for both readers: a blank override is unset.
+        let fri = add(&s, "2026-10-23", "fri", 1);
+        finalize(&s, fri, 7).unwrap();
+        let finalized = Some((
+            reference_text(&draft("fri")),
+            RefSource::Finalized {
+                draft_id: fri,
+                finalized_at_ms: 7,
+            },
+        ));
+        crate::settings::set_text(&s, "yesterday_ref_override/2026-10-26", "  ").unwrap();
+        assert_eq!(yesterday_override(&s, today).unwrap(), None);
+        assert_eq!(effective_yesterday_ref(&s, today).unwrap(), finalized);
+        assert_eq!(
+            resolve_yesterday_ref(&s, today, Some(" \n ")).unwrap(),
+            finalized
+        );
+        assert_eq!(resolve_yesterday_ref(&s, today, None).unwrap(), finalized);
+        assert_eq!(
+            resolve_yesterday_ref(&s, today, Some("Done: given")).unwrap(),
+            Some(("Done: given".to_string(), RefSource::Override))
+        );
     }
 
     #[test]
