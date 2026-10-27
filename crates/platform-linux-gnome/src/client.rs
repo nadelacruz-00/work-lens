@@ -15,8 +15,9 @@
 //!                bound --connection drop | NameOwnerChanged--> unpaired
 //!   invalid: a second caller binding while bound gets AccessDenied;
 //!            only a newer valid Pair replaces the binding.
-//!   (the app re-pairs by itself after a drop; 3 failed attempts raise the
-//!   "pairing failed" notice)
+//!   (the app re-pairs by itself after a drop; a failed Pair leaves the link
+//!   not-paired, which raises the "pairing failed" notice, and a relink is
+//!   retried at most once per relink interval when a capture needs it)
 //! ```
 
 use std::collections::VecDeque;

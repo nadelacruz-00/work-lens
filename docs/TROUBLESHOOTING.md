@@ -2,9 +2,7 @@
 
 Each entry below is headed by the exact words WorkLens shows (placeholders such as `{need}` stand for the value filled in at run time). A test (`apps/desktop/src/troubleshooting.test.ts`) fails if a notice in `apps/desktop/src/copy.ts` has no heading here, so search this page for the text you saw.
 
-Every entry says what probably happened, what WorkLens already did on its own, what you can do, and which line of `worklens doctor` confirms it. Run `worklens doctor` first when in doubt: it prints one line per check (`extension`, `pair-file`, `keystore`, `browser-host`, `ipc-socket`, `database`), each marked ok, warn or fail, and exits non-zero only if a check fails. It only reads: it never pairs, never connects to the socket and does not change anything, so a passing `pair-file` means the file looks right, not that the extension accepted it. `worklens doctor --offline` reports a missing extension, keystore or helper as a warning instead of a failure (useful on a build machine with no desktop session). Where no line applies, the entry says so.
-
-The diagnostics bundle (logs, redacted settings, versions and the doctor output) is the thing to attach when reporting a problem.
+Every entry says what probably happened, what WorkLens already did on its own, what you can do, and which line of `worklens doctor` confirms it. Run `worklens doctor` first when in doubt: it prints one line per check (`extension`, `pair-file`, `keystore`, `browser-host`, `ipc-socket`, `database`), each marked ok, warn or fail, and exits non-zero only if a check fails. It only reads: it never pairs, never connects to the socket and changes nothing, so a passing `pair-file` means the file looks right, not that the extension accepted it. With `--offline` the keystore check is skipped and reported as ok, the `browser-host` check is a warning either way when no browser is found, and only the extension (and the session bus it needs) turn from fail to warn. To collect something to attach to a bug report, run `worklens doctor --bundle <file.zip>`: it writes a zip with the recent logs, redacted settings, versions and the doctor output. Where no line applies, the entry says so.
 
 Logs are JSON, one file a day, in `~/.local/share/worklens/logs/worklens-YYYY-MM-DD.json` (the last 7 days are kept). They hold ids, error codes and counters, never frame contents, tokens, API keys, URL query strings or the titles of hidden windows.
 
@@ -12,9 +10,9 @@ Logs are JSON, one file a day, in `~/.local/share/worklens/logs/worklens-YYYY-MM
 
 ### Pick a window on screen…
 
-Cause: you asked WorkLens to choose a window and the system picker is open. This is a hand-off, not a fault.
-Already done: capture waits for your choice.
-You can: pick a window, or close the picker to cancel.
+Cause: you chose to hide an app by picking its window, and the system's window picker is open. This is a hand-off, not a fault.
+Already done: the notice stays up while the picker runs. Capture does not wait for it.
+You can: click the window of the app to hide; from then on it is hidden for today and the current recording. Escape, or letting the picker time out, cancels and hides nothing.
 Doctor: no line.
 
 ### Keystore locked; capture paused
@@ -26,9 +24,9 @@ Doctor: `keystore`.
 
 ### Disk full; capture paused
 
-Cause: the disk holding `~/.local/share/worklens` has no room left.
-Already done: capture stopped; up to 1,000 events stay in memory and a write is retried every 60 seconds.
-You can: free space, then press Retry. Nothing recorded so far is lost while WorkLens keeps running.
+Cause: a write failed because the disk holding the WorkLens database ran out of room.
+Already done: capture is paused. While the notice is up WorkLens checks the free space every 30 seconds, and when about 200 MiB is free again it clears the notice and resumes capture by itself.
+You can: free some space, then press Retry to check right away.
 Doctor: no line; check free space with `df -h ~`.
 
 ### Extension not running
@@ -40,10 +38,10 @@ Doctor: `extension`.
 
 ### Pairing failed; reinstall extension
 
-Cause: the extension and the app could not agree on the pairing token three times in a row, usually because the pair file is missing or unreadable, or the extension is an old copy.
-Already done: the pair file was rewritten if it was missing and `Pair` was sent again.
+Cause: the extension did not accept the pairing token, or the pair file could not be prepared (for example its folder is not writable). A single failed attempt raises this notice.
+Already done: the app keeps the pair file in place (a missing, malformed or symlinked file is replaced with a fresh private one) and sends `Pair` again, at most once per relink interval, whenever a capture or a window pick needs the link. If the extension denies a call mid-session, the app checks who owns the extension's bus name and pairs once more before giving up.
 You can: press Re-pair; if it persists, reinstall the extension zip from Settings and log out and back in.
-Doctor: `pair-file`, then `extension`.
+Doctor: `pair-file` (shows whether the file looks right), then `extension`.
 
 ### Update the WorkLens extension (need interface {need})
 
@@ -122,8 +120,8 @@ Doctor: no line.
 
 ### Capture cap reached
 
-Cause: the event or session hit its limit on stored frames.
-Already done: no more frames for that event or session; events keep being recorded.
+Cause: the session reached its limit on stored frames. (Per-event limits only show up in diagnostics, not as a notice.)
+Already done: no more frames are kept for the session; events keep being recorded.
 You can: nothing needed; stop and summarise as usual.
 Doctor: no line.
 
