@@ -1,0 +1,13 @@
+{
+  "manifest_version": 3,
+  "name": "WorkLens",
+  "version": "0.1.0",
+  "description": "Tells the WorkLens app which tab is focused in your work browser profile.",
+  "permissions": ["tabs", "nativeMessaging", "storage"],
+  "background": { "scripts": ["background.js"] },
+  "options_ui": { "page": "options.html", "open_in_tab": true },
+  "incognito": "not_allowed",
+  "browser_specific_settings": {
+    "gecko": { "id": "worklens@nadelacruz-00.github.io", "strict_min_version": "128.0" }
+  }
+}

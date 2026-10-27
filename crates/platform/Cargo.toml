@@ -12,8 +12,15 @@ futures-core.workspace = true
 getrandom = "0.4"
 thiserror.workspace = true
 
+# The app-side IPC listener (unix sockets) exists only on Unix.
+[target.'cfg(unix)'.dependencies]
+serde_json.workspace = true
+tracing.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+
 [dev-dependencies]
-tokio = { version = "1.54.1", features = ["macros", "rt"] }
+tokio = { version = "1.54.1", features = ["macros", "rt", "time", "io-util", "net"] }
+tempfile.workspace = true
 worklens-core = { workspace = true, features = ["test-util"] }
 
 [features]

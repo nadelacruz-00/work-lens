@@ -14,7 +14,7 @@ use super::*;
 use crate::capture::CaptureError;
 use crate::capture::frames::OutgoingBatch;
 use crate::capture::policy::{CaptureTarget, CapturedImage, InlineBlocking};
-use crate::events::browser::BrowserKind;
+use crate::events::browser::{BrowserEvent, BrowserKind};
 use crate::llm::fake::FakeLlmClient;
 use crate::llm::timeline::TimelineEntry;
 use crate::llm::types::{LlmCompletion, LlmUsage};
@@ -24,6 +24,7 @@ use crate::time::{FakeClock, FakeTimer};
 
 mod e2e;
 mod lifecycle;
+mod pairing;
 mod recovery;
 mod spills;
 mod state_machine;
@@ -303,6 +304,7 @@ fn no_focus(ts: Millis) -> ShellFocus {
 fn browser_ev(kind: BrowserKind, title: &str, ts: Millis) -> BrowserEvent {
     BrowserEvent {
         profile: "Work".into(),
+        browser: Some("firefox".into()),
         token_ok: true,
         kind,
         url: Some("https://example.test/doc?secret=1".into()),

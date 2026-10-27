@@ -29,7 +29,9 @@
 //! # Inputs
 //!
 //! Core never imports the platform crate. The caller (S6) adapts platform
-//! types into [`ShellFocus`], [`SessionSignal`], [`BrowserEvent`] and the
+//! types into [`ShellFocus`], [`SessionSignal`],
+//! [`ExtensionMessage`] (browser-extension messages, checked against the
+//! pairing allow-list by [`Session::on_extension`]) and the
 //! helper-connected flag, and supplies the [`Capturer`], the
 //! [`BatchSender`], the [`FrameKeySource`], a [`Sleeper`] and a [`Clock`].
 //! Focus and browser events that arrive while not recording are not
@@ -107,6 +109,18 @@
 //!   return; Retry and Discard map to `retry_spilled(FailedAndPermanent)`
 //!   and [`Session::discard_spilled`]; the header count is
 //!   [`Session::spilled_count`].
+//! * **Browser extension:** for each focus/blur message from the IPC
+//!   listener build a [`ExtensionMessage`] (the connection's
+//!   `hostHello.browser`, profile, [`crate::pairing::PairingToken::parse`]d
+//!   token, kind, url, title, ts) and call [`Session::on_extension`]; a
+//!   `PairingRequest` outcome means: refresh "Profiles asking to pair". The
+//!   Privacy view uses [`Session::pending_profiles`],
+//!   [`Session::ignored_profiles`], [`Session::approved_profiles`],
+//!   [`Session::approve_profile`] (its `UnsupportedBrowser` error is shown
+//!   to the user), [`Session::ignore_profile`], [`Session::revoke_profile`]
+//!   and [`Session::rename_profile`]. Rename drops the token (S12): the copy
+//!   should say to rename the profile in the extension, after which it asks
+//!   to pair again. See `crate::pairing`.
 //! * **Hide Windows:** [`Session::hide_app`] (with the local day) and
 //!   [`Session::unhide_app`]. Hiding is forward-only for what is already
 //!   summarised (pass-1 tasks are not rewritten): the picker copy says so.
@@ -128,12 +142,13 @@ use crate::capture::policy::{
     PauseReason, TokioBlocking,
 };
 use crate::eod::drafts::StoredDraft;
-use crate::events::browser::{BrowserEvent, BrowserOutcome};
+use crate::events::browser::BrowserOutcome;
 use crate::events::gate::Gate;
 use crate::events::{EventError, EventLog, SessionSignal, ShellFocus};
 use crate::llm::client::LlmClient;
 use crate::llm::error::LlmError;
 use crate::llm::{RetryPolicy, Sleeper};
+use crate::pairing::{self, Admission, BrowserProfile, ExtensionMessage, PairingError};
 use crate::store::{Store, StoreError};
 use crate::time::{Clock, DayRange, Millis};
 
@@ -228,6 +243,8 @@ pub enum SessionError {
     Event(#[from] EventError),
     #[error(transparent)]
     Store(#[from] StoreError),
+    #[error(transparent)]
+    Pairing(#[from] PairingError),
 }
 
 impl From<rusqlite::Error> for SessionError {
@@ -611,11 +628,103 @@ impl Session {
         st.route_focus(&self.shared, focus)
     }
 
-    /// A browser-extension event. `None` while not recording (an unpaired
-    /// profile's request is still reported).
-    pub async fn on_browser(
+    /// A focus or blur message from a browser extension, as S6 gets it
+    /// from the IPC listener (see `crate::pairing`). The token is looked up
+    /// in the allow-list under the lock (an unknown one is recorded as
+    /// asking to pair, whatever the phase):
+    /// * approved → the event is ingested (`EventLog::on_browser`) and
+    ///   reaches the gate when fresh; `None` while not recording (a blur
+    ///   still ends the profile's open row);
+    /// * pending → `Some(BrowserOutcome::PairingRequest)`: refresh the
+    ///   "Profiles asking to pair" list; nothing stored;
+    /// * ignored or revoked → `None`; nothing stored;
+    /// * approved but reported from another (or an unknown) browser family
+    ///   than its bound one → `Some(BrowserOutcome::WrongBrowser)`, in any
+    ///   phase: nothing stored, the gate never sees it (warned once).
+    pub async fn on_extension(
         &self,
-        event: BrowserEvent,
+        msg: ExtensionMessage,
+    ) -> Result<Option<BrowserOutcome>, SessionError> {
+        let mut st = self.shared.lock().await;
+        let now = st.now();
+        match pairing::admit(&st.storage.store, &msg, now)? {
+            Admission::Event { event, .. } => st.route_browser(&self.shared, &event),
+            Admission::Refused { .. } => Ok(None),
+            Admission::WrongBrowser { profile } => {
+                Ok(Some(BrowserOutcome::WrongBrowser { profile }))
+            }
+        }
+    }
+
+    /// Profiles asking to pair, oldest first (Privacy & Browser Rules).
+    pub async fn pending_profiles(&self) -> Result<Vec<BrowserProfile>, SessionError> {
+        let st = self.shared.lock().await;
+        Ok(pairing::pending(&st.storage.store)?)
+    }
+
+    /// Ignored requests, oldest first (approve one to un-ignore it).
+    pub async fn ignored_profiles(&self) -> Result<Vec<BrowserProfile>, SessionError> {
+        let st = self.shared.lock().await;
+        Ok(pairing::ignored(&st.storage.store)?)
+    }
+
+    /// Approved profiles, oldest first.
+    pub async fn approved_profiles(&self) -> Result<Vec<BrowserProfile>, SessionError> {
+        let st = self.shared.lock().await;
+        Ok(pairing::approved(&st.storage.store)?)
+    }
+
+    /// Approve a profile asking to pair: its later events are stored and
+    /// count as work for the gate. False when unknown, approved or revoked.
+    /// `PairingError::UnsupportedBrowser` when its browser is not supported.
+    /// When an approved profile of the same browser has the same name (the
+    /// extension's Reset pairing gives the profile a new token), approving
+    /// supersedes it like a revoke: the old profile is revoked, its open
+    /// browser row ends now and the gate forgets its events.
+    pub async fn approve_profile(&self, id: i64) -> Result<bool, SessionError> {
+        let mut st = self.shared.lock().await;
+        let now = st.now();
+        match pairing::superseded_by(&st.storage.store, id)? {
+            Some(old) => st.drop_profile(old, |store| pairing::approve(store, id, now)),
+            None => Ok(pairing::approve(&st.storage.store, id, now)?),
+        }
+    }
+
+    /// Ignore a profile asking to pair: it leaves the list; its events stay
+    /// dropped. False unless pending.
+    pub async fn ignore_profile(&self, id: i64) -> Result<bool, SessionError> {
+        let st = self.shared.lock().await;
+        Ok(pairing::ignore(&st.storage.store, id, st.now())?)
+    }
+
+    /// Revoke a profile for good: its later events are dropped (the
+    /// extension needs a new token to pair again). Its open browser row ends
+    /// now and the gate forgets its events; rows already stored stay. False
+    /// when unknown or already revoked.
+    pub async fn revoke_profile(&self, id: i64) -> Result<bool, SessionError> {
+        let mut st = self.shared.lock().await;
+        let now = st.now();
+        st.drop_profile(id, |store| pairing::revoke(store, id, now))
+    }
+
+    /// Rename (ruling S12): the profile's token is dropped (its row
+    /// deleted), so its next message asks to pair again under the name the
+    /// extension then sends and must be approved again. Its open browser
+    /// row ends now and the gate forgets its events. False when unknown or
+    /// revoked.
+    pub async fn rename_profile(&self, id: i64) -> Result<bool, SessionError> {
+        let mut st = self.shared.lock().await;
+        st.drop_profile(id, |store| pairing::rename(store, id))
+    }
+
+    /// A browser-extension event whose token the caller already checked.
+    /// `None` while not recording (an unpaired profile's request is still
+    /// reported). Test-only: S6 calls [`Self::on_extension`], which checks
+    /// the token against the allow-list.
+    #[cfg(test)]
+    pub(crate) async fn on_browser(
+        &self,
+        event: crate::events::browser::BrowserEvent,
     ) -> Result<Option<BrowserOutcome>, SessionError> {
         let mut st = self.shared.lock().await;
         st.route_browser(&self.shared, &event)
@@ -631,7 +740,16 @@ impl Session {
         st.route_signal(&self.shared, signal, ts_ms)
     }
 
-    /// Whether any browser native host is connected on the IPC socket.
+    /// Whether any browser native host is connected on the IPC socket. S6
+    /// drives it from the listener's connection events: true while at least
+    /// one connection that said `hostHello` is live (`IpcEvent::Connected`
+    /// adds one, `IpcEvent::Disconnected` removes one). When it turns true
+    /// while recording, a browser window denied as `helper_offline` is
+    /// checked again, dated now; the connecting host makes the extension
+    /// re-report its current tab (resync), so S6 calls nothing extra. On
+    /// Start and Resume (the focus is replayed, dated now) S6 calls
+    /// `IpcListener::request_resync()` so already connected hosts re-report
+    /// within the gate's wait.
     pub async fn set_helper_connected(&self, connected: bool) -> Result<(), SessionError> {
         let mut st = self.shared.lock().await;
         st.set_helper_connected(&self.shared, connected)
@@ -748,6 +866,26 @@ fn new_frames(session_id: i64, deps: &SessionDeps) -> FrameStore {
 impl SessionState {
     fn now(&self) -> Millis {
         self.deps.clock.now_ms()
+    }
+
+    /// Revoke or rename profile `id` with `change`; when it changed, end the
+    /// profile's open browser rows now and drop its events from the gate.
+    fn drop_profile(
+        &mut self,
+        id: i64,
+        change: impl FnOnce(&Store) -> Result<bool, PairingError>,
+    ) -> Result<bool, SessionError> {
+        let Some(p) = pairing::profile(&self.storage.store, id)? else {
+            return Ok(false);
+        };
+        if !change(&self.storage.store)? {
+            return Ok(false);
+        }
+        let now = self.now();
+        self.log
+            .close_open_browser_profile(&self.storage.store, &p.browser, &p.name, now)?;
+        self.gate.forget_profile(&p.browser, &p.name);
+        Ok(true)
     }
 
     fn new_token(&mut self) -> u64 {

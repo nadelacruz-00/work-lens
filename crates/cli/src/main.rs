@@ -1,5 +1,7 @@
 use clap::Parser;
 
+#[cfg(unix)]
+mod browser_host;
 mod day;
 mod eod;
 mod import_v1;
@@ -31,6 +33,12 @@ enum Command {
     Day(day::Day),
     /// Write a deterministic synthetic fixture day (seeded; no real data).
     SynthFixture(synth_fixture::SynthFixture),
+    /// Native-messaging host started by the browser extension (Unix only).
+    #[cfg(unix)]
+    BrowserHost(browser_host::BrowserHost),
+    /// Install, check or remove the browser native-messaging host (Unix only).
+    #[cfg(unix)]
+    BrowserHelper(browser_host::install::BrowserHelper),
     /// Manual live checks of a platform backend (GNOME, Linux only).
     #[cfg(target_os = "linux")]
     Probe(probe::Probe),
@@ -67,6 +75,20 @@ fn main() {
         }
         Some(Command::SynthFixture(args)) => {
             if let Err(f) = synth_fixture::run(args) {
+                eprintln!("worklens: {}", f.message);
+                std::process::exit(f.code);
+            }
+        }
+        #[cfg(unix)]
+        Some(Command::BrowserHost(args)) => {
+            if let Err(f) = browser_host::run(args) {
+                eprintln!("worklens: {}", f.message);
+                std::process::exit(f.code);
+            }
+        }
+        #[cfg(unix)]
+        Some(Command::BrowserHelper(args)) => {
+            if let Err(f) = browser_host::install::run(args) {
                 eprintln!("worklens: {}", f.message);
                 std::process::exit(f.code);
             }

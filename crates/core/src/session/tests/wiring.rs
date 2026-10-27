@@ -663,7 +663,8 @@ async fn a_blur_while_not_recording_is_written_to_the_log() {
         .with_store(|s| {
             s.conn()
                 .execute(
-                    "INSERT INTO events(source, profile, title, started_at) VALUES ('browser', 'Work', 'Docs', ?1)",
+                    "INSERT INTO events(source, profile, browser, title, started_at)
+                     VALUES ('browser', 'Work', 'firefox', 'Docs', ?1)",
                     [T0 - MIN],
                 )
                 .unwrap()

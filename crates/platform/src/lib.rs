@@ -4,6 +4,8 @@
 //! app shows "Degraded" and disables capture when a capability is missing,
 //! instead of failing silently.
 
+#[cfg(unix)]
+pub mod ipc;
 pub mod keystore;
 pub mod null;
 pub mod types;

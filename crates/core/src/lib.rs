@@ -4,6 +4,7 @@ use std::future::Future;
 use std::pin::Pin;
 
 pub mod anonymise;
+pub mod browser_protocol;
 pub mod capture;
 pub mod eod;
 pub mod events;
@@ -12,6 +13,7 @@ pub mod format;
 pub mod import_v1;
 pub mod leak;
 pub mod llm;
+pub mod pairing;
 pub mod rules;
 pub mod secret;
 #[cfg(feature = "tokio")]

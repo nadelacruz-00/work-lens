@@ -34,6 +34,14 @@ pub enum BrowserKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrowserEvent {
     pub profile: String,
+    /// The browser the profile is bound to (rulings S2, S9): `pairing::admit`
+    /// passes an approved event on only when the host's `hostHello.browser`
+    /// is of the bound browser's family, and sets this to the bound
+    /// browser. The gate lets the event authorise only a window of the same
+    /// [`BrowserFamily`](crate::rules::browser_title::BrowserFamily).
+    /// Required for an approved event (`EventLog::on_browser` rejects
+    /// `None`); `None` authorises nothing.
+    pub browser: Option<String>,
     /// The caller checked the event's token against the approved allow-list.
     pub token_ok: bool,
     pub kind: BrowserKind,
@@ -66,6 +74,10 @@ pub enum BrowserOutcome {
     Blur { closed: Option<i64>, for_gate: bool },
     /// Unknown token: nothing stored; the UI lists the profile as asking to pair.
     PairingRequest { profile: String },
+    /// An approved profile's message reported from another (or an unknown)
+    /// browser family than the one it paired from: dropped, nothing stored
+    /// or gated (`Session::on_extension`; for S6 diagnostics).
+    WrongBrowser { profile: String },
 }
 
 impl BrowserOutcome {
@@ -73,7 +85,9 @@ impl BrowserOutcome {
     pub fn for_gate(&self) -> bool {
         match self {
             Self::Stored { for_gate, .. } | Self::Blur { for_gate, .. } => *for_gate,
-            Self::Duplicate { .. } | Self::PairingRequest { .. } => false,
+            Self::Duplicate { .. } | Self::PairingRequest { .. } | Self::WrongBrowser { .. } => {
+                false
+            }
         }
     }
 }
@@ -117,9 +131,16 @@ impl EventLog {
     /// * Unapproved token → [`BrowserOutcome::PairingRequest`]; nothing stored.
     /// * Approved focus → a `source = 'browser'` row from `ts_ms`, open until
     ///   the profile's next focus or blur; the profile's previous open row ends
-    ///   at `ts_ms`. Re-delivery of the same (profile, title, url, ts) is
-    ///   [`BrowserOutcome::Duplicate`].
+    ///   at `ts_ms`. Re-delivery of the same (browser, profile, title, url,
+    ///   ts) is [`BrowserOutcome::Duplicate`].
     /// * Approved blur → not stored; ends the profile's open row.
+    /// * Approved event without a browser → [`EventError::Validation`];
+    ///   nothing stored (`pairing::admit` always sets the bound browser).
+    ///
+    /// A profile is its (browser, name) pair (ruling S10): `events.browser`
+    /// holds the event's (trimmed) browser, and every row bound below is per
+    /// pair, so same-named profiles of two browsers never end each other's
+    /// rows.
     ///
     /// Only an in-order event bounds rows. An event is out of order when it is
     /// future-dated (more than [`MAX_FUTURE_MS`] past the clock) or when one of
@@ -146,15 +167,27 @@ impl EventLog {
                 profile: profile.to_owned(),
             });
         }
+        // Rows are keyed by (browser, profile) (ruling S10); an approved
+        // event always names its bound browser.
+        let Some(browser) = ev
+            .browser
+            .as_deref()
+            .map(str::trim)
+            .filter(|b| !b.is_empty())
+        else {
+            return Err(EventError::Validation(
+                "approved browser event without a browser",
+            ));
+        };
         let now = self.clock.now_ms();
         let future = ev.is_future(now);
         let for_gate = !ev.is_stale(now) && !future;
         // The latest edge (start, or end once closed) of the profile's span rows.
         let latest_edge: Option<Millis> = store.conn().query_row(
             "SELECT max(coalesce(ended_at, started_at)) FROM events
-             WHERE source = 'browser' AND profile = ?1
+             WHERE source = 'browser' AND profile = ?1 AND browser IS ?2
                AND (ended_at IS NULL OR ended_at > started_at)",
-            params![profile],
+            params![profile, browser],
             |r| r.get(0),
         )?;
         let in_order = !future && latest_edge.is_none_or(|edge| ev.ts_ms >= edge);
@@ -162,9 +195,10 @@ impl EventLog {
             .conn()
             .query_row(
                 "SELECT id, started_at FROM events
-                 WHERE source = 'browser' AND profile = ?1 AND ended_at IS NULL
+                 WHERE source = 'browser' AND profile = ?1 AND browser IS ?2
+                   AND ended_at IS NULL
                  ORDER BY started_at DESC, id DESC LIMIT 1",
-                params![profile],
+                params![profile, browser],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
@@ -191,10 +225,10 @@ impl EventLog {
                     .conn()
                     .query_row(
                         "SELECT id FROM events
-                         WHERE source = 'browser' AND profile = ?1 AND title IS ?2
-                           AND url IS ?3 AND started_at = ?4
+                         WHERE source = 'browser' AND profile = ?1 AND browser IS ?2
+                           AND title IS ?3 AND url IS ?4 AND started_at = ?5
                          ORDER BY id LIMIT 1",
-                        params![profile, title, url, ev.ts_ms],
+                        params![profile, browser, title, url, ev.ts_ms],
                         |r| r.get(0),
                     )
                     .optional()?;
@@ -211,9 +245,9 @@ impl EventLog {
                 // Out of order: a point row.
                 let ended_at = (!in_order).then_some(ev.ts_ms);
                 tx.execute(
-                    "INSERT INTO events (source, profile, url, title, started_at, ended_at, session_id)
-                     VALUES ('browser', ?1, ?2, ?3, ?4, ?5, ?6)",
-                    params![profile, url, title, ev.ts_ms, ended_at, self.session_id],
+                    "INSERT INTO events (source, profile, browser, url, title, started_at, ended_at, session_id)
+                     VALUES ('browser', ?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![profile, browser, url, title, ev.ts_ms, ended_at, self.session_id],
                 )?;
                 let event_id = tx.last_insert_rowid();
                 tx.commit()?;
@@ -241,6 +275,7 @@ mod tests {
     fn ev(profile: &str, kind: BrowserKind, title: &str, url: &str, ts: Millis) -> BrowserEvent {
         BrowserEvent {
             profile: profile.into(),
+            browser: Some("firefox".into()),
             token_ok: true,
             kind,
             url: Some(url.into()),
@@ -256,6 +291,7 @@ mod tests {
     fn blur(profile: &str, ts: Millis) -> BrowserEvent {
         BrowserEvent {
             profile: profile.into(),
+            browser: Some("firefox".into()),
             token_ok: true,
             kind: BrowserKind::Blur,
             url: None,
@@ -644,6 +680,106 @@ mod tests {
         log.on_browser(&store, &focus("Other", "O", "", NOW + 500))
             .unwrap();
         assert_eq!(open_rows(&store), 1);
+    }
+
+    // ---- ruling S10: browser rows are keyed by (browser, profile) ----
+
+    fn from(browser: Option<&str>, ev: BrowserEvent) -> BrowserEvent {
+        BrowserEvent {
+            browser: browser.map(Into::into),
+            ..ev
+        }
+    }
+
+    fn browser_of(store: &Store, id: i64) -> Option<String> {
+        store
+            .conn()
+            .query_row("SELECT browser FROM events WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn stored_rows_carry_their_browser() {
+        let (store, mut log, _) = setup();
+        let ff = stored_id(
+            &log.on_browser(&store, &focus("Work", "A", "", NOW))
+                .unwrap(),
+        );
+        assert_eq!(browser_of(&store, ff).as_deref(), Some("firefox"));
+    }
+
+    #[test]
+    fn an_approved_event_without_a_browser_is_rejected_and_not_stored() {
+        let (store, mut log, _) = setup();
+        for browser in [None, Some(""), Some("  ")] {
+            for kind in [BrowserKind::Focus, BrowserKind::Blur] {
+                let e = from(browser, ev("Work", kind, "A", "", NOW));
+                assert!(
+                    matches!(log.on_browser(&store, &e), Err(EventError::Validation(_))),
+                    "{browser:?} {kind:?}"
+                );
+            }
+        }
+        assert_eq!(count(&store, "SELECT count(*) FROM events"), 0);
+        // A pending (unapproved) one is still just a pairing request.
+        let mut e = from(None, focus("Work", "A", "", NOW));
+        e.token_ok = false;
+        assert!(matches!(
+            log.on_browser(&store, &e).unwrap(),
+            BrowserOutcome::PairingRequest { .. }
+        ));
+    }
+
+    #[test]
+    fn same_named_profiles_of_two_browsers_have_their_own_open_rows() {
+        let (store, mut log, clock) = setup();
+        clock.set_ms(NOW + 5_000);
+        let chrome = |e| from(Some("google-chrome"), e);
+        let c = stored_id(
+            &log.on_browser(&store, &chrome(focus("Work", "Mail", "", NOW)))
+                .unwrap(),
+        );
+        // Firefox's "Work" row opens without ending Chrome's.
+        let f = stored_id(
+            &log.on_browser(&store, &focus("Work", "Docs", "", NOW + 10))
+                .unwrap(),
+        );
+        assert_eq!(row(&store, c).5, None);
+        // Firefox's blur ends only Firefox's row.
+        let o = log.on_browser(&store, &blur("Work", NOW + 1_000)).unwrap();
+        assert_eq!(
+            o,
+            BrowserOutcome::Blur {
+                closed: Some(f),
+                for_gate: true
+            }
+        );
+        assert_eq!(row(&store, c).5, None);
+        // Chrome's later focus is in order for Chrome (Firefox's rows do not
+        // count) and ends Chrome's row.
+        let c2 = stored_id(
+            &log.on_browser(&store, &chrome(focus("Work", "Mail 2", "", NOW + 500)))
+                .unwrap(),
+        );
+        assert_eq!(row(&store, c).5, Some(NOW + 500));
+        assert_eq!(row(&store, c2).5, None, "an open row, not a point row");
+    }
+
+    #[test]
+    fn the_same_event_from_another_browser_is_not_a_duplicate() {
+        let (store, mut log, _) = setup();
+        let e = focus("Work", "Gmail", "https://mail.example/", NOW);
+        log.on_browser(&store, &e).unwrap();
+        let o = log
+            .on_browser(&store, &from(Some("chromium"), e.clone()))
+            .unwrap();
+        assert!(matches!(o, BrowserOutcome::Stored { .. }), "{o:?}");
+        assert!(matches!(
+            log.on_browser(&store, &e).unwrap(),
+            BrowserOutcome::Duplicate { .. }
+        ));
     }
 
     #[test]
