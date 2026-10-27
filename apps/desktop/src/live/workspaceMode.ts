@@ -1,0 +1,42 @@
+import { useEffect, useState } from "react";
+import { subscribe } from "../ipc/bridge";
+import { getDayOverview } from "../ipc/commands";
+import type { DayOverview, SessionView } from "../ipc/types";
+
+export type WorkspaceMode = "recording" | "reviewing";
+
+/** Reviewing once a session has ended (idle) and today has a draft; otherwise recording. */
+export function workspaceMode(view: SessionView, hasDraft: boolean): WorkspaceMode {
+  return view.phase === "idle" && hasDraft ? "reviewing" : "recording";
+}
+
+/**
+ * Today's draft flag and yesterday's line; fetched on mount, on every session
+ * change (`rev`) and on every `summary` event. A failed fetch keeps the last value.
+ */
+export function useDayOverview(rev: number | null): DayOverview | null {
+  const [overview, setOverview] = useState<DayOverview | null>(null);
+  useEffect(() => {
+    let active = true;
+    const load = () => {
+      getDayOverview()
+        .then((o) => {
+          if (active) setOverview(o);
+        })
+        .catch(() => undefined);
+    };
+    load();
+    let unlisten: (() => void) | null = null;
+    subscribe("summary", load)
+      .then((un) => {
+        if (active) unlisten = un;
+        else un();
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [rev]);
+  return overview;
+}

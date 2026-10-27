@@ -1,4 +1,4 @@
-import { useId, type InputHTMLAttributes } from "react";
+import { useId, type InputHTMLAttributes, type Ref } from "react";
 
 export function TextField({
   label,
@@ -13,6 +13,7 @@ export function TextField({
   value: string;
   onChange: (value: string) => void;
   error?: string;
+  ref?: Ref<HTMLInputElement>;
 } & Omit<InputHTMLAttributes<HTMLInputElement>, "value" | "onChange">) {
   const id = useId();
   const errorId = `${id}-error`;

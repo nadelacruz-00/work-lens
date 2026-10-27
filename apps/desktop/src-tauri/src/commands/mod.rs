@@ -12,6 +12,7 @@ use crate::ui::{
     EvidenceView, FailedBatchView, FeedPageView, HeaderInfo, PairingState, SessionView,
 };
 
+pub mod day;
 pub mod feed;
 pub mod notices;
 pub mod session;
@@ -113,6 +114,16 @@ async fn discard_batch(core: Core<'_>, batch_id: i64) -> Result<usize, CommandEr
 }
 
 #[tauri::command]
+async fn add_manual_task(core: Core<'_>, title: String, minutes: u32) -> Result<i64, CommandError> {
+    day::add_manual_task(&core, title, minutes).await
+}
+
+#[tauri::command]
+async fn get_day_overview(core: Core<'_>) -> Result<day::DayOverview, CommandError> {
+    day::get_day_overview(&core).await
+}
+
+#[tauri::command]
 async fn quit_app(app: tauri::AppHandle, core: Core<'_>) -> Result<(), CommandError> {
     session::quit_app(&core, &crate::window::TauriWindow(app)).await
 }
@@ -143,6 +154,8 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         retry_batch,
         retry_batch_with_fallback,
         discard_batch,
+        add_manual_task,
+        get_day_overview,
         open_link,
         quit_app,
     ]

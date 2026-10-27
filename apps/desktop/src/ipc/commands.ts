@@ -4,6 +4,7 @@
 import { call } from "./bridge";
 import type {
   ConditionId,
+  DayOverview,
   EvidenceView,
   FailedBatchView,
   FeedCursor,
@@ -53,3 +54,8 @@ export const retryBatchWithFallback = (batchId: number): Promise<number> =>
   call<number>("retry_batch_with_fallback", { batchId });
 /** Discards one batch's waiting frames; resolves with the frames discarded. */
 export const discardBatch = (batchId: number): Promise<number> => call<number>("discard_batch", { batchId });
+
+/** An offline task of `minutes` placed today, starting now. Rejects with a `validation` error carrying the inline copy. */
+export const addManualTask = (title: string, minutes: number): Promise<number> =>
+  call<number>("add_manual_task", { title, minutes });
+export const getDayOverview = (): Promise<DayOverview> => call<DayOverview>("get_day_overview");

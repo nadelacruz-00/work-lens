@@ -1,0 +1,52 @@
+import { act, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { NoticeHost } from "../notices/NoticeHost";
+import { installBridgeMock, type BridgeMock } from "../test/bridge-mock";
+import { sessionView } from "../test/session-fixture";
+import { StudioRail } from "./StudioRail";
+
+vi.mock("../ipc/bridge");
+
+let bridge: BridgeMock;
+const flush = () => act(async () => {});
+const at = new Date(2025, 9, 23, 17, 42).getTime();
+
+async function mount(node: React.ReactNode, view = sessionView()) {
+  bridge.handle("get_status", () => view);
+  render(<NoticeHost>{node}</NoticeHost>);
+  await flush();
+}
+
+beforeEach(() => {
+  bridge = installBridgeMock();
+});
+afterEach(() => bridge.reset());
+
+describe("StudioRail", () => {
+  it("empty rail copy and the yesterday line, singular and plural", async () => {
+    const onAddTask = vi.fn();
+    await mount(<StudioRail mode="recording" yesterday={{ finalizedAtMs: at, projects: 3 }} onAddTask={onAddTask} />);
+    expect(screen.getByText("Nothing recorded yet today")).toBeInTheDocument();
+    expect(screen.getByText("Start a session and WorkLens drafts your end-of-day report here.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Start recording" })).toBeInTheDocument();
+    expect(screen.getByText("Yesterday: finalized 17:42 · 3 projects")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Add offline task" }));
+    expect(onAddTask).toHaveBeenCalledOnce();
+  });
+
+  it("singular project", async () => {
+    await mount(<StudioRail mode="recording" yesterday={{ finalizedAtMs: at, projects: 1 }} />);
+    expect(screen.getByText("Yesterday: finalized 17:42 · 1 project")).toBeInTheDocument();
+  });
+
+  it("no yesterday line without a finalized report", async () => {
+    await mount(<StudioRail mode="recording" />);
+    expect(screen.queryByText(/^Yesterday/)).toBeNull();
+  });
+
+  it("recording says the draft appears when you stop", async () => {
+    await mount(<StudioRail mode="recording" />, sessionView({ phase: "recording", startedAtMs: 1 }));
+    expect(screen.getByText("Draft appears when you stop")).toBeInTheDocument();
+    expect(screen.queryByText("Nothing recorded yet today")).toBeNull();
+  });
+});

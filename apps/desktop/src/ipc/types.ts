@@ -166,3 +166,16 @@ export interface FailedBatchView {
   ordinal: number;
   frames: number;
 }
+
+export interface YesterdayLine {
+  finalizedAtMs: number;
+  /** Distinct projects across the finalized report's items. */
+  projects: number;
+}
+
+export interface DayOverview {
+  /** YYYY-MM-DD, local. */
+  today: string;
+  hasDraft: boolean;
+  yesterday: YesterdayLine | null;
+}
