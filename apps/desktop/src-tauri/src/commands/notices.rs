@@ -3,6 +3,7 @@
 
 use serde::Deserialize;
 use worklens_core::capture::frames::RetryScope;
+use worklens_core::telemetry::{AuditEvent, audit};
 
 use crate::core::AppCore;
 use crate::error::CommandError;
@@ -56,6 +57,10 @@ pub async fn notice_action(core: &AppCore, id: Condition) -> Result<(), CommandE
 pub async fn discard_spilled(core: &AppCore) -> Result<usize, CommandError> {
     core.sender.clear_fallback();
     let n = core.session.discard_spilled().await?;
+    audit(&AuditEvent::DiscardFrames {
+        batch_id: None,
+        count: n,
+    });
     sync_frames_waiting(core).await;
     Ok(n)
 }
@@ -85,7 +90,7 @@ pub async fn open_link(app: &tauri::AppHandle, id: LinkId) -> Result<(), Command
     app.opener()
         .open_url(link_url(id), None::<&str>)
         .map_err(|e| {
-            tracing::warn!(link = ?id, error = %e, "link not opened");
+            tracing::warn!(link = ?id, error = %e, code = "link_not_opened", "link not opened");
             CommandError::new("platform")
         })
 }
@@ -248,7 +253,10 @@ mod tests {
         assert!(eventually(|| t.llm.requests().len() == 2).await);
         settle().await;
         assert!(t.core.notices.is_active(Condition::FramesWaiting));
+        let audit = worklens_core::telemetry::testing::AuditCapture::start();
         assert_eq!(discard_spilled(&t.core).await.expect("discard"), 1);
+        assert_eq!(audit.kinds(), ["discard_frames"]);
+        assert_eq!(audit.lines()[0].fields["batch_id"], "None");
         assert!(!t.core.notices.is_active(Condition::FramesWaiting));
         assert_eq!(discard_spilled(&t.core).await.expect("again"), 0);
     }

@@ -174,7 +174,7 @@ impl FrameKeySource for KeystoreFrameKeys {
                     Some(key)
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, "frame key unavailable");
+                    tracing::warn!(error = %e, code = "frame_key_unavailable", "frame key unavailable");
                     None
                 }
             }

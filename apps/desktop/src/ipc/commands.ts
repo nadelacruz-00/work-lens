@@ -11,6 +11,7 @@ import type {
   CostsView,
   CopyResult,
   DayOverview,
+  DiagnosticsView,
   EvidenceView,
   FailedBatchView,
   FeedCursor,
@@ -152,3 +153,8 @@ export const setSpendCap = (usd: number): Promise<CostsView> => call<CostsView>(
 /** The week or month around `anchor` (a local `YYYY-MM-DD`); rejects `validation` for anything else. */
 export const getCalendar = (mode: GridMode, anchor: string): Promise<CalendarView> =>
   call<CalendarView>("get_calendar", { mode, anchor });
+
+/** Counters, the last errors and component status (reads only). */
+export const getDiagnostics = (): Promise<DiagnosticsView> => call<DiagnosticsView>("get_diagnostics");
+/** Writes the diagnostics bundle to `path`; rejects `validation` for a relative or non-.zip path. */
+export const exportDiagnostics = (path: string): Promise<void> => call<void>("export_diagnostics", { path });

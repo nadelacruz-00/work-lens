@@ -84,7 +84,7 @@ async fn on_platform_event(core: &AppCore, event: PlatformEvent) {
             }
         }
         PlatformEvent::ExtensionGone => {
-            tracing::warn!("extension gone");
+            tracing::warn!(code = "extension_gone", "extension gone");
             core.end_linking();
             let now = core.clock.now_ms();
             focus(core, nothing_focused(now)).await;
@@ -182,7 +182,11 @@ async fn on_ipc_event(core: &AppCore, event: worklens_platform::ipc::IpcEvent) {
         IpcEvent::Rejected {
             reason: RejectReason::Protocol { protocol, .. },
         } => {
-            tracing::warn!(protocol, "browser host refused: other protocol");
+            tracing::warn!(
+                protocol,
+                code = "host_protocol_mismatch",
+                "browser host refused: other protocol"
+            );
             core.helper_rejected();
             sync_helper_outdated(core);
         }

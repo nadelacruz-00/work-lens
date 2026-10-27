@@ -8,11 +8,14 @@
 //! # State machine
 //!
 //! ```text
-//!  idle ──start──► recording ──pause──► paused ──resume / timer──► recording
-//!   ▲                 │   ▲  lock/idle/sleep: same state, away reason kept
-//!   │                 │   └───────────────────────────────────────┘
-//!   │      stop_and_summarize (from recording or paused)
-//!   └── summarizing ◄─┘   (back to idle when pass 2 is done or failed)
+//! SESSION:  idle --Start--> recording --Pause--> paused --Resume/timer--> recording
+//!             ^                 |  ^                 |
+//!             |                 |  +--Locked/Idle/Sleep-- (auto-paused: same state,
+//!             |                 |                         reason recorded)
+//!             +--Stop&Summarize-+  (recording or paused -> summarizing,
+//!                                   back to idle when pass 2 is done or failed)
+//!   invalid: Pause from idle, Stop from idle, Start while summarizing
+//!            (disabled in the UI, rejected by core with an Err and logged)
 //! ```
 //!
 //! Any other command is rejected with [`SessionError::InvalidTransition`]
@@ -539,7 +542,10 @@ impl Session {
         match shared.try_lock() {
             Ok(mut st) => st.storage.frames.attach(&shared),
             // Unreachable: nothing else holds the new mutex yet.
-            Err(_) => tracing::error!("frame store not attached: spills cannot be retried"),
+            Err(_) => tracing::error!(
+                code = "frame_store_missing",
+                "frame store not attached: spills cannot be retried"
+            ),
         }
         Ok(Self {
             shared,
@@ -645,7 +651,7 @@ impl Session {
                 if st.phase != Phase::Summarizing
                     && let Err(e) = st.retry_spills(RetryScope::Failed, None)
                 {
-                    tracing::error!(error = %e, "spilled batches not retried after unlock");
+                    tracing::error!(error = %e, code = "retry_after_unlock_failed", "spilled batches not retried after unlock");
                 }
             }
         }
@@ -1048,6 +1054,7 @@ impl SessionState {
         tracing::warn!(
             from = self.phase.as_str(),
             command = command.as_str(),
+            code = "command_rejected",
             "session command rejected"
         );
         Err(SessionError::InvalidTransition {
@@ -1116,7 +1123,7 @@ impl SessionState {
         tracing::info!(session_id = id, "recording started");
         self.replay_after_transition(shared);
         if let Err(e) = self.retry_spills(RetryScope::Failed, None) {
-            tracing::error!(error = %e, "spilled batches not retried at start");
+            tracing::error!(error = %e, code = "retry_at_start_failed", "spilled batches not retried at start");
         }
         Ok(())
     }
@@ -1142,7 +1149,7 @@ impl SessionState {
     /// logged (the transition stands; the next focus records again).
     fn replay_after_transition(&mut self, shared: &Shared) {
         if let Err(e) = self.replay_focus(shared) {
-            tracing::error!(error = %e, "last focus not replayed");
+            tracing::error!(error = %e, code = "focus_replay_failed", "last focus not replayed");
         }
     }
 
@@ -1243,7 +1250,7 @@ impl SessionState {
         }
         tracing::info!("timed pause over (its timer was late)");
         if let Err(e) = self.resume(shared) {
-            tracing::error!(error = %e, "timed pause not resumed");
+            tracing::error!(error = %e, code = "pause_resume_failed", "timed pause not resumed");
         }
     }
 
@@ -1285,7 +1292,11 @@ impl SessionState {
         F: FnOnce(&mut SessionState, &Shared) -> Result<(), SessionError> + Send + 'static,
     {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            tracing::error!(what, "no tokio runtime: timer not armed");
+            tracing::error!(
+                what,
+                code = "timer_no_runtime",
+                "no tokio runtime: timer not armed"
+            );
             return None;
         };
         let weak = Arc::downgrade(shared);
@@ -1297,7 +1308,7 @@ impl SessionState {
             };
             let mut st = shared.lock().await;
             if let Err(e) = on_fire(&mut st, &shared) {
-                tracing::error!(what, error = %e, "session timer failed");
+                tracing::error!(what, error = %e, code = "timer_failed", "session timer failed");
             }
         }))
     }
@@ -1325,7 +1336,10 @@ impl FrameHost for SessionState {
     /// capture pauses as `key_rejected` until `resume_capture(KeyRejected)`
     /// (the user fixed the key), which resumes both.
     fn summarising_stopped(&mut self) {
-        tracing::warn!("summarising stopped: capture paused (key rejected)");
+        tracing::warn!(
+            code = "key_rejected_pause",
+            "summarising stopped: capture paused (key rejected)"
+        );
         self.capture_paused.insert(PauseReason::KeyRejected);
         self.policy.pause(PauseReason::KeyRejected);
     }

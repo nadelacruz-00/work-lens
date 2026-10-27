@@ -25,6 +25,10 @@ pub mod zone;
 /// (`ExitRequested`, `Exit`) through `window::on_run_event`, so the session
 /// is shut down before the process ends.
 pub fn run() {
+    // Logs go to the data dir's log folder. The writer is drained by
+    // `flush_logs` on `RunEvent::Exit` and before each explicit exit: the
+    // event loop never returns, so no destructor would do it.
+    worklens_core::telemetry::init_default_logging();
     let built = tauri::Builder::default()
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_dialog::init())
@@ -34,9 +38,13 @@ pub fn run() {
         .setup(startup::setup)
         .build(tauri::generate_context!());
     match built {
-        Ok(app) => app.run(window::on_run_event),
+        Ok(app) => {
+            app.run(window::on_run_event);
+            worklens_core::telemetry::flush_logs();
+        }
         Err(e) => {
-            tracing::error!(error = %e, "WorkLens stopped with an error");
+            tracing::error!(error = %e, code = "app_run_failed", "WorkLens stopped with an error");
+            worklens_core::telemetry::flush_logs();
             std::process::exit(1);
         }
     }

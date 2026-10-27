@@ -6,6 +6,7 @@ use std::pin::Pin;
 pub mod anonymise;
 pub mod browser_protocol;
 pub mod capture;
+pub mod diagnostics;
 pub mod eod;
 pub mod events;
 pub mod fixtures;
@@ -23,6 +24,7 @@ pub mod session;
 pub mod settings;
 pub mod store;
 pub mod tasks;
+pub mod telemetry;
 #[cfg(test)]
 mod test_logs;
 pub mod time;

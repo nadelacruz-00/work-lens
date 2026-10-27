@@ -10,6 +10,7 @@ use crate::events::browser::{BrowserEvent, BrowserKind, BrowserOutcome};
 use crate::events::gate::GateDecision;
 use crate::events::{FocusOutcome, HiddenReason, SessionOutcome, SessionSignal, ShellFocus};
 use crate::rules::browser_title::browser_family;
+use crate::telemetry::counters;
 use crate::time::{DayRange, Millis};
 
 use super::{
@@ -278,6 +279,9 @@ impl SessionState {
         connected: bool,
     ) -> Result<(), SessionError> {
         let was = std::mem::replace(&mut self.helper_connected, connected);
+        if !was && connected {
+            counters().helper_connects.inc();
+        }
         // A browser window denied only because no host was connected is
         // checked again, dated now: the host that just connected sends the
         // extension a resync, whose fresh answer arrives within the wait.
@@ -500,7 +504,7 @@ impl FrameSink for Storage {
         match self.frames.accept(&self.store, frame) {
             Ok(()) => self.store_failing = false,
             Err(e) => {
-                tracing::error!(event_id, error = %e, "frame not stored");
+                tracing::error!(event_id, error = %e, code = "frame_not_stored", "frame not stored");
                 if !self.store_failing {
                     self.store_failing = true;
                     self.notices.push(FrameNotice::FrameNotStored {

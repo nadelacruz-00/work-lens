@@ -198,7 +198,7 @@ impl UiSink for TauriSink {
             UiEvent::WindowHidden(v) => self.0.emit(name, v),
         };
         if let Err(e) = sent {
-            tracing::warn!(event = name, error = %e, "webview event not emitted");
+            tracing::warn!(event = name, error = %e, code = "webview_emit_failed", "webview event not emitted");
         }
     }
 }

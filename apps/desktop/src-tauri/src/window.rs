@@ -168,7 +168,7 @@ fn hide_now(core: &AppCore, win: &dyn WindowControl) {
             core.set_window_hidden(true);
             core.ui.emit(UiEvent::WindowHidden(true));
         }
-        Err(e) => tracing::warn!(error = %e, "window not hidden"),
+        Err(e) => tracing::warn!(error = %e, code = "window_hide_failed", "window not hidden"),
     }
 }
 
@@ -181,7 +181,7 @@ pub(crate) fn show_now(core: &AppCore, win: &dyn WindowControl) {
             core.set_window_hidden(false);
             core.ui.emit(UiEvent::WindowHidden(false));
         }
-        Err(e) => tracing::warn!(error = %e, "window not shown"),
+        Err(e) => tracing::warn!(error = %e, code = "window_show_failed", "window not shown"),
     }
 }
 
@@ -228,7 +228,10 @@ fn exit_decision(quitting: bool, shut_down: bool) -> ExitRequest {
 /// `RunEvent::Exit`: the last chance; shuts down unless an exit path did.
 pub async fn on_exit(core: &AppCore) {
     if core.shutdown_once().await {
-        tracing::warn!("exit without a quit: shut down at the last moment");
+        tracing::warn!(
+            code = "exit_without_quit",
+            "exit without a quit: shut down at the last moment"
+        );
     }
 }
 
@@ -251,7 +254,10 @@ pub async fn quit_on_signal(
     match select(quitting, signals.next()).await {
         Either::Left(((), _)) => {}
         Either::Right((Some(()), _)) => {
-            tracing::warn!("second termination signal: exiting now");
+            tracing::warn!(
+                code = "second_signal",
+                "second termination signal: exiting now"
+            );
             hard_exit();
         }
         Either::Right((None, quitting)) => quitting.await,
@@ -277,7 +283,7 @@ pub fn terminate_signals() -> worklens_platform::BoxStream<'static, ()> {
             Box::pin(stream::select(term, int))
         }
         (Err(e), _) | (_, Err(e)) => {
-            tracing::warn!(error = %e, "signal handlers not installed");
+            tracing::warn!(error = %e, code = "signal_handlers_failed", "signal handlers not installed");
             Box::pin(stream::empty())
         }
     }
@@ -352,6 +358,7 @@ pub fn on_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
             if let Some(core) = core() {
                 tauri::async_runtime::block_on(on_exit(&core));
             }
+            worklens_core::telemetry::flush_logs();
         }
         _ => {}
     }

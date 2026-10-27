@@ -101,7 +101,7 @@ pub async fn stop_and_summarize(core: &Arc<AppCore>) -> Result<SessionView, Comm
     let invalid = || CommandError::new("invalid_transition");
     let current = core.refresh_status().await;
     if !matches!(core.cached_phase(), Phase::Recording | Phase::Paused) {
-        tracing::warn!(phase = current.phase, "stop refused");
+        tracing::warn!(phase = current.phase, code = "stop_refused", "stop refused");
         return Err(invalid());
     }
     let Some((id, cancel)) = core.begin_stop() else {

@@ -15,6 +15,35 @@ impl SecretServiceKeystore {
     pub fn new() -> Self {
         Self
     }
+
+    /// Whether the default collection exists and is unlocked, without
+    /// reading any item (the doctor's check). It only looks the alias up:
+    /// a missing default collection is never created (creating one prompts)
+    /// and a locked one is never unlocked. Both are `Unavailable`.
+    pub async fn check_available(&self) -> Result<(), KeystoreError> {
+        let service = Service::new().await.map_err(|e| map_error(&e))?;
+        let collection = service
+            .with_alias(Service::DEFAULT_COLLECTION)
+            .await
+            .map_err(|e| map_error(&e))?;
+        let locked = match collection {
+            Some(c) => Some(c.is_locked().await.map_err(|e| map_error(&e))?),
+            None => None,
+        };
+        probe_outcome(locked)
+    }
+}
+
+/// The probe's verdict from the default collection's lock state (`None`:
+/// there is no default collection).
+pub fn probe_outcome(locked: Option<bool>) -> Result<(), KeystoreError> {
+    match locked {
+        None => Err(KeystoreError::Unavailable("no default keyring".into())),
+        Some(true) => Err(KeystoreError::Unavailable(
+            "secret service is locked".into(),
+        )),
+        Some(false) => Ok(()),
+    }
 }
 
 fn item_name(item: SecretItem) -> &'static str {
@@ -55,7 +84,8 @@ fn map_error(err: &DbusError) -> KeystoreError {
     }
 }
 
-/// Connects and returns the default collection, failing with `Unavailable`
+/// Connects and returns the default collection (created when missing, for
+/// real reads and writes only), failing with `Unavailable`
 /// when it is locked (no unlock prompt is raised from a background capture).
 async fn open_collection() -> Result<oo7::dbus::Collection, KeystoreError> {
     let service = Service::new().await.map_err(|e| map_error(&e))?;
@@ -162,6 +192,17 @@ mod tests {
             map_error(&DbusError::Service(ServiceError::NoSuchObject("x".into()))),
             KeystoreError::Backend(_)
         ));
+    }
+
+    #[test]
+    fn the_probe_maps_a_missing_or_locked_default_keyring_to_unavailable() {
+        let msg = |r: Result<(), KeystoreError>| match r {
+            Err(KeystoreError::Unavailable(m)) => m,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(msg(probe_outcome(None)), "no default keyring");
+        assert_eq!(msg(probe_outcome(Some(true))), "secret service is locked");
+        assert!(probe_outcome(Some(false)).is_ok());
     }
 
     // Touches the user's real keyring (creates and deletes a WorkLens item),

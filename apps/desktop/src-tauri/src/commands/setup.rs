@@ -42,7 +42,7 @@ pub struct SetupBrowser {
 
 /// The extension notice as the checklist names it (no notice is
 /// connected), with the needed interface while it is too old.
-fn extension_state(core: &AppCore) -> (&'static str, Option<u32>) {
+pub(crate) fn extension_state(core: &AppCore) -> (&'static str, Option<u32>) {
     match core.notices.payload(Condition::Extension) {
         Some(NoticePayload::Extension { state, need, .. }) => match state {
             "gone" => ("missing", None),

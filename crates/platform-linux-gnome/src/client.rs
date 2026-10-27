@@ -9,6 +9,16 @@
 //! token. Signals are unicast to us by the extension; only signals from the
 //! verified owner are accepted. Subscriptions exist before the first `Pair`,
 //! because the extension re-announces lock/idle/focus right after it.
+//!
+//! ```text
+//! PAIRING:  unpaired --Pair ok--> bound(unique name)
+//!                bound --connection drop | NameOwnerChanged--> unpaired
+//!   invalid: a second caller binding while bound gets AccessDenied;
+//!            only a newer valid Pair replaces the binding.
+//!   (the app re-pairs by itself after a drop; a failed Pair leaves the link
+//!   not-paired, which raises the "pairing failed" notice, and a relink is
+//!   retried at most once per relink interval when a capture needs it)
+//! ```
 
 use std::collections::VecDeque;
 use std::future::Future;
@@ -230,7 +240,10 @@ impl EventQueue {
     /// One warning per overflow streak, never a payload.
     fn note_overflow(&self, q: &mut QueueInner) {
         if !std::mem::replace(&mut q.overflowing, true) {
-            tracing::warn!("platform event queue full; dropping the oldest focus events");
+            tracing::warn!(
+                code = "event_queue_full",
+                "platform event queue full; dropping the oldest focus events"
+            );
         }
     }
 
@@ -586,7 +599,10 @@ fn hold(pending: &mut VecDeque<Message>, msg: Message, warned: &mut bool) {
             .unwrap_or(0);
         pending.remove(at);
         if !std::mem::replace(warned, true) {
-            tracing::warn!("signals held during a relink exceed the buffer; dropping the oldest");
+            tracing::warn!(
+                code = "relink_buffer_overflow",
+                "signals held during a relink exceed the buffer; dropping the oldest"
+            );
         }
     }
     pending.push_back(msg);
@@ -615,28 +631,45 @@ impl Shared {
         match member {
             signal::FOCUS_CHANGED => {
                 let Ok((json,)) = msg.body().deserialize::<wire::StringSignal>() else {
-                    tracing::warn!("dropping FocusChanged with an unexpected signature");
+                    tracing::warn!(
+                        code = "focus_bad_signature",
+                        "dropping FocusChanged with an unexpected signature"
+                    );
                     return;
                 };
                 match protocol::parse_focus(&json) {
                     Some(focus) => self.emit(PlatformEvent::Focus(focus)),
                     None => {
-                        tracing::warn!(len = json.len(), "dropping malformed FocusChanged payload");
+                        tracing::warn!(
+                            len = json.len(),
+                            code = "focus_bad_payload",
+                            "dropping malformed FocusChanged payload"
+                        );
                     }
                 }
             }
             signal::MENU_ACTION => {
                 let Ok((action,)) = msg.body().deserialize::<wire::StringSignal>() else {
-                    tracing::warn!("dropping MenuAction with an unexpected signature");
+                    tracing::warn!(
+                        code = "menu_bad_signature",
+                        "dropping MenuAction with an unexpected signature"
+                    );
                     return;
                 };
                 match protocol::parse_menu_action(&action) {
                     Some(a) => {
                         if let Err(mpsc::error::TrySendError::Full(_)) = self.tray.try_send(a) {
-                            tracing::warn!("tray action queue full; dropping an action");
+                            tracing::warn!(
+                                code = "tray_queue_full",
+                                "tray action queue full; dropping an action"
+                            );
                         }
                     }
-                    None => tracing::warn!(len = action.len(), "ignoring unknown MenuAction"),
+                    None => tracing::warn!(
+                        len = action.len(),
+                        code = "menu_unknown_action",
+                        "ignoring unknown MenuAction"
+                    ),
                 }
             }
             _ => {}
@@ -692,6 +725,9 @@ impl Shared {
 
     fn set_status(&self, status: LinkStatus, token: Option<Arc<Secret<String>>>) {
         let mut st = lock(&self.state);
+        if status == LinkStatus::Paired && st.status != LinkStatus::Paired {
+            worklens_core::telemetry::counters().extension_relinks.inc();
+        }
         st.status = status;
         st.token = token;
         st.transient = false;
@@ -733,6 +769,7 @@ impl Shared {
             Ok(shell) if shell == ext => Some(ext),
             _ => {
                 tracing::warn!(
+                    code = "bus_not_owned",
                     "{BUS_NAME} is not owned by gnome-shell; not pairing and treating the extension as absent"
                 );
                 None
@@ -798,13 +835,17 @@ impl Shared {
         {
             Ok(json) => {
                 let found = protocol::parse_info_interface(&json).unwrap_or_else(|| {
-                    tracing::warn!("GetInfo reply has no usable interface version");
+                    tracing::warn!(
+                        code = "info_no_version",
+                        "GetInfo reply has no usable interface version"
+                    );
                     0
                 });
                 if protocol::check_interface(found).is_err() {
                     tracing::warn!(
                         found,
                         need = INTERFACE_VERSION,
+                        code = "extension_too_old",
                         "WorkLens extension is too old; update it"
                     );
                     self.set_status(LinkStatus::ExtensionTooOld { found }, None);
@@ -812,7 +853,7 @@ impl Shared {
                 }
             }
             Err(e) => {
-                tracing::warn!("GetInfo failed: {e}");
+                tracing::warn!(code = "getinfo_failed", "GetInfo failed: {e}");
                 self.set_transient_failure();
                 return;
             }
@@ -826,7 +867,7 @@ impl Shared {
         let token = match ensure_pair_file(&self.pair_file) {
             Ok(token) => Arc::new(token),
             Err(e) => {
-                tracing::warn!(kind = ?e.kind(), "could not prepare the pair file");
+                tracing::warn!(kind = ?e.kind(), code = "pair_file_prepare_failed", "could not prepare the pair file");
                 self.set_transient_failure();
                 return;
             }
@@ -838,11 +879,11 @@ impl Shared {
         {
             Ok(true) => self.set_status(LinkStatus::Paired, Some(token)),
             Ok(false) => {
-                tracing::warn!("WorkLens extension refused Pair");
+                tracing::warn!(code = "pair_refused", "WorkLens extension refused Pair");
                 self.set_status(LinkStatus::NotPaired, None);
             }
             Err(e) => {
-                tracing::warn!("Pair failed: {e}");
+                tracing::warn!(code = "pair_failed", "Pair failed: {e}");
                 self.set_transient_failure();
             }
         }
@@ -918,7 +959,10 @@ impl Shared {
         let session = self.session(retry).await?;
         match f(session).await {
             Err(CaptureError::AccessDenied) => {
-                tracing::warn!("WorkLens extension denied access; pairing again");
+                tracing::warn!(
+                    code = "extension_denied",
+                    "WorkLens extension denied access; pairing again"
+                );
                 let session = self.repair().await?;
                 f(session).await
             }
@@ -954,7 +998,10 @@ impl<'a> Unsettled<'a> {
 impl Drop for Unsettled<'_> {
     fn drop(&mut self) {
         if self.armed {
-            tracing::warn!("WorkLens link check cancelled; it will be retried");
+            tracing::warn!(
+                code = "link_check_cancelled",
+                "WorkLens link check cancelled; it will be retried"
+            );
             self.shared.set_unsettled();
         }
         self.shared.settle();
@@ -983,7 +1030,10 @@ fn take_stream<T: Send + 'static>(
     what: &str,
 ) -> BoxStream<'static, T> {
     let rx = lock(slot).take().unwrap_or_else(|| {
-        tracing::warn!("{what} stream already taken; returning an empty stream");
+        tracing::warn!(
+            code = "stream_taken",
+            "{what} stream already taken; returning an empty stream"
+        );
         mpsc::channel(1).1
     });
     Box::pin(ChannelStream(rx))
@@ -993,7 +1043,10 @@ impl Platform for GnomePlatform {
     /// Single consumer: the first call takes the stream.
     fn events(&self) -> BoxStream<'static, PlatformEvent> {
         if std::mem::replace(&mut *lock(&self.events), true) {
-            tracing::warn!("events stream already taken; returning an empty stream");
+            tracing::warn!(
+                code = "events_stream_taken",
+                "events stream already taken; returning an empty stream"
+            );
             return Box::pin(ChannelStream(mpsc::channel(1).1));
         }
         Box::pin(EventStream {
@@ -1150,7 +1203,7 @@ impl Platform for GnomePlatform {
                     false
                 }
                 Err(e) => {
-                    tracing::warn!("SetStatus failed: {e}");
+                    tracing::warn!(code = "set_status_failed", "SetStatus failed: {e}");
                     false
                 }
             }
@@ -1387,6 +1440,37 @@ mod tests {
         );
         assert_eq!(fake.count("GetInfo"), 2);
         assert_eq!(fake.count("Pair"), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn each_link_that_pairs_counts_one_extension_relink() {
+        use crate::testing::{FakeExtension, FakeOptions, PrivateBus};
+        use worklens_core::telemetry::counters;
+        let Some(bus) = PrivateBus::start() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let pair = dir.path().join("worklens/pair");
+        let _fake = FakeExtension::start(bus.address(), FakeOptions::new(&pair))
+            .await
+            .unwrap();
+        let before = counters().extension_relinks.get();
+        let p = GnomePlatform::connect(GnomeConfig::new(
+            pair,
+            BusTarget::Address(bus.address().to_owned()),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(p.status(), Paired);
+        let linked = counters().extension_relinks.get();
+        assert!(linked > before, "the first link counts");
+        p.shared.set_transient_failure();
+        p.shared.relink().await;
+        assert_eq!(p.status(), Paired);
+        assert!(
+            counters().extension_relinks.get() > linked,
+            "a relink counts"
+        );
     }
 
     #[test]

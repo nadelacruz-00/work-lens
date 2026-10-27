@@ -483,7 +483,7 @@ pub(crate) fn admit_with(
                 profile_id = row.id,
                 bound = %row.browser,
                 reported = %reported,
-                "browser profile event from another or an unknown browser family is dropped; it cannot authorise windows"
+                code = "pairing_family_mismatch", "browser profile event from another or an unknown browser family is dropped; it cannot authorise windows"
             );
         }
         return Ok(Admission::WrongBrowser { profile: row.name });

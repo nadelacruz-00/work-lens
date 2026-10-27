@@ -576,6 +576,18 @@ fn chromium_family_and_zen_titles_match_after_suffix_stripping() {
 }
 
 #[test]
+fn the_gate_counts_allowed_and_denied_focuses() {
+    let before = crate::telemetry::counters().snapshot();
+    let mut h = H::new();
+    h.shell(firefox("Docs", 1, T0));
+    // A browser window with no work signal waits, then is denied as a timeout.
+    h.shell_at(firefox("Docs", 1, T0), T0 + 60_000);
+    let after = crate::telemetry::counters().snapshot();
+    assert!(after.gate_denied > before.gate_denied);
+    assert!(after.gate_timeout > before.gate_timeout);
+}
+
+#[test]
 fn non_browser_window_is_allowed_without_an_event_and_events_cannot_change_it() {
     let mut h = H::new();
     let d = h.shell(win("org.gnome.Terminal", "Gmail", 9, T0));

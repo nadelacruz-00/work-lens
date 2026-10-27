@@ -131,6 +131,17 @@ describe("commands", () => {
     expect(mock.calls).toEqual([{ cmd: "get_calendar", args: { mode: "month", anchor: "2025-10-24" } }]);
   });
 
+  it("diagnostics commands call their snake_case names with the Rust argument keys", async () => {
+    mock.handle("get_diagnostics", () => null);
+    mock.handle("export_diagnostics", () => null);
+    await commands.getDiagnostics();
+    await commands.exportDiagnostics("/home/user/worklens-diagnostics-2026-10-27.zip");
+    expect(mock.calls).toEqual([
+      { cmd: "get_diagnostics" },
+      { cmd: "export_diagnostics", args: { path: "/home/user/worklens-diagnostics-2026-10-27.zip" } },
+    ]);
+  });
+
   it("a rejected command surfaces the CommandError", async () => {
     mock.handle("start_session", () => {
       throw { code: "degraded", message: "Recording needs the WorkLens GNOME Shell extension." };

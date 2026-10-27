@@ -3,6 +3,7 @@
 
 use worklens_core::reports::evidence::{self, Evidence};
 use worklens_core::reports::feed::{self, FEED_PAGE, FeedKind, FeedRow};
+use worklens_core::telemetry::{AuditEvent, audit};
 
 use crate::core::AppCore;
 use crate::error::CommandError;
@@ -145,6 +146,10 @@ pub async fn retry_batch_with_fallback(
 pub async fn discard_batch(core: &AppCore, batch_id: i64) -> Result<usize, CommandError> {
     core.sender.clear_fallback_for(batch_id);
     let n = core.session.discard_batch(batch_id).await?;
+    audit(&AuditEvent::DiscardFrames {
+        batch_id: Some(batch_id),
+        count: n,
+    });
     sync_frames_waiting(core).await;
     Ok(n)
 }
@@ -328,6 +333,16 @@ mod tests {
             "the batch was sent again"
         );
         assert_eq!(retry_batch(&t.core, id + 100).await.expect("none"), 0);
+    }
+
+    #[tokio::test]
+    async fn discarding_a_batch_writes_one_audit_line() {
+        use worklens_core::telemetry::testing::AuditCapture;
+        let (t, id, _dir) = permanent_batch(0).await;
+        let audit = AuditCapture::start();
+        discard_batch(&t.core, id).await.expect("discard");
+        assert_eq!(audit.kinds(), ["discard_frames"]);
+        assert_eq!(audit.lines()[0].fields["batch_id"], format!("Some({id})"));
     }
 
     #[tokio::test]

@@ -95,7 +95,11 @@ impl Store {
         let mut backup: Option<PathBuf> = None;
 
         if existed {
-            let found = read_user_version(path)?;
+            // A plain read-only peek, not `read_user_version`: the store is
+            // about to open the database writable anyway, so side files are
+            // fine here, and an immutable open could race another writer.
+            let found: i64 = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?
+                .query_row("PRAGMA user_version", [], |r| r.get(0))?;
             if found > supported {
                 return Err(StoreError::SchemaTooNew { found, supported });
             }
@@ -142,8 +146,34 @@ fn configure(conn: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn read_user_version(path: &Path) -> Result<i64, StoreError> {
-    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+/// Opens the database at `path` read-only without creating side files. A
+/// read-only open of a WAL database still creates `-wal`/`-shm`; with no
+/// `-wal` there is no unmerged content, so it is opened immutable (no side
+/// files), and with one the database is in use and its side files exist.
+pub(crate) fn open_read_only(path: &Path) -> Result<Connection, rusqlite::Error> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI;
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    if Path::new(&wal).exists() {
+        return Connection::open_with_flags(path, flags);
+    }
+    let mut uri = String::from("file:");
+    for b in path.as_os_str().as_encoded_bytes() {
+        match b {
+            b'/' | b'-' | b'_' | b'.' | b'~' | b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' => {
+                uri.push(char::from(*b));
+            }
+            _ => uri.push_str(&format!("%{b:02X}")),
+        }
+    }
+    uri.push_str("?immutable=1");
+    Connection::open_with_flags(uri, flags)
+}
+
+/// The `user_version` of the database at `path`, opened read-only: nothing is
+/// created, migrated or backed up (the doctor's schema check).
+pub fn read_user_version(path: &Path) -> Result<i64, StoreError> {
+    let conn = open_read_only(path)?;
     Ok(conn.query_row("PRAGMA user_version", [], |r| r.get(0))?)
 }
 

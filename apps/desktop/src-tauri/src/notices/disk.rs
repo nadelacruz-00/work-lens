@@ -59,7 +59,7 @@ pub async fn recheck_now(core: &AppCore, watch: &DiskWatch) -> bool {
         }
         Ok(_) => false,
         Err(e) => {
-            tracing::warn!(kind = ?e.kind(), "free space could not be read");
+            tracing::warn!(kind = ?e.kind(), code = "disk_space_unreadable", "free space could not be read");
             false
         }
     }

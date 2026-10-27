@@ -99,24 +99,24 @@ async fn run(cli: &Path, args: &[&str]) -> Result<Vec<u8>, CommandError> {
         }
     }
     let child = child.map_err(|e| {
-        tracing::warn!(kind = ?e.kind(), "browser helper CLI not started");
+        tracing::warn!(kind = ?e.kind(), code = "helper_cli_not_started", "browser helper CLI not started");
         failed()
     })?;
     let output = tokio::time::timeout(HELPER_TIMEOUT, child.wait_with_output())
         .await
         .map_err(|_| {
-            tracing::warn!(command = args.join(" "), "browser helper CLI timed out");
+            tracing::warn!(command = args.join(" "), code = "helper_cli_timeout", "browser helper CLI timed out");
             failed()
         })?
         .map_err(|e| {
-            tracing::warn!(kind = ?e.kind(), "browser helper CLI failed");
+            tracing::warn!(kind = ?e.kind(), code = "helper_cli_failed", "browser helper CLI failed");
             failed()
         })?;
     if !output.status.success() {
         tracing::warn!(
             command = args.join(" "),
-            code = ?output.status.code(),
-            "browser helper CLI exited with an error"
+            exit_code = ?output.status.code(),
+            code = "helper_cli_error_exit", "browser helper CLI exited with an error"
         );
         return Err(failed());
     }
@@ -127,7 +127,7 @@ async fn run(cli: &Path, args: &[&str]) -> Result<Vec<u8>, CommandError> {
 pub async fn helper_status(cli: &Path) -> Result<HelperStatus, CommandError> {
     let stdout = run(cli, &["browser-helper", "status", "--json"]).await?;
     serde_json::from_slice(&stdout).map_err(|e| {
-        tracing::warn!(error = %e, "browser helper status unreadable");
+        tracing::warn!(error = %e, code = "helper_status_unreadable", "browser helper status unreadable");
         failed()
     })
 }

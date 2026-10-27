@@ -5,6 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 use worklens_core::eod::model::Project;
+use worklens_core::pairing;
 use worklens_core::projects::{self, ProjectError};
 use worklens_core::reports::feed::app_label;
 use worklens_core::rules::project::{
@@ -12,6 +13,7 @@ use worklens_core::rules::project::{
 };
 use worklens_core::settings;
 use worklens_core::store::Store;
+use worklens_core::telemetry::{AuditEvent, audit};
 use worklens_platform::{CaptureError, ExtensionSettingsPatch};
 
 use crate::core::AppCore;
@@ -137,7 +139,7 @@ fn rule_view(r: &RuleRow, projects: &[Project]) -> RuleRowView {
 }
 
 fn platform_error(context: &'static str, e: &CaptureError) -> CommandError {
-    tracing::warn!(context, error = %e, "extension call failed");
+    tracing::warn!(context, error = %e, code = "extension_call_failed", "extension call failed");
     CommandError::new("platform")
 }
 
@@ -150,12 +152,12 @@ pub const HIDDEN_APPS_KEY: &str = "hidden_apps_cache";
 pub(crate) fn cached_hidden_apps(store: &Store) -> Vec<String> {
     match settings::get_text(store, HIDDEN_APPS_KEY) {
         Ok(Some(json)) => serde_json::from_str(&json).unwrap_or_else(|e| {
-            tracing::warn!(error = %e, "cached hidden apps unreadable");
+            tracing::warn!(error = %e, code = "hidden_cache_unreadable", "cached hidden apps unreadable");
             Vec::new()
         }),
         Ok(None) => Vec::new(),
         Err(e) => {
-            tracing::warn!(error = %e, "cached hidden apps not read");
+            tracing::warn!(error = %e, code = "hidden_cache_not_read", "cached hidden apps not read");
             Vec::new()
         }
     }
@@ -177,7 +179,7 @@ async fn apply_hidden_apps(core: &AppCore, base: Vec<String>) -> Vec<String> {
         .with_store(|s| settings::set_text(s, HIDDEN_APPS_KEY, &json))
         .await
     {
-        tracing::warn!(error = %e, "hidden apps not cached");
+        tracing::warn!(error = %e, code = "hidden_cache_not_written", "hidden apps not cached");
     }
     list
 }
@@ -236,9 +238,20 @@ pub async fn get_privacy(core: &AppCore) -> Result<PrivacyView, CommandError> {
 /// approved profile revokes that one (the view warned first). The hosts
 /// are asked to resync, so its current tab counts at once.
 pub async fn approve_profile(core: &AppCore, id: i64) -> Result<PairingState, CommandError> {
+    // Read first: approving drops the profile it supersedes.
+    let replaced = core
+        .session
+        .with_store(|store| pairing::superseded_by(store, id))
+        .await
+        .ok()
+        .flatten();
     let changed = core.session.approve_profile(id).await?;
     tracing::info!(profile_id = id, changed, "browser profile approved");
     if changed {
+        if let Some(old) = replaced {
+            audit(&AuditEvent::RevokeProfile { profile_id: old });
+        }
+        audit(&AuditEvent::ApproveProfile { profile_id: id });
         core.request_resync();
     }
     core.emit_pairing().await
@@ -253,6 +266,9 @@ pub async fn ignore_profile(core: &AppCore, id: i64) -> Result<PairingState, Com
 pub async fn revoke_profile(core: &AppCore, id: i64) -> Result<PairingState, CommandError> {
     let changed = core.session.revoke_profile(id).await?;
     tracing::info!(profile_id = id, changed, "browser profile revoked");
+    if changed {
+        audit(&AuditEvent::RevokeProfile { profile_id: id });
+    }
     core.emit_pairing().await
 }
 
@@ -294,6 +310,9 @@ pub async fn pick_window_to_hide(core: &AppCore) -> Result<Option<String>, Comma
     let today = core.zone.today(core.clock.now_ms());
     let rows = core.session.hide_app(&class, &today).await?;
     tracing::info!(rows, "app hidden from the picker");
+    audit(&AuditEvent::HideApp {
+        app_id: class.clone(),
+    });
     match ensure_listed(core, &class).await {
         Ok(list) => {
             apply_hidden_apps(core, list).await;
@@ -359,6 +378,7 @@ pub async fn unhide_app(
     core.unstick_hidden(&wm_class);
     let list = apply_hidden_apps(core, list).await;
     tracing::info!("app unhidden");
+    audit(&AuditEvent::UnhideApp { app_id: wm_class });
     Ok(hidden_views(&list))
 }
 
@@ -811,6 +831,62 @@ mod tests {
         let state = revoke_profile(&t.core, new).await.expect("revoked");
         assert!(state.approved.is_empty());
         assert_eq!(t.sink.pairings().len(), n + 2);
+    }
+
+    #[tokio::test]
+    async fn approve_and_revoke_write_one_audit_line_and_none_when_unchanged() {
+        use worklens_core::telemetry::testing::AuditCapture;
+        let t = TestCore::build();
+        let id = asks(&t, "firefox", TOKEN).await;
+        let audit = AuditCapture::start();
+        approve_profile(&t.core, id).await.expect("approved");
+        assert_eq!(audit.kinds(), ["approve_profile"]);
+        assert_eq!(audit.lines()[0].fields["profile_id"], id.to_string());
+        // Approving again changes nothing: no line.
+        approve_profile(&t.core, id).await.expect("again");
+        assert_eq!(audit.kinds(), ["approve_profile"]);
+        revoke_profile(&t.core, id).await.expect("revoked");
+        assert_eq!(audit.kinds(), ["approve_profile", "revoke_profile"]);
+        revoke_profile(&t.core, id).await.expect("again");
+        revoke_profile(&t.core, 999).await.expect("unknown");
+        assert_eq!(audit.kinds(), ["approve_profile", "revoke_profile"]);
+    }
+
+    #[tokio::test]
+    async fn an_approve_that_supersedes_also_audits_the_replaced_profile() {
+        use worklens_core::telemetry::testing::AuditCapture;
+        let t = TestCore::build();
+        let old = asks(&t, "firefox", TOKEN).await;
+        approve_profile(&t.core, old).await.expect("approved");
+        let new = asks(&t, "firefox", OTHER).await;
+        let audit = AuditCapture::start();
+        approve_profile(&t.core, new).await.expect("approved");
+        let lines = audit.lines();
+        assert_eq!(
+            lines.iter().map(|l| l.kind.as_str()).collect::<Vec<_>>(),
+            ["revoke_profile", "approve_profile"]
+        );
+        assert_eq!(lines[0].fields["profile_id"], old.to_string());
+        assert_eq!(lines[1].fields["profile_id"], new.to_string());
+    }
+
+    #[tokio::test]
+    async fn hide_and_unhide_write_one_audit_line_each() {
+        use worklens_core::telemetry::testing::AuditCapture;
+        let t = TestCore::build();
+        start_session(&t.core).await.expect("start");
+        t.platform.set_extension_settings_now(ExtensionSettings {
+            hidden_apps: vec![],
+            idle_threshold_minutes: 5,
+        });
+        let audit = AuditCapture::start();
+        t.platform.push_pick(Ok("code".into()));
+        pick_window_to_hide(&t.core).await.expect("picked");
+        assert_eq!(audit.kinds(), ["hide_app"]);
+        assert_eq!(audit.lines()[0].fields["app_id"], "code");
+        unhide_app(&t.core, "code".into()).await.expect("unhidden");
+        assert_eq!(audit.kinds(), ["hide_app", "unhide_app"]);
+        assert_eq!(audit.lines()[1].fields["app_id"], "code");
     }
 
     #[tokio::test]

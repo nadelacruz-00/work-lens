@@ -1,6 +1,22 @@
 //! Memory-first frame lifecycle (spec "Frame lifecycle", FRAME and BATCH
 //! state machines, 4c, 4d).
 //!
+//! ```text
+//! FRAME:  captured(mem) --batch sent--> uploaded --> deleted
+//!               |                          ^
+//!               +--failure/cap/exit--> spilled(encrypted) --retry--+
+//!                                         |--24 h / Discard--> purged
+//!   invalid: spilled -> captured (a spilled frame is never reloaded into the
+//!            memory cap; a retry decrypts the blob straight into an upload)
+//!
+//! BATCH:  open --6 frames | 10 min--> sending --ok--> done
+//!                                       |--retry<=3--+ (back to sending)
+//!                                       +--3 fails | offline | cap--> failed
+//!                                              --retry trigger--> sending
+//!                       refusal/empty after 3 --> failed_permanent
+//!                       (user action: Retry / Discard / fallback model)
+//! ```
+//!
 //! [`FrameStore`] receives the frames the capture policy keeps (through
 //! [`FrameParts`], its [`FrameSink`]) and owns them until they are uploaded,
 //! spilled or lost:
@@ -126,6 +142,7 @@ use crate::llm::{
 };
 use crate::store::{Store, StoreError};
 use crate::tasks::{replace_session_tasks_in, session_tasks, session_tasks_in};
+use crate::telemetry::counters;
 use crate::time::{Clock, Millis};
 
 /// A batch is sent once it holds this many frames ...
@@ -697,13 +714,13 @@ impl FrameStore {
         let Some((batch_id, entry)) =
             found.and_then(|id| self.in_flight.remove(&id).map(|e| (id, e)))
         else {
-            tracing::error!(error = %error, "an upload task panicked");
+            tracing::error!(error = %error, code = "upload_panicked", session_id = self.session_id, "an upload task panicked");
             return;
         };
-        tracing::error!(batch_id, error = %error, "upload task panicked; spilling the batch");
+        tracing::error!(batch_id, error = %error, code = "upload_panicked", session_id = self.session_id, "upload task panicked; spilling the batch");
         self.fail_and_spill(store, batch_id, entry.frames, "upload panicked");
         if let Err(e) = self.sync_pending_since(store) {
-            tracing::error!(error = %e, "pending_since not updated");
+            tracing::error!(error = %e, code = "pending_since_failed", session_id = self.session_id, "pending_since not updated");
         }
     }
 
@@ -729,7 +746,13 @@ impl FrameStore {
         let n = stragglers.len();
         for (batch_id, entry) in stragglers {
             entry.abort.abort();
-            tracing::warn!(batch_id, reason, "upload still running; spilling");
+            tracing::warn!(
+                batch_id,
+                reason,
+                code = "upload_running_spill",
+                session_id = self.session_id,
+                "upload still running; spilling"
+            );
             self.fail_batch(store, batch_id, reason)?;
             self.spill(store, batch_id, entry.frames)?;
         }
@@ -758,8 +781,10 @@ impl FrameStore {
         };
         tracing::warn!(
             frames,
-            bytes,
+            memory_bytes = bytes,
             batch_id = open.id,
+            code = "memory_cap_spill",
+            session_id = self.session_id,
             "frame memory cap reached; spilling the unsent batch"
         );
         if let Some(timer) = open.timer {
@@ -784,12 +809,18 @@ impl FrameStore {
     /// [`FrameConfig::batch_window_ms`] has passed since its first frame.
     fn arm_window(&self, batch_id: i64) -> Option<JoinHandle<()>> {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            tracing::error!(batch_id, "no tokio runtime: batch window timer not armed");
+            tracing::error!(
+                batch_id,
+                code = "batch_timer_no_runtime",
+                session_id = self.session_id,
+                "no tokio runtime: batch window timer not armed"
+            );
             return None;
         };
         let shared = self.shared.clone();
         let sleeper = self.sleeper.clone();
         let window_ms = self.config.batch_window_ms;
+        let session_id = self.session_id;
         Some(runtime.spawn(async move {
             sleeper.sleep_ms(window_ms).await;
             let Some(state) = shared.and_then(|w| w.upgrade()) else {
@@ -798,7 +829,7 @@ impl FrameStore {
             let mut guard = state.lock().await;
             let parts = guard.frame_parts();
             if let Err(e) = parts.frames.on_window_elapsed(parts.store, batch_id) {
-                tracing::error!(batch_id, error = %e, "batch window send failed");
+                tracing::error!(batch_id, error = %e, code = "batch_window_send_failed", session_id, "batch window send failed");
             }
         }))
     }
@@ -820,7 +851,12 @@ impl FrameStore {
             timer.abort();
         }
         if self.closed {
-            tracing::warn!(batch_id = open.id, "batch sealed after Stop; spilling");
+            tracing::warn!(
+                batch_id = open.id,
+                code = "sealed_after_stop",
+                session_id = self.session_id,
+                "batch sealed after Stop; spilling"
+            );
             self.fail_batch(store, open.id, "queue closed")?;
             self.spill(store, open.id, open.frames)?;
             return Ok(());
@@ -828,6 +864,8 @@ impl FrameStore {
         if self.stopped {
             tracing::warn!(
                 batch_id = open.id,
+                code = "summarising_stopped_spill",
+                session_id = self.session_id,
                 "summarising stopped; spilling the batch"
             );
             self.fail_batch(store, open.id, "summarising stopped")?;
@@ -856,7 +894,7 @@ impl FrameStore {
         match prepared {
             Ok(outgoing) => self.dispatch(store, open.id, open.frames, outgoing),
             Err(e) => {
-                tracing::error!(batch_id = open.id, error = %e, "batch not sent; spilling");
+                tracing::error!(batch_id = open.id, error = %e, code = "batch_not_sent", session_id = self.session_id, "batch not sent; spilling");
                 self.note_disk_full(&e);
                 self.fail_and_spill(store, open.id, open.frames, &format!("not sent: {e}"));
             }
@@ -879,6 +917,8 @@ impl FrameStore {
         else {
             tracing::error!(
                 batch_id,
+                code = "batch_no_host",
+                session_id = self.session_id,
                 "frame store not attached or no tokio runtime: batch not sent"
             );
             self.fail_and_spill(store, batch_id, frames, "not sent: no runtime");
@@ -903,7 +943,7 @@ impl FrameStore {
     ) -> Result<(), StoreError> {
         let entry = self.in_flight.remove(&batch_id);
         if let Err(e) = record_calls(store, &report.calls) {
-            tracing::error!(batch_id, error = %e, "llm calls not recorded");
+            tracing::error!(batch_id, error = %e, code = "llm_calls_not_recorded", session_id = self.session_id, "llm calls not recorded");
         }
         let attempts = i64::try_from(report.calls.len()).unwrap_or(i64::MAX);
         let now = self.clock.now_ms();
@@ -912,11 +952,12 @@ impl FrameStore {
             match self.store_success(store, batch_id, attempts, outcome.entries) {
                 // The frames' bytes are dropped here.
                 Ok(()) => {
+                    counters().batches_ok.inc();
                     self.disk_full_noted = false;
                     drop(frames);
                 }
                 Err(e) => {
-                    tracing::error!(batch_id, error = %e, "batch result not stored; spilling");
+                    tracing::error!(batch_id, error = %e, code = "batch_result_not_stored", session_id = self.session_id, "batch result not stored; spilling");
                     self.note_disk_full(&e);
                     self.fail_and_spill(
                         store,
@@ -931,22 +972,34 @@ impl FrameStore {
             // empty, rejected, EmptyFrame per R5) -> failed_permanent. Every
             // failure spills; spilled bytes are kept 24 h either way.
             let (state, error) = match failure {
-                BatchFailure::Permanent(e) => ("failed_permanent", e),
-                BatchFailure::Failed(e) => ("failed", e),
+                BatchFailure::Permanent(e) => {
+                    counters().batches_permanent.inc();
+                    ("failed_permanent", e)
+                }
+                BatchFailure::Failed(e) => {
+                    counters().batches_failed.inc();
+                    ("failed", e)
+                }
                 BatchFailure::Stopped(e) => {
                     self.notices.push(FrameNotice::SummarisingStopped {
                         batch_id,
                         error: e.clone(),
                     });
                     if !self.stopped {
-                        tracing::warn!(batch_id, "summarising stopped: uploads paused");
+                        tracing::warn!(
+                            batch_id,
+                            code = "summarising_stopped",
+                            session_id = self.session_id,
+                            "summarising stopped: uploads paused"
+                        );
                         self.stopped = true;
                         self.stop_signal = true;
                     }
+                    counters().batches_failed.inc();
                     ("failed", e)
                 }
             };
-            tracing::warn!(batch_id, state, error = %error, "batch failed; spilling its frames");
+            tracing::warn!(batch_id, state, error = %error, code = "batch_failed", session_id = self.session_id, "batch failed; spilling its frames");
             store.conn().execute(
                 "UPDATE batches SET state = ?5, attempts = attempts + ?2,
                    closed_at = COALESCE(closed_at, ?3), last_error = ?4
@@ -1006,10 +1059,10 @@ impl FrameStore {
         reason: &str,
     ) {
         if let Err(e) = self.fail_batch(store, batch_id, reason) {
-            tracing::error!(batch_id, error = %e, "batch not marked failed");
+            tracing::error!(batch_id, error = %e, code = "batch_not_marked_failed", session_id = self.session_id, "batch not marked failed");
         }
         if let Err(e) = self.spill(store, batch_id, frames) {
-            tracing::error!(batch_id, error = %e, "frames not spilled");
+            tracing::error!(batch_id, error = %e, code = "frames_not_spilled", session_id = self.session_id, "frames not spilled");
             self.note_disk_full(&e);
         }
         self.notices.push(FrameNotice::BatchError {
@@ -1063,7 +1116,7 @@ impl FrameStore {
             {
                 Some(Ok(blob)) => sealed.push((f.id, blob)),
                 Some(Err(e)) => {
-                    tracing::error!(frame_id = f.id, error = %e, "frame encryption failed; frame dropped");
+                    tracing::error!(frame_id = f.id, error = %e, code = "frame_encrypt_failed", session_id = self.session_id, "frame encryption failed; frame dropped");
                     not_sealed.push(f.id);
                 }
                 None => no_key.push(f.id),
@@ -1093,6 +1146,10 @@ impl FrameStore {
         let dropped_no_key = purge(&no_key)?;
         let dropped_not_sealed = purge(&not_sealed)?;
         tx.commit()?;
+        counters().frames_spilled.add(spilled as u64);
+        counters()
+            .frames_purged
+            .add((dropped_discarded + dropped_no_key + dropped_not_sealed) as u64);
         if dropped_discarded > 0 {
             tracing::info!(
                 batch_id,
@@ -1104,6 +1161,8 @@ impl FrameStore {
             tracing::warn!(
                 batch_id,
                 frames = dropped_no_key,
+                code = "frame_key_missing",
+                session_id = self.session_id,
                 "frame key unavailable: frames dropped, nothing written"
             );
             self.notices.push(FrameNotice::FramesLost {
@@ -1157,13 +1216,17 @@ impl FrameStore {
 /// meanwhile discards it.
 async fn deliver(shared: &Weak<Mutex<dyn FrameHost>>, batch_id: i64, report: SummariseReport) {
     let Some(state) = shared.upgrade() else {
-        tracing::warn!(batch_id, "batch result dropped: the session is gone");
+        tracing::warn!(
+            batch_id,
+            code = "batch_result_dropped",
+            "batch result dropped: the session is gone"
+        );
         return;
     };
     let mut guard = state.lock().await;
     let parts = guard.frame_parts();
     if let Err(e) = parts.frames.on_sent(parts.store, batch_id, report) {
-        tracing::error!(batch_id, error = %e, "batch result not stored");
+        tracing::error!(batch_id, error = %e, code = "batch_result_not_stored_late", "batch result not stored");
     }
     if parts.frames.take_stop_signal() {
         guard.summarising_stopped();
@@ -1266,7 +1329,7 @@ impl Drop for FrameStore {
 impl FrameSink for FrameParts<'_> {
     fn accept(&mut self, frame: Frame) {
         if let Err(e) = self.frames.accept(self.store, frame) {
-            tracing::error!(error = %e, "frame not stored");
+            tracing::error!(error = %e, code = "frame_not_stored", session_id = self.frames.session_id, "frame not stored");
         }
     }
 

@@ -1,5 +1,13 @@
 //! The fresh-event browser gate (spec D9, async ordering 4a).
 //!
+//! ```text
+//! BROWSER GATE (per focused browser window):
+//!   unknown --fresh work focus event, title match--> allowed
+//!   allowed --blur | focus of another profile-------> denied
+//!   unknown --500 ms with no matching fresh event---> denied
+//!   (fresh = event ts >= shell ts - SKEW_MS; older events are never consulted)
+//! ```
+//!
 //! Browsers share one app id across profiles and titles collide across
 //! profiles, so a focused browser window is denied until proven work: the gate
 //! allows it only when an approved work profile's **focus** event with
@@ -75,6 +83,7 @@ use std::sync::Arc;
 use super::browser::{BrowserEvent, BrowserKind};
 use super::{HiddenReason, MAX_TITLE_BYTES, OWN_APP_ID, ShellFocus};
 use crate::rules::browser_title::{BrowserFamily, browser_family, is_browser, tab_title_matches};
+use crate::telemetry::counters;
 use crate::time::{Clock, Millis};
 
 /// Clock-skew allowance: an event may be this much older than the focus.
@@ -284,6 +293,11 @@ impl Gate {
                     until_ms: shell.ts_ms.saturating_add(WAIT_MS),
                 }
             };
+            match state {
+                State::Allowed { .. } => counters().gate_allowed.inc(),
+                State::Denied(_) | State::NoFocus => counters().gate_denied.inc(),
+                State::Pending { .. } => {}
+            }
             self.remember_previous();
             self.current = Some(Current {
                 shell: shell.clone(),
@@ -309,14 +323,18 @@ impl Gate {
             return c.state.decision();
         };
         let next = if let Some(by) = self.find_match(&c.shell, until_ms) {
+            counters().gate_allowed.inc();
             State::Allowed {
                 by: Some(by),
                 periodic: true,
                 captured: false,
             }
         } else if helper_connected == Some(false) {
+            counters().gate_denied.inc();
             State::Denied(HiddenReason::HelperOffline)
         } else if helper_connected.is_some() && now >= until_ms {
+            counters().gate_denied.inc();
+            counters().gate_timeout.inc();
             State::Denied(HiddenReason::NoWorkSignal)
         } else {
             return GateDecision::Wait { until_ms };
@@ -453,6 +471,7 @@ impl Gate {
                 captured,
             } if ev.kind == BrowserKind::Blur && p == profile && ev.ts_ms >= since => {
                 let next = if !captured {
+                    counters().gate_denied.inc();
                     State::Denied(HiddenReason::NoWorkSignal)
                 } else if periodic {
                     State::Allowed {
@@ -506,7 +525,10 @@ impl Gate {
                 by: Some(_),
                 captured: false,
                 ..
-            } => c.state = State::Denied(HiddenReason::HelperOffline),
+            } => {
+                counters().gate_denied.inc();
+                c.state = State::Denied(HiddenReason::HelperOffline);
+            }
             State::Allowed {
                 by: Some(_),
                 periodic,

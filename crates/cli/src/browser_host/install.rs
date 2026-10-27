@@ -5,7 +5,8 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use clap::{Args, Subcommand};
 
@@ -276,22 +277,93 @@ pub fn install(home: &Path, source: &Path, force: bool) -> Result<Vec<&'static s
     Ok(browsers.iter().map(|b| b.family).collect())
 }
 
-/// The version the stable copy reports (`worklens <v>`), if it runs.
-fn host_version(home: &Path) -> Option<String> {
-    let out = Command::new(host_binary(home))
-        .arg("--version")
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
+/// How long the stable copy gets to answer `--version`.
+pub const HOST_VERSION_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// What the stable copy said to `--version`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostVersion {
+    /// It printed `worklens <v>`.
+    Reported(String),
+    /// Absent, not runnable, or it failed.
+    Unknown,
+    /// It did not exit within the timeout and was killed.
+    TimedOut,
+}
+
+impl HostVersion {
+    fn version(&self) -> Option<&str> {
+        match self {
+            Self::Reported(v) => Some(v),
+            _ => None,
+        }
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    text.split_whitespace().last().map(str::to_owned)
+}
+
+/// The version the stable copy reports (`worklens <v>`), if it exits
+/// within `timeout`; a host that hangs is killed.
+pub fn host_version_within(home: &Path, timeout: Duration) -> HostVersion {
+    let Ok(mut child) = Command::new(host_binary(home))
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return HostVersion::Unknown;
+    };
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return HostVersion::TimedOut;
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return HostVersion::Unknown;
+            }
+        }
+    };
+    if !status.success() {
+        return HostVersion::Unknown;
+    }
+    let mut text = String::new();
+    if let Some(mut out) = child.stdout.take() {
+        use std::io::Read;
+        let _ = out.read_to_string(&mut text);
+    }
+    text.split_whitespace()
+        .last()
+        .map_or(HostVersion::Unknown, |v| {
+            HostVersion::Reported(v.to_owned())
+        })
+}
+
+fn host_version(home: &Path) -> Option<String> {
+    host_version_within(home, HOST_VERSION_TIMEOUT)
+        .version()
+        .map(str::to_owned)
 }
 
 /// A line per detected browser, and per browser that still has our manifest.
 pub fn status(home: &Path, app_version: &str) -> Vec<StatusLine> {
     status_lines(home, app_version, host_version(home).as_deref())
+}
+
+/// [`status`] with the host's `--version` answer (to tell a hung host
+/// apart), waiting at most `timeout` for it.
+pub fn status_within(
+    home: &Path,
+    app_version: &str,
+    timeout: Duration,
+) -> (Vec<StatusLine>, HostVersion) {
+    let host = host_version_within(home, timeout);
+    (status_lines(home, app_version, host.version()), host)
 }
 
 /// `status --json` (S6's Privacy view reads it): one object with stable

@@ -3,12 +3,11 @@ import { copy } from "../copy";
 import type { SettingsAnchor } from "../layout/nav";
 import { BrowserHelper } from "./BrowserHelper";
 import { Capture } from "./Capture";
+import { Diagnostics } from "./Diagnostics";
 import { OpenRouter } from "./OpenRouter";
 import { ShowSetupChecklist } from "./ShowSetupChecklist";
 
-const placeholder = <p className="text-sm text-muted">{copy.shell.settings.placeholder}</p>;
-
-/** The titles and DOM ids (`settings-<anchor>`) are the shell's; S7 replaces the Diagnostics body. */
+/** The titles and DOM ids (`settings-<anchor>`) are the shell's; each section owns its body. */
 export const settingsSections: Record<SettingsAnchor, { title: string; body: ReactNode }> = {
   openrouter: {
     title: copy.shell.settingsSections.openrouter,
@@ -21,5 +20,5 @@ export const settingsSections: Record<SettingsAnchor, { title: string; body: Rea
   },
   "browser-helper": { title: copy.shell.settingsSections["browser-helper"], body: <BrowserHelper /> },
   capture: { title: copy.shell.settingsSections.capture, body: <Capture /> },
-  diagnostics: { title: copy.shell.settingsSections.diagnostics, body: placeholder },
+  diagnostics: { title: copy.shell.settingsSections.diagnostics, body: <Diagnostics /> },
 };
