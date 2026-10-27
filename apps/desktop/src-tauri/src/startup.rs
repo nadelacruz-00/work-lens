@@ -518,6 +518,35 @@ mod tests {
         assert_eq!(other.exit_code(), 1);
     }
 
+    /// A fresh install: logging creates the data dir before the store does,
+    /// and both stay private.
+    #[cfg(unix)]
+    #[test]
+    fn logging_first_still_leaves_private_data_and_log_dirs() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().expect("tempdir");
+        let data = data_dir(Some(home.path().as_os_str()), None).expect("data dir");
+        let logs = worklens_core::telemetry::default_log_dir_from(
+            Some(home.path().as_os_str()),
+            None,
+        )
+        .expect("log dir");
+        assert!(logs.starts_with(&data));
+        let guard = worklens_core::telemetry::open_logs(&logs, 7).expect("open logs");
+        drop(open_store(&data.join("worklens.db")).expect("store"));
+        drop(guard);
+        let mode = |p: &Path| std::fs::metadata(p).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode(&data), 0o700, "data dir");
+        assert_eq!(mode(&logs), 0o700, "logs dir");
+        let file = std::fs::read_dir(&logs)
+            .expect("logs")
+            .next()
+            .expect("a log file")
+            .expect("entry")
+            .path();
+        assert_eq!(mode(&file), 0o600, "log file");
+    }
+
     #[test]
     fn data_dir_prefers_an_absolute_xdg_data_home() {
         // Absolute on every OS (a Windows path needs a drive prefix).

@@ -86,7 +86,7 @@ struct DailyFile {
 
 impl DailyFile {
     fn open(dir: &Path, keep: usize) -> io::Result<Self> {
-        fs::create_dir_all(dir)?;
+        create_private_dirs(dir)?;
         let day = chrono::Local::now().date_naive();
         let file = Self::open_day(dir, day)?;
         Ok(Self {
@@ -98,11 +98,29 @@ impl DailyFile {
     }
 
     fn open_day(dir: &Path, day: chrono::NaiveDate) -> io::Result<File> {
-        OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(dir.join(file_name_for(day)))
+        let mut options = OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.open(dir.join(file_name_for(day)))
     }
+}
+
+/// Creates `dir` and every missing parent. On unix each created directory is
+/// 0700: logging may run before the app creates its data dir, and an
+/// existing directory keeps its mode.
+fn create_private_dirs(dir: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
 }
 
 impl Write for DailyFile {
