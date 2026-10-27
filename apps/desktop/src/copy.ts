@@ -229,6 +229,9 @@ export const copy = {
       markSent: "Mark as sent",
       filter: "Markdown",
       fileName: "worklens-{day}.md",
+      // Core's refusals of a save path (commands/studio.rs EXPORT_PATH_*).
+      pathFull: "Choose where to save the report",
+      pathMd: "Save the report as a .md file",
     },
     toasts: {
       copied: "Copied \u00b7 saved as today's final",

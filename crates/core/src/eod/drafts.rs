@@ -124,6 +124,23 @@ pub fn finalize(store: &Store, draft_id: i64, at_ms: Millis) -> Result<bool, Sto
     Ok(true)
 }
 
+/// Test support: sets `finalized_at` of `draft_id` without clearing the
+/// other rows of its day, so a day can hold two finalized rows (as an
+/// import or an older build could leave it). Returns `Ok(false)` for an
+/// unknown id.
+#[cfg(any(test, feature = "test-util"))]
+pub fn set_finalized_at_unchecked(
+    store: &Store,
+    draft_id: i64,
+    at_ms: Millis,
+) -> Result<bool, StoreError> {
+    let n = store.conn().execute(
+        "UPDATE eod_drafts SET finalized_at = ?1 WHERE id = ?2",
+        rusqlite::params![at_ms, draft_id],
+    )?;
+    Ok(n > 0)
+}
+
 /// Clear `finalized_at` on every row of `day`; returns the number of rows that
 /// were finalized (0 for an empty day).
 pub fn unfinalize(store: &Store, day: NaiveDate) -> Result<usize, StoreError> {
@@ -435,6 +452,19 @@ mod tests {
             yesterday_ref(&s, d("2026-10-23")).unwrap().unwrap().id,
             prev
         );
+    }
+
+    #[test]
+    fn unfinalize_clears_two_finalized_rows_of_a_day() {
+        let s = Store::open_in_memory().unwrap();
+        let a = add(&s, "2026-10-22", "a", 100);
+        let b = add(&s, "2026-10-22", "b", 200);
+        assert!(set_finalized_at_unchecked(&s, a, 300).unwrap());
+        assert!(set_finalized_at_unchecked(&s, b, 400).unwrap());
+        assert!(!set_finalized_at_unchecked(&s, 99, 1).unwrap());
+        assert_eq!(finalized_ids(&s, "2026-10-22"), vec![a, b]);
+        assert_eq!(unfinalize(&s, d("2026-10-22")).unwrap(), 2);
+        assert!(finalized_ids(&s, "2026-10-22").is_empty());
     }
 
     #[test]

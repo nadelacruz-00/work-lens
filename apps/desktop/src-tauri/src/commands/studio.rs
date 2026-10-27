@@ -432,7 +432,10 @@ pub async fn regenerate(
         tracing::info!("regenerate refused: not idle");
         return Err(CommandError::new("invalid_transition"));
     }
-    let (id, cancel, done) = core.begin_regenerate();
+    let Some((id, cancel, done)) = core.try_begin_regenerate() else {
+        tracing::info!("regenerate refused: quitting");
+        return Err(CommandError::new("invalid_transition"));
+    };
     drop(gate);
     let day = core.zone.today(core.clock.now_ms());
     let task_core = core.clone();
@@ -527,8 +530,36 @@ pub async fn copy_for_email(
     }
 }
 
+/// Export Markdown's copy for a path that is not absolute (mirrored in
+/// `copy.ts` as `studio.exportBar.pathFull`).
+pub const EXPORT_PATH_FULL: &str = "Choose where to save the report";
+/// ... and for another extension than `.md` / `.markdown`
+/// (`studio.exportBar.pathMd`).
+pub const EXPORT_PATH_MD: &str = "Save the report as a .md file";
+
+/// The file Export Markdown writes: `path` must be absolute; with no
+/// extension `.md` is appended; any extension but `md` / `markdown` (any
+/// case) is refused.
+fn markdown_path(path: PathBuf) -> Result<PathBuf, CommandError> {
+    if !path.is_absolute() {
+        return Err(CommandError::validation(EXPORT_PATH_FULL));
+    }
+    match path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+    {
+        None => {
+            let mut name = path.into_os_string();
+            name.push(".md");
+            Ok(PathBuf::from(name))
+        }
+        Some(ext) if ext == "md" || ext == "markdown" => Ok(path),
+        Some(_) => Err(CommandError::validation(EXPORT_PATH_MD)),
+    }
+}
+
 /// Writes the view on screen as Markdown to `path` (the save dialog's
-/// choice), then finalizes.
+/// choice, checked by [`markdown_path`]), then finalizes.
 pub async fn export_markdown(
     core: &AppCore,
     draft_id: i64,
@@ -536,6 +567,7 @@ pub async fn export_markdown(
     group: GroupKind,
     path: PathBuf,
 ) -> Result<(), CommandError> {
+    let path = markdown_path(path)?;
     let markdown = render_draft(core, draft_id, view, group, &[Format::Markdown])
         .await?
         .pop()
@@ -898,11 +930,19 @@ mod tests {
         mark_as_sent(&t.core, old).await.expect("final earlier day");
         let a = add_draft(&t, day, &sample(), T0).await;
         let b = add_draft(&t, day, &sample(), T0 + 1).await;
-        mark_as_sent(&t.core, a).await.expect("final a");
-        mark_as_sent(&t.core, b).await.expect("final b");
+        // Two finalized rows of today at once (finalize keeps one, so they
+        // are marked directly, as an import or an older build could leave).
+        t.core
+            .session
+            .with_store(|s| {
+                assert!(drafts::set_finalized_at_unchecked(s, a, T0).expect("a"));
+                assert!(drafts::set_finalized_at_unchecked(s, b, T0 + 1).expect("b"));
+            })
+            .await;
+        assert!(stored(&t, a).await.finalized_at_ms.is_some());
+        assert!(stored(&t, b).await.finalized_at_ms.is_some());
         let studio = get_studio(&t.core).await.expect("studio");
-        assert_eq!(studio.draft.as_ref().map(|d| d.id), Some(b));
-        assert_eq!(studio.draft.and_then(|d| d.finalized_at_ms), Some(T0));
+        assert_eq!(studio.draft.and_then(|d| d.finalized_at_ms), Some(T0 + 1));
 
         unmark_today(&t.core).await.expect("unmark");
         assert_eq!(stored(&t, a).await.finalized_at_ms, None);
@@ -1044,34 +1084,133 @@ mod tests {
         assert_eq!(err.code, "invalid_transition");
     }
 
+    /// Records one session with a manual task titled `title` and stops it
+    /// (pass 2 answers from the fake); the session's id.
+    async fn record_session(t: &TestCore, title: &str, minute: i64) -> i64 {
+        t.at_minute(minute);
+        let view = start_session(&t.core).await.expect("start");
+        let id = view.session_id.expect("session id");
+        let now = T0 + minute * 60_000;
+        let day = t.core.zone.today(now);
+        t.core
+            .session
+            .add_manual_task(title, 10, &day, now)
+            .await
+            .expect("manual task");
+        t.at_minute(minute + 10);
+        let before = t.sink.summaries().len();
+        t.llm.push_complete(Ok(completion()));
+        stop_and_summarize(&t.core).await.expect("stop");
+        assert!(eventually(|| t.sink.summaries().len() == before + 1).await);
+        assert!(eventually(|| t.core.cached_status().phase == "idle").await);
+        id
+    }
+
     #[tokio::test]
     async fn regenerate_sends_the_merge_day_sessions_and_the_override() {
         let t = TestCore::build();
+        let first = record_session(&t, "Morning work on Client A", 0).await;
+        let second = record_session(&t, "Afternoon work on Project B", 60).await;
+        let spans: Vec<i64> = get_studio(&t.core)
+            .await
+            .expect("studio")
+            .sessions
+            .iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(spans, vec![first, second]);
         let day = t.core.zone.today(T0);
         t.core
             .session
-            .add_manual_task("Reviewed Project B", 30, &day, T0)
+            .add_manual_task(
+                "Offline call with Example Corp",
+                15,
+                &day,
+                T0 + 120 * 60_000,
+            )
             .await
-            .expect("manual task");
+            .expect("unsessioned manual task");
         set_yesterday_ref(&t.core, "Done: edited by hand".into())
             .await
             .expect("override");
         t.llm.push_complete(Ok(completion()));
-        regenerate(&t.core, Some(vec![42]))
+        let before = t.sink.summaries().len();
+        regenerate(&t.core, Some(vec![second]))
             .await
             .expect("regenerate");
-        assert!(eventually(|| t.sink.summaries().len() == 1).await);
-        assert_eq!(t.sink.summaries()[0].outcome, "drafted");
-        let req = t.llm.requests().pop().expect("a request");
-        let body = req.user_text;
+        assert!(eventually(|| t.sink.summaries().len() == before + 1).await);
+        assert_eq!(t.sink.summaries()[before].outcome, "drafted");
+        let body = t.llm.requests().pop().expect("a request").user_text;
         assert!(
             body.contains("Done: edited by hand"),
             "the override is sent"
         );
         assert!(
-            body.contains("Reviewed Project B"),
+            body.contains("Afternoon work on Project B"),
+            "the selected session"
+        );
+        assert!(
+            !body.contains("Morning work on Client A"),
+            "the unselected session is left out"
+        );
+        assert!(
+            body.contains("Offline call with Example Corp"),
             "unsessioned manual rows stay"
         );
+    }
+
+    #[tokio::test]
+    async fn quitting_after_the_slot_is_taken_refuses_the_regenerate() {
+        let t = TestCore::build();
+        let (id, _cancel, done) = t.core.try_begin_regenerate().expect("not quitting");
+        t.core.end_regenerate(id);
+        done.finish();
+        t.core.mark_quitting();
+        assert!(
+            t.core.try_begin_regenerate().is_none(),
+            "an exit that began meanwhile wins"
+        );
+        assert!(!t.core.regenerating(), "the slot is freed");
+    }
+
+    #[tokio::test]
+    async fn export_refuses_relative_paths_and_other_extensions() {
+        let (t, _clip) = with_clipboard();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let id = add_draft(&t, today(&t), &sample(), T0).await;
+        let export =
+            |path: PathBuf| export_markdown(&t.core, id, ViewKind::Client, GroupKind::Status, path);
+        let err = export(PathBuf::from("report.md"))
+            .await
+            .expect_err("relative");
+        assert_eq!(
+            (err.code, err.message.as_str()),
+            ("validation", EXPORT_PATH_FULL)
+        );
+        for bad in ["report.html", "report.md.exe", "notes.txt"] {
+            let err = export(dir.path().join(bad)).await.expect_err(bad);
+            assert_eq!(
+                (err.code, err.message.as_str()),
+                ("validation", EXPORT_PATH_MD),
+                "{bad}"
+            );
+            assert!(!dir.path().join(bad).exists());
+        }
+        assert_eq!(
+            stored(&t, id).await.finalized_at_ms,
+            None,
+            "nothing finalized"
+        );
+        export(dir.path().join("plain"))
+            .await
+            .expect("no extension");
+        assert!(dir.path().join("plain.md").exists(), ".md appended");
+        assert!(!dir.path().join("plain").exists());
+        export(dir.path().join("Report.MARKDOWN"))
+            .await
+            .expect("markdown, any case");
+        assert!(dir.path().join("Report.MARKDOWN").exists());
+        assert_eq!(stored(&t, id).await.finalized_at_ms, Some(T0));
     }
 
     #[tokio::test]

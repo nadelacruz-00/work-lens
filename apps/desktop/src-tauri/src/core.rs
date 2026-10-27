@@ -586,6 +586,22 @@ impl AppCore {
         (id, cancel, RegenDone(tx))
     }
 
+    /// [`Self::begin_regenerate`], then `quitting` read again: an exit
+    /// whose `cancel_regenerate` ran before the slot was taken saw no run
+    /// to cancel, so the slot is freed and `None` returned. `quitting` is
+    /// set (SeqCst) before the exit takes the `regen` lock, and read here
+    /// after this call took it, so one side always sees the other.
+    pub(crate) fn try_begin_regenerate(&self) -> Option<(u64, CancelToken, RegenDone)> {
+        let (id, cancel, done) = self.begin_regenerate();
+        if self.quitting.load(Ordering::SeqCst) {
+            cancel.cancel();
+            self.end_regenerate(id);
+            done.finish();
+            return None;
+        }
+        Some((id, cancel, done))
+    }
+
     /// Frees the regenerate slot of run `id`.
     pub(crate) fn end_regenerate(&self, id: u64) {
         let mut slot = lock(&self.regen);

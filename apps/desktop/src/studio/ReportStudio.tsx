@@ -13,8 +13,29 @@ import { ExportBar } from "./ExportBar";
 import { PersonalView } from "./PersonalView";
 import { RegeneratePanel } from "./RegeneratePanel";
 
-/** "Couldn't summarise. Your events are safe." [Retry] after a failed pass 2 (the last draft stays). */
-export function FailedSummaryNotice({ summary }: { summary: SummaryEvent | null }) {
+/** Draft ids whose reveal has played in this app run (the studio remounts when the view changes). */
+const revealedDrafts = new Set<number>();
+
+/** Forgets the played reveals (tests only). */
+export function resetRevealsForTests() {
+  revealedDrafts.clear();
+}
+
+/**
+ * "Couldn't summarise. Your events are safe." [Retry] after a failed pass 2
+ * (the last draft stays). `onRetried` runs once the regenerate has started,
+ * so the studio can reload and show it.
+ */
+export function FailedSummaryNotice({
+  summary,
+  onRetried,
+  disabled = false,
+}: {
+  summary: SummaryEvent | null;
+  onRetried: () => void;
+  /** Unsaved edits: a new draft would replace the editor. */
+  disabled?: boolean;
+}) {
   const f = copy.studio.failed;
   const { busy, run } = useInFlight(null);
   const [retried, setRetried] = useState<SummaryEvent | null>(null);
@@ -24,10 +45,10 @@ export function FailedSummaryNotice({ summary }: { summary: SummaryEvent | null 
       <p className="text-sm text-text">{f.body}</p>
       <PillButton
         variant="secondary"
-        disabled={busy}
+        disabled={busy || disabled}
         onClick={() => {
           setRetried(summary);
-          void run(() => regenerate(null));
+          void run(() => regenerate(null)).then(onRetried);
         }}
       >
         {f.retry}
@@ -51,7 +72,8 @@ export function ReportStudio({ summary }: { summary: SummaryEvent | null }) {
   const [editing, setEditing] = useState(false);
   const [dirty, setDirty] = useState(false);
   const [version, setVersion] = useState(0);
-  const [revealed, setRevealed] = useState(false);
+  const [settled, setSettled] = useState(false);
+  const [revealId, setRevealId] = useState<number | null>(null);
   const unmark = useInFlight(null);
   const cancel = useInFlight(null);
 
@@ -63,14 +85,21 @@ export function ReportStudio({ summary }: { summary: SummaryEvent | null }) {
   useEffect(load, [load, summary]);
 
   const draft = studio?.draft ?? null;
+  const draftId = draft?.id ?? null;
   const regenerating = studio?.regenerating ?? false;
-  const reveal =
-    !revealed && summary?.source === "stop" && summary.outcome === "drafted" && draft !== null && summary.draftId === draft.id;
-  const settle = () => setRevealed(true);
+  // The reveal plays once per draft a Stop produced, per app run.
+  useEffect(() => {
+    if (draftId === null || summary?.source !== "stop" || summary.outcome !== "drafted") return;
+    if (summary.draftId !== draftId || revealedDrafts.has(draftId)) return;
+    revealedDrafts.add(draftId);
+    setRevealId(draftId);
+  }, [draftId, summary]);
+  const reveal = !settled && revealId !== null && revealId === draftId;
+  const settle = () => setSettled(true);
 
   return (
     <section aria-label={s.label} className="flex min-w-0 flex-col gap-4">
-      <FailedSummaryNotice summary={summary} />
+      <FailedSummaryNotice summary={summary} onRetried={load} disabled={dirty} />
       {draft && (
         <div className="relative flex flex-col gap-4">
           {regenerating && (
@@ -171,6 +200,7 @@ export function ReportStudio({ summary }: { summary: SummaryEvent | null }) {
           yesterdayRef={studio.yesterdayRef}
           sessions={studio.sessions}
           regenerating={regenerating}
+          unsaved={dirty}
           onChanged={load}
         />
       )}

@@ -5,7 +5,8 @@ import type { DraftView, SectionView, StudioView, SummaryEvent } from "../ipc/ty
 import { matchShortcut, runShortcut } from "../layout/shortcuts";
 import { NoticeHost } from "../notices/NoticeHost";
 import { installBridgeMock, type BridgeMock } from "../test/bridge-mock";
-import { ReportStudio } from "./ReportStudio";
+import { ExportBar } from "./ExportBar";
+import { ReportStudio, resetRevealsForTests } from "./ReportStudio";
 
 vi.mock("../ipc/bridge");
 
@@ -93,6 +94,7 @@ function reducedMotion(reduce: boolean) {
 
 beforeEach(() => {
   bridge = installBridgeMock();
+  resetRevealsForTests();
   reducedMotion(false);
   setup();
 });
@@ -252,6 +254,58 @@ describe("ReportStudio", () => {
     expect(screen.getByText("Finalized 17:42 ·")).toBeInTheDocument();
   });
 
+  it("an export path core refuses toasts its reason", async () => {
+    vi.mocked(pickMarkdownPath).mockResolvedValueOnce("/home/user/report.html");
+    bridge.handle("export_markdown", () =>
+      Promise.reject({ code: "validation", message: "Save the report as a .md file" }),
+    );
+    await mount();
+    fireEvent.click(button("Export Markdown"));
+    await flush();
+    await flush();
+    expect(screen.getByText("Save the report as a .md file")).toBeInTheDocument();
+    expect(screen.queryByText("Exported · saved as today's final")).toBeNull();
+    expect(button("Export Markdown")).toBeEnabled();
+  });
+
+  it("the clipboard fallback closes when the view, grouping or draft changes", async () => {
+    bridge.handle("copy_for_email", () => ({ copied: false, text: "Completed" }));
+    const panel = () => screen.queryByRole("group", { name: "Couldn't reach the clipboard; copy from here" });
+    await mount();
+    fireEvent.click(button("Copy for Email"));
+    await flush();
+    expect(panel()).not.toBeNull();
+    fireEvent.click(screen.getByRole("radio", { name: "By Project" }));
+    expect(panel()).toBeNull();
+    fireEvent.click(button("Copy for Email"));
+    await flush();
+    expect(panel()).not.toBeNull();
+    fireEvent.click(screen.getByRole("radio", { name: "Personal" }));
+    expect(panel()).toBeNull();
+    fireEvent.click(screen.getByRole("radio", { name: "Client" }));
+    fireEvent.click(button("Copy for Email"));
+    await flush();
+    expect(panel()).not.toBeNull();
+  });
+
+  it("the clipboard fallback closes when the draft changes", async () => {
+    bridge.handle("copy_for_email", () => ({ copied: false, text: "Completed" }));
+    const panel = () => screen.queryByRole("group", { name: "Couldn't reach the clipboard; copy from here" });
+    const bar = (draftId: number) => (
+      <NoticeHost>
+        <ExportBar draftId={draftId} day="2025-10-23" view="client" group="status" locked={false} unsaved={false} onFinalized={() => {}} />
+      </NoticeHost>
+    );
+    const r = render(bar(7));
+    await flush();
+    fireEvent.click(button("Copy for Email"));
+    await flush();
+    expect(panel()).not.toBeNull();
+    // A regenerate finished: the old text must not be marked as sent on the new draft.
+    r.rerender(bar(8));
+    expect(panel()).toBeNull();
+  });
+
   it("export uses the dialog path and toasts", async () => {
     vi.mocked(pickMarkdownPath).mockResolvedValueOnce(null).mockResolvedValueOnce("/home/user/report.md");
     bridge.handle("export_markdown", () => null);
@@ -273,13 +327,49 @@ describe("ReportStudio", () => {
   });
 
   it("failed summary keeps the draft and offers Retry", async () => {
-    bridge.handle("regenerate", () => null);
+    bridge.handle("regenerate", () => {
+      current = studio({ regenerating: true });
+      return null;
+    });
     await mount({ source: "stop", outcome: "failed", draftId: null, error: "server" });
     expect(screen.getByText("Couldn't summarise. Your events are safe.")).toBeInTheDocument();
     expect(screen.getByText("Shipped the Client A report")).toBeInTheDocument();
     fireEvent.click(button("Retry"));
     await flush();
+    await flush();
     expect(calls("regenerate")).toEqual([{ cmd: "regenerate", args: { sessions: null } }]);
+    // The studio reloads: the run shows and nothing can finalize meanwhile.
+    expect(screen.getByText("Regenerating…")).toBeInTheDocument();
+    expect(screen.getByTestId("draft-body")).toHaveStyle({ opacity: "0.5" });
+    expect(button("Copy for Email")).toBeDisabled();
+    expect(button("Export Markdown")).toBeDisabled();
+    expect(button("Mark as sent")).toBeDisabled();
+    expect(runShortcut("copyForEmail")).toBe(false);
+    expect(screen.queryByText("Couldn't summarise. Your events are safe.")).toBeNull();
+  });
+
+  it("Regenerate reloads the studio and locks the export bar", async () => {
+    bridge.handle("regenerate", () => {
+      current = studio({ regenerating: true });
+      return null;
+    });
+    await mount();
+    fireEvent.click(button("Regenerate"));
+    await flush();
+    await flush();
+    expect(screen.getByText("Regenerating…")).toBeInTheDocument();
+    expect(button("Copy for Email")).toBeDisabled();
+    expect(button("Regenerate")).toBeDisabled();
+  });
+
+  it("Regenerate and Retry are off while edits are unsaved", async () => {
+    await mount({ source: "stop", outcome: "failed", draftId: null, error: "server" });
+    fireEvent.click(button("Edit"));
+    expect(button("Regenerate")).toBeEnabled();
+    expect(button("Retry")).toBeEnabled();
+    fireEvent.change(screen.getByLabelText("Completed item 1"), { target: { value: "Edited" } });
+    expect(button("Regenerate")).toBeDisabled();
+    expect(button("Retry")).toBeDisabled();
   });
 
   it("Yesterday's Ref saves on blur and Reset appears for an override", async () => {
@@ -420,6 +510,16 @@ describe("ReportStudio", () => {
     expect(completed).toHaveClass("wl-reveal");
     expect(completed?.style.getPropertyValue("--wl-stagger")).toBe("0");
     expect(inProgress?.style.getPropertyValue("--wl-stagger")).toBe("1");
+  });
+
+  it("the reveal plays once per draft", async () => {
+    const stop: SummaryEvent = { source: "stop", outcome: "drafted", draftId: 7, error: null };
+    const first = await mount(stop);
+    expect(screen.getByRole("heading", { name: "Completed" }).parentElement).toHaveClass("wl-reveal");
+    first.unmount();
+    // Leaving the Live view and coming back.
+    await mount(stop);
+    expect(screen.getByRole("heading", { name: "Completed" }).parentElement).not.toHaveClass("wl-reveal");
   });
 
   it("no reveal on an ordinary open", async () => {

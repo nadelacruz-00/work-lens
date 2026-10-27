@@ -1,10 +1,10 @@
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { PillButton } from "../components/primitives/PillButton";
 import { copy } from "../copy";
 import { fill } from "../format";
 import { pickMarkdownPath } from "../ipc/bridge";
 import { copyForEmail, exportMarkdown, markAsSent } from "../ipc/commands";
-import type { GroupKind, ViewKind } from "../ipc/types";
+import type { CommandError, GroupKind, ViewKind } from "../ipc/types";
 import { useShortcut } from "../layout/shortcuts";
 import { useInFlight } from "../live/useInFlight";
 import { useToast } from "../notices/NoticeHost";
@@ -41,6 +41,8 @@ export function ExportBar({
   const { busy, run } = useInFlight(null);
   const [fallback, setFallback] = useState<string | null>(null);
   const copyEnabled = !locked && !unsaved && !busy;
+  // The fallback text belongs to one draft and view; Mark as sent must not land on another.
+  useEffect(() => setFallback(null), [draftId, view, group]);
 
   const copyNow = useCallback(() => {
     void run(() => copyForEmail(draftId, view, group)).then((r) => {
@@ -61,7 +63,15 @@ export function ExportBar({
     void run(async () => {
       const path = await pickMarkdownPath(fill(e.fileName, { day }), e.filter);
       if (!path) return false;
-      await exportMarkdown(draftId, view, group, path);
+      try {
+        await exportMarkdown(draftId, view, group, path);
+      } catch (err) {
+        // A path core refuses (not absolute, not .md) says why; anything else toasts its code.
+        const refused = err as Partial<CommandError> | null;
+        if (refused?.code !== "validation" || typeof refused.message !== "string") throw err;
+        toast.push(refused.message);
+        return false;
+      }
       return true;
     }).then((done) => {
       if (!done) return;

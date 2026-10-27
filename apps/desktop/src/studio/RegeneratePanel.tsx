@@ -20,11 +20,14 @@ export function RegeneratePanel({
   yesterdayRef,
   sessions,
   regenerating,
+  unsaved,
   onChanged,
 }: {
   yesterdayRef: YesterdayRefView | null;
   sessions: SessionSpan[];
   regenerating: boolean;
+  /** Unsaved editor edits: the new draft would drop them, so Regenerate is off. */
+  unsaved: boolean;
   onChanged: () => void;
 }) {
   const r = copy.studio.regenerate;
@@ -123,7 +126,7 @@ export function RegeneratePanel({
         </fieldset>
       )}
       <div>
-        <PillButton variant="secondary" disabled={regenerating || busy || (merge && checked.length === 0)} onClick={go}>
+        <PillButton variant="secondary" disabled={regenerating || unsaved || busy || (merge && checked.length === 0)} onClick={go}>
           {r.button}
         </PillButton>
       </div>

@@ -83,7 +83,8 @@ export function StudioRail({
       {mode === "recording" && !idle && phase !== "summarizing" && <p className="text-sm text-muted">{r.recording}</p>}
       {mode === "recording" && idle && (
         <>
-          <FailedSummaryNotice summary={summary} />
+          {/* No draft to show a run on: the summary event moves the workspace on. */}
+          <FailedSummaryNotice summary={summary} onRetried={() => undefined} />
           <h2 className="font-serif text-xl font-semibold text-text">{r.emptyTitle}</h2>
           <p className="text-sm text-text">{r.emptyBody}</p>
           <div className="flex flex-wrap gap-2">
