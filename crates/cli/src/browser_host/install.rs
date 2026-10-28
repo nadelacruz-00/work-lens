@@ -356,7 +356,9 @@ pub fn status(home: &Path, app_version: &str) -> Vec<StatusLine> {
 }
 
 /// [`status`] with the host's `--version` answer (to tell a hung host
-/// apart), waiting at most `timeout` for it.
+/// apart), waiting at most `timeout` for it. Only the Linux-only doctor
+/// calls it.
+#[cfg(target_os = "linux")]
 pub fn status_within(
     home: &Path,
     app_version: &str,

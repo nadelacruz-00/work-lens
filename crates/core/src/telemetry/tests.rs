@@ -234,6 +234,8 @@ fn each_audit_kind_writes_one_line_without_secret_values() {
     assert_eq!(key_line["level"], "INFO");
 }
 
+// XDG/HOME semantics only; the Windows/macOS data dir is a recorded carry-forward.
+#[cfg(unix)]
 #[test]
 fn the_default_log_dir_is_under_the_data_dir() {
     use std::ffi::OsStr;

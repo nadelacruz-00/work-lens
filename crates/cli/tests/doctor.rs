@@ -149,7 +149,10 @@ async fn a_present_extension_is_never_paired_and_the_bundle_hides_user_content()
     assert_eq!(data_files(&dir.path().join("data")), before);
 
     let mut archive = zip::ZipArchive::new(std::fs::File::open(&zip_path).unwrap()).unwrap();
-    let mut names: Vec<String> = archive.file_names().map(str::to_owned).collect();
+    let mut names: Vec<String> = archive
+        .file_names()
+        .map(|n| n.unwrap().into_owned())
+        .collect();
     names.sort();
     assert_eq!(names.len(), 7 + 3, "{names:?}");
     assert!(names.contains(&"logs/worklens-2026-10-09.json".to_owned()));

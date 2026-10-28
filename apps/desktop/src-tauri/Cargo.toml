@@ -34,7 +34,7 @@ worklens-platform-linux-gnome.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-zip = { version = "=8.6.0", default-features = false }
+zip = { version = "=9.0.3", default-features = false }
 worklens-core = { workspace = true, features = ["tokio", "test-util"] }
 worklens-platform = { workspace = true, features = ["test-util"] }
 
