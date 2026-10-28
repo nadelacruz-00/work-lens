@@ -3,7 +3,9 @@ import type { ButtonHTMLAttributes, Ref } from "react";
 export type PillVariant = "primary" | "secondary" | "quiet";
 
 const VARIANT: Record<PillVariant, string> = {
-  primary: "bg-accent text-text border border-transparent",
+  // Canvas (cream) text on accent, by design decision 2026-10-28. At 3.2:1 it is
+  // below AA for 14 px text; accepted for the brand look, and the label is bold.
+  primary: "bg-accent text-canvas border border-transparent",
   secondary: "bg-transparent text-text border border-text",
   quiet: "bg-transparent text-accent-ink border border-transparent",
 };
