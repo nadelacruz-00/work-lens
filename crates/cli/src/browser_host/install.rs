@@ -890,6 +890,9 @@ mod tests {
         assert!(h.ends_with("rel/home"));
     }
 
+    // Linux-only: APFS on macOS refuses to create a directory whose name is not
+    // valid UTF-8 ("Illegal byte sequence"), so the setup itself fails there.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_non_utf8_home_is_an_error_not_a_panic() {
         use std::os::unix::ffi::OsStrExt;
