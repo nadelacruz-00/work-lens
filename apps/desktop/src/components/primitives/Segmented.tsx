@@ -55,7 +55,7 @@ export function Segmented<T extends string>({
             onClick={() => onChange(o.value)}
             onKeyDown={(e) => onKeyDown(e, i)}
             className={`wl-focus rounded-full px-4 py-1.5 text-sm font-semibold transition-colors duration-[120ms] ${
-              checked ? "bg-accent text-text" : "text-muted"
+              checked ? "bg-accent text-canvas" : "text-muted"
             }`}
           >
             {o.label}

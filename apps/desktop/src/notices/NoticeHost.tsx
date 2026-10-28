@@ -338,8 +338,10 @@ function ModalView(props: {
           </button>
           <button
             type="button"
-            className={`wl-focus h-10 rounded-full border px-5 text-sm font-semibold text-text ${
-              request.tone === "coral" ? "border-coral bg-coral-surface" : "border-transparent bg-accent"
+            className={`wl-focus h-10 rounded-full border px-5 text-sm font-semibold ${
+              request.tone === "coral"
+                ? "border-coral bg-coral-surface text-text"
+                : "border-transparent bg-accent text-canvas"
             }`}
             onClick={() => onClose(request.id, true)}
           >
