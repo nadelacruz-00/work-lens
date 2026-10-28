@@ -1,12 +1,12 @@
 chrome_wayland=pending chrome_xwayland=pending double_click_maximise=pending edge_resize=pending
-close_routing=pending no_tray_modal=pending exit_paths=pending tray=pending own_wm_class=pending second_launch=pending hidden_window_returns=pending
-startup=pending dialogs=pending modal_focus=pending layout=pending screenshots=pending suspend_wake=pending suspend_timed_pause=pending lock_unlock=pending
-reduced_motion=pending idle_cpu_pct=pending orca=pending inspector_release=pending browser_latency=pending extension_reenable=pending openrouter_link=pending crash_lost_frames=pending
-s6b_reinstall=pending s6b_orca=pending s6b_zen_step4=pending s6b_picker=pending s6b_picker_extension_off=pending s6b_unhide=pending s6b_hidden_restart=pending s6b_helper_install=pending s6b_helper_status=pending s6b_copy_html=pending s6b_copy_plain=pending s6b_copy_fallback=pending s6b_export=pending s6b_calendar_today=pending s6b_cap_lower=pending s6b_cap_raise=pending s6b_screenshots=pending
+close_routing=partial no_tray_modal=pending exit_paths=pending tray=partial own_wm_class=pending second_launch=pending hidden_window_returns=pending
+startup=pass dialogs=pending modal_focus=pending layout=pending screenshots=pending suspend_wake=pending suspend_timed_pause=pending lock_unlock=partial
+reduced_motion=pending idle_cpu_pct=pending orca=pending inspector_release=pending browser_latency=pending extension_reenable=partial openrouter_link=pending crash_lost_frames=pending
+s6b_reinstall=partial s6b_orca=pending s6b_zen_step4=pending s6b_picker=partial s6b_picker_extension_off=pending s6b_unhide=pending s6b_hidden_restart=pending s6b_helper_install=pending s6b_helper_status=pending s6b_copy_html=partial s6b_copy_plain=pending s6b_copy_fallback=pending s6b_export=partial s6b_calendar_today=pending s6b_cap_lower=pending s6b_cap_raise=pending s6b_screenshots=pending
 
 # Desktop shell manual checklist
 
-Lines 1 to 5 of this file are the results of the checks below. Each one needs a real GNOME session, a screen, the WorkLens GNOME Shell extension and a browser, so none of it runs in the test suite (the tests cover the same logic against fakes). Replace each `pending` with `pass`, `fail` or a value, and put notes under [Results](#results).
+Lines 1 to 5 of this file are the results of the checks below. Each one needs a real GNOME session, a screen, the WorkLens GNOME Shell extension and a browser, so none of it runs in the test suite (the tests cover the same logic against fakes). Replace each `pending` with `pass`, `fail` or a value, and put notes under [Results](#results). `partial` means the main promise held but some sub-checks of that step were not done yet; the notes say which.
 
 Related probes, run in the same session:
 
@@ -16,6 +16,8 @@ Related probes, run in the same session:
 ## Before you start
 
 Prerequisites: GNOME Shell on Wayland, the WorkLens extension installed, enabled and showing `State: ACTIVE` (gnome-capture.md, step 1), the WebKitGTK and Tauri build dependencies, and a Rust toolchain. Commands run from the repository root unless a step says otherwise. `npm` below means `COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack npm@10.9.2`.
+
+Quickest: `scripts/dev-up.sh` builds and starts everything for a debug run (see the README); the steps below build the release app instead. Make sure `rustc --version` is 1.95 or newer (rustup's `~/.cargo/bin` first on `PATH`).
 
 Build once:
 
@@ -364,3 +366,44 @@ WorkLens commit (git rev-parse --short HEAD):
 | 12 | Calendar today during a recording matches `worklens day` |  | n/a |  |
 | 12 | Spending cap lowered below spend pauses capture; raised resumes; other pauses untouched |  | n/a |  |
 | 12 | One screenshot per screen at 1440 and 1024 px for the S6b PR |  | n/a |  |
+
+### Run 1: 2026-10-28 (first real session)
+
+```
+date: 2026-10-28
+uname -r: 7.3.0-rc5-sm8750-themojoman-lab-43-pr-dual-pump (aarch64, Qualcomm GPU)
+gnome-shell --version: (not recorded)
+webkit2gtk version (pkg-config --modversion webkit2gtk-4.1): 2.52.6
+extension version (gnome-extensions info worklens@nadelacruz-00.github.io | grep -i version): 0.1.0, State: ACTIVE
+WorkLens commit (git rev-parse --short HEAD): efaa0c9 (v2/s8-release)
+```
+
+Started with `scripts/dev-up.sh` (Vite dev server plus `cargo run -p worklens-desktop`, debug build), normal data directory, Chromium work profile approved.
+
+| Section | Check | Wayland | Note |
+|---------|-------|---------|------|
+| 1 | The app starts and opens the window | pass | Via the Vite dev server and `cargo run`, not `npm run tauri dev`. |
+| 4 | Recording: close hides the window; the panel icon brings it back | partial | First-close toast, Alt+F4, Ctrl+W and the idle quit not checked yet. |
+| 5 | Open WorkLens from the panel icon | partial | Menu items, icons, labels, Pause and Resume not checked yet. |
+| 11 | Lock for a minute while recording: capture pauses and resumes, no crash | partial | The 2-minute lock and the row split at unlock not checked yet. |
+| 11 | Extension disabled mid-session: "Extension not running", "Degraded"; enabled again: pairs again by itself | partial | Timeline continuity, panel icon state and the paused case not checked yet. |
+| 12 | Reinstall the extension zip and log out and in; Privacy lists hidden apps | partial | The live idle threshold change not checked yet. |
+| 12 | Picker: "<app> hidden" toast, app in Hidden apps, later rows "Hidden app" with no title | partial | The status bar while picking not checked yet. |
+| 12 | Copy for Email into a mail client keeps headings and bullets; header gains "Finalized HH:MM · Unmark"; Unmark works | partial | Paste into a plain-text editor not checked yet. |
+| 12 | Export Markdown through the save dialog | partial | Extension appended and the overwrite prompt not checked yet. |
+
+Also passed in this run, outside the numbered steps:
+
+- Start recording: the evidence line showed "Last capture HH:MM · <app>" within a minute; the feed filled; browser rows carried tab titles only for the approved profile.
+- An offline task appeared in the feed straight away.
+- Stop & Summarize showed "Summarising · batch k of n", then a draft. Client view: no clock times, every project of 15 minutes or more listed. Personal view: per-project durations plus Hidden and Away. The hidden app's title appeared nowhere.
+- Regenerate twice quickly left one new draft; Copy was disabled while it ran.
+- An edited Yesterday's Ref was used by the next Regenerate.
+- Costs showed the month's spend with Recording and Summary rows.
+- Settings → Diagnostics: counters rose; "Export diagnostics bundle" saved a zip.
+
+Found while setting up (fixed or documented):
+
+- A system Rust older than 1.95 on `PATH` fails the build: put `~/.cargo/bin` first (see the README).
+- Starting the app with a different `XDG_DATA_HOME` from the GNOME session makes pairing fail ("Pairing failed; reinstall extension"), because the app and the extension then read different pair files. Use the normal data directory outside section 2.
+- The desktop app crashed at start (segfault) on several launches right after the extension was first enabled. It started normally on later launches and the cause was not found; if it happens again, record a backtrace with `gdb -batch -ex run -ex 'thread apply all bt 25' --args target/debug/worklens-desktop`.

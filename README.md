@@ -28,6 +28,20 @@ Residual risk: the pairing token that lets the GNOME extension talk to the app i
 
 See `docs/TROUBLESHOOTING.md` for what each notice means and `worklens doctor` for a health check.
 
+## Running WorkLens locally
+
+One command builds and starts everything (the frontend, the CLI sidecar, the GNOME Shell extension, the browser helper and browser extension, a `worklens doctor` health check, then the Vite dev server and the desktop app):
+
+```sh
+scripts/dev-up.sh            # options: --no-gnome --no-browser --skip-build --open-browser
+```
+
+It changes your real desktop: it installs the GNOME extension (log out and back in after the first install), writes the browser helper to `~/.local/bin` with native-messaging manifests, and runs the app against your keyring. Browsers don't let scripts load extensions, so it prints the steps for that. Ctrl+C stops the app and the dev server.
+
+- Use rustup's toolchain: a distribution Rust older than 1.95 earlier on `PATH` fails the build. Add `. "$HOME/.cargo/env"` to your shell profile, or run `export PATH="$HOME/.cargo/bin:$PATH"`.
+- Don't start the app with a custom `XDG_DATA_HOME`: the app and the GNOME extension then look for different pair files and pairing fails ("Pairing failed; reinstall extension").
+- The `gtk.css ... 'var' is not a valid color name` warnings come from your desktop theme and are harmless.
+
 ## Running the checks locally
 
 Build the frontend first, because the Tauri crate embeds `apps/desktop/dist`:
