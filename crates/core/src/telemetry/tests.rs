@@ -234,6 +234,8 @@ fn each_audit_kind_writes_one_line_without_secret_values() {
     assert_eq!(key_line["level"], "INFO");
 }
 
+// XDG/HOME semantics only; the Windows/macOS data dir is a recorded carry-forward.
+#[cfg(unix)]
 #[test]
 fn the_default_log_dir_is_under_the_data_dir() {
     use std::ffi::OsStr;
@@ -365,4 +367,44 @@ fn an_unopenable_log_dir_is_an_error_not_a_panic() {
     let file = tempfile::NamedTempFile::new().expect("file");
     // A path below a regular file cannot be created.
     assert!(open_logs(&file.path().join("logs"), 7).is_err());
+}
+
+#[test]
+fn a_timing_line_carries_only_the_span_elapsed_ms_and_ok() {
+    let (_dir, lines, _) = logs(|| {
+        log_elapsed(SPAN_PASS2, std::time::Instant::now());
+    });
+    let line = lines
+        .iter()
+        .find(|l| l["fields"]["span"] == "pass2")
+        .expect("the timing line");
+    assert_eq!(line["level"], "INFO");
+    assert!(
+        line["fields"]["elapsed_ms"]
+            .as_f64()
+            .is_some_and(|ms| ms >= 0.0)
+    );
+    let keys: Vec<_> = line["fields"].as_object().expect("fields").keys().collect();
+    assert_eq!(line["fields"]["ok"], true);
+    assert_eq!(keys.len(), 4, "{keys:?}");
+}
+
+#[test]
+fn a_failed_timing_line_says_ok_false() {
+    let (_dir, lines, _) = logs(|| {
+        log_elapsed_ok(SPAN_CAPTURE, std::time::Instant::now(), false);
+    });
+    let line = lines
+        .iter()
+        .find(|l| l["fields"]["span"] == "capture")
+        .expect("the timing line");
+    assert_eq!(line["fields"]["ok"], false);
+    let mut keys: Vec<_> = line["fields"]
+        .as_object()
+        .expect("fields")
+        .keys()
+        .cloned()
+        .collect();
+    keys.sort();
+    assert_eq!(keys, ["elapsed_ms", "message", "ok", "span"]);
 }

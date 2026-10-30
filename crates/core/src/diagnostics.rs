@@ -139,7 +139,7 @@ mod tests {
             let mut f = archive.by_index(i).unwrap();
             let mut data = Vec::new();
             f.read_to_end(&mut data).unwrap();
-            out.push((f.name().to_owned(), data));
+            out.push((f.name().unwrap().into_owned(), data));
         }
         out.sort();
         out

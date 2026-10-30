@@ -1,0 +1,231 @@
+name: release
+
+# Tag-driven. Builds the AppImage and .deb for x86_64 and aarch64 into a DRAFT
+# release (nothing is published until a human publishes it), packs both
+# extensions, then smoke-tests the built bundles. Linux only (CEO D6).
+on:
+  push:
+    tags: ['v*']
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  draft:
+    name: draft release
+    timeout-minutes: 5
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    outputs:
+      release_id: ${{ steps.create.outputs.release_id }}
+    steps:
+      # The tag must name the version the bundles will carry. Tauri takes the
+      # version from tauri.conf.json when set, else from the Cargo package, which
+      # inherits the workspace version.
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the tag against the app version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          want="${TAG#v}"
+          cargo_version="$(sed -n '/^\[workspace.package\]/,/^\[/{s/^version *= *"\(.*\)"/\1/p}' Cargo.toml | head -n1)"
+          conf_version="$(jq -r '.version // empty' apps/desktop/src-tauri/tauri.conf.json)"
+          echo "tag=$want cargo=$cargo_version tauri.conf=${conf_version:-<unset>}"
+          test -n "$cargo_version"
+          test "$want" = "$cargo_version"
+          if [ -n "$conf_version" ]; then test "$want" = "$conf_version"; fi
+
+      # One job creates the draft so the matrix builds below never race to. On a
+      # re-run of the whole workflow the existing draft for the tag is reused.
+      - name: Create the draft release
+        id: create
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          find_id() {
+            gh api "repos/$GITHUB_REPOSITORY/releases" --paginate -q ".[] | select(.tag_name == \"$TAG\" and .draft) | .id" | head -n1
+          }
+          id="$(find_id)"
+          if [ -z "$id" ]; then
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "WorkLens $TAG" --notes "Draft. Review the artifacts, then publish."
+            id="$(find_id)"
+          fi
+          test -n "$id"
+          echo "release_id=$id" >> "$GITHUB_OUTPUT"
+
+  bundle:
+    name: bundle (${{ matrix.arch }})
+    needs: draft
+    timeout-minutes: 90
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
+    env:
+      # linuxdeploy's bundled strip fails on newer binutils.
+      NO_STRIP: "true"
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: x86_64
+          - os: ubuntu-24.04-arm
+            arch: aarch64
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config file libwebkit2gtk-4.1-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev libgtk-3-dev libssl-dev librsvg2-dev libxdo-dev libayatana-appindicator3-dev patchelf
+
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+
+      # dtolnay/rust-toolchain has no exact release tags; pinned by commit (v1).
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@v2.9.3
+
+      - name: Install npm dependencies
+        working-directory: apps/desktop
+        run: npm ci
+
+      # Tauri's externalBin needs binaries/worklens-<triple> before the build.
+      - name: Build the native host sidecar
+        run: scripts/prepare-sidecar.sh
+
+      - name: Build and upload the bundles
+        uses: tauri-apps/tauri-action@action-v1.0.0
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        with:
+          projectPath: apps/desktop
+          releaseId: ${{ needs.draft.outputs.release_id }}
+          args: --bundles appimage,deb
+
+      - name: Collect bundles for the smoke job
+        run: |
+          mkdir -p bundles
+          cp target/release/bundle/appimage/*.AppImage target/release/bundle/deb/*.deb bundles/
+
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: bundles-${{ matrix.arch }}
+          path: bundles/*
+          if-no-files-found: error
+
+  extensions:
+    name: extensions
+    needs: draft
+    timeout-minutes: 15
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gnome-shell libglib2.0-bin zip
+
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: extensions/browser/package-lock.json
+
+      - name: Pack the GNOME Shell extension
+        run: extensions/gnome-shell/pack.sh
+
+      - name: Pack the browser extension
+        working-directory: extensions/browser
+        run: |
+          npm ci
+          npm run build
+          ./pack.sh
+
+      - name: Upload to the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber \
+            extensions/gnome-shell/dist/*.shell-extension.zip \
+            extensions/browser/dist/worklens-chromium.zip \
+            extensions/browser/dist/worklens-firefox.xpi
+
+  smoke:
+    name: smoke (${{ matrix.arch }})
+    needs: bundle
+    # Run even when the other arch's bundle failed: a missing artifact then
+    # fails only its own leg, at the download step.
+    if: ${{ !cancelled() }}
+    timeout-minutes: 20
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: x86_64
+          - os: ubuntu-24.04-arm
+            arch: aarch64
+    steps:
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: bundles-${{ matrix.arch }}
+          path: bundles
+
+      - name: Install the AppImage runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb libwebkit2gtk-4.1-0 libfuse2t64
+
+      # The desktop binary has no --version flag: extract the AppImage and run
+      # the bundled sidecar's --version, then start the app under xvfb. It must
+      # still be running at the timeout (124) or exit cleanly; any other exit
+      # means it crashed on startup.
+      - name: AppImage smoke under xvfb
+        run: |
+          chmod +x bundles/*.AppImage
+          (cd bundles && ./*.AppImage --appimage-extract >/dev/null)
+          sidecar="$(find bundles/squashfs-root -type f -path '*/usr/bin/worklens' | head -n1)"
+          test -n "$sidecar"
+          "$sidecar" --version
+          status=0
+          timeout 20 xvfb-run -a bundles/squashfs-root/AppRun || status=$?
+          if [ "$status" -ne 0 ] && [ "$status" -ne 124 ]; then
+            echo "AppImage exited with $status" >&2
+            exit 1
+          fi
+
+      # ubuntu:24.04 is the clean-system floor: the .deb must pull in what it needs.
+      - name: .deb install and doctor in ubuntu:24.04
+        run: |
+          docker run --rm -e DEBIAN_FRONTEND=noninteractive -e TZ=Etc/UTC \
+            -v "$PWD/bundles:/bundles:ro" ubuntu:24.04 bash -euxc '
+            apt-get update
+            apt-get install -y /bundles/*.deb
+            worklens --version
+            worklens doctor --offline
+          '

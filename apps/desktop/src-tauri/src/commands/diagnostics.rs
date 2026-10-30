@@ -208,7 +208,7 @@ mod tests {
             let mut f = archive.by_index(i).expect("entry");
             let mut text = String::new();
             f.read_to_string(&mut text).expect("utf8");
-            out.push((f.name().to_owned(), text));
+            out.push((f.name().unwrap().into_owned(), text));
         }
         out.sort();
         out

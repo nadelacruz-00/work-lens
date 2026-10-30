@@ -1,5 +1,5 @@
 dialogs=pending frames=pending leaks=pending
-tauri_dev=pending
+tauri_dev=pass
 browser_focus_latency_ms=pending
 
 # GNOME capture probe

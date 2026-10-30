@@ -1,6 +1,6 @@
 # Contributing
 
-Before opening a PR run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`
+Before opening a PR run `PROFILE=debug scripts/prepare-sidecar.sh` once (the desktop crate needs the CLI sidecar to build), then `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`
 and `cargo test --workspace`.
 
 ## Prompt changes

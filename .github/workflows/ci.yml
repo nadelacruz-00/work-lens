@@ -47,6 +47,11 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Sidecar config checks
+        if: matrix.os == 'ubuntu-24.04'
+        shell: bash
+        run: scripts/test-sidecar-config.sh
+
       - name: Install npm dependencies
         working-directory: apps/desktop
         shell: bash
@@ -61,6 +66,13 @@ jobs:
         working-directory: apps/desktop
         shell: bash
         run: npm test
+
+      # tauri-build requires the externalBin sidecar to exist for every cargo build of the desktop crate.
+      - name: Prepare the sidecar
+        shell: bash
+        env:
+          PROFILE: debug
+        run: scripts/prepare-sidecar.sh
 
       - name: cargo fmt
         if: matrix.os == 'ubuntu-24.04'

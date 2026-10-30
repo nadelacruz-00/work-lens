@@ -4,7 +4,7 @@ Working notes for anyone (human or automated) changing WorkLens V2: where things
 
 ## Layout and commands
 
-See the README for the workspace table and the check commands. In short: build `apps/desktop` first (`npm run build`), then `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `npm test` in `apps/desktop`. `worklens doctor` prints the health of the extension, pair-file, keystore, browser-host, ipc-socket and database checks (read-only). User-facing explanations of every notice are in `docs/TROUBLESHOOTING.md`; the state matrix is in `docs/design-states.md`.
+See the README for the workspace table and the check commands. In short: build `apps/desktop` first (`npm run build`), run `PROFILE=debug scripts/prepare-sidecar.sh` once (the desktop crate's build script needs `apps/desktop/src-tauri/binaries/worklens-<host-triple>`; without it `--workspace` commands and `tauri dev` fail on a fresh checkout), then `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `npm test` in `apps/desktop`. `worklens doctor` prints the health of the extension, pair-file, keystore, browser-host, ipc-socket and database checks (read-only). User-facing explanations of every notice are in `docs/TROUBLESHOOTING.md`; the state matrix is in `docs/design-states.md`.
 
 ## Where data lives
 

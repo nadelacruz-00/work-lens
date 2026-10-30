@@ -223,6 +223,7 @@ impl Session {
         // The records live here, not in the pass-2 future, so a cancel that
         // drops the future keeps the attempts already made.
         let mut calls = Vec::new();
+        let started = std::time::Instant::now();
         let result = tokio::select! {
             biased;
             () = cancel.cancelled() => None,
@@ -237,6 +238,9 @@ impl Session {
                 &mut calls,
             ) => Some(result),
         };
+        if let Some(r) = &result {
+            crate::telemetry::log_elapsed_ok(crate::telemetry::SPAN_PASS2, started, r.is_ok());
+        }
         let st = self.shared.lock().await;
         let store = &st.storage.store;
         let Some(result) = result.filter(|_| !cancel.is_cancelled()) else {

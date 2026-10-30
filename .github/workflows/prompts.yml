@@ -1,0 +1,38 @@
+name: prompts
+
+# Prompt changes must keep their insta snapshots reviewed. This runs only the
+# offline snapshot tests for the llm prompts and the pass-2 prompt in eod (never the live-llm feature, which stays opt-in).
+on:
+  pull_request:
+    paths:
+      - 'crates/core/src/llm/prompts/**'
+      - 'crates/core/src/llm/snapshots/**'
+      - 'crates/core/src/llm/*prompt*.rs'
+      - 'crates/core/src/eod/pass2.rs'
+      - 'crates/core/src/eod/snapshots/**'
+      - '.github/workflows/prompts.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  snapshots:
+    name: prompt snapshots
+    timeout-minutes: 20
+    runs-on: ubuntu-24.04
+    env:
+      INSTA_UPDATE: 'no'
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      # dtolnay/rust-toolchain has no exact release tags; pinned by commit (v1).
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@v2.9.3
+
+      - name: Snapshot tests (no live model, no snapshot updates)
+        run: cargo test -p worklens-core --lib -- 'llm::' 'eod::pass2::'

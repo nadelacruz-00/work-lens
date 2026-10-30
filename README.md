@@ -28,6 +28,20 @@ Residual risk: the pairing token that lets the GNOME extension talk to the app i
 
 See `docs/TROUBLESHOOTING.md` for what each notice means and `worklens doctor` for a health check.
 
+## Running WorkLens locally
+
+One command builds and starts everything (the frontend, the CLI sidecar, the GNOME Shell extension, the browser helper and browser extension, a `worklens doctor` health check, then the Vite dev server and the desktop app):
+
+```sh
+scripts/dev-up.sh            # options: --no-gnome --no-browser --skip-build --open-browser
+```
+
+It changes your real desktop: it installs the GNOME extension (log out and back in after the first install), writes the browser helper to `~/.local/bin` with native-messaging manifests, and runs the app against your keyring. Browsers don't let scripts load extensions, so it prints the steps for that. Ctrl+C stops the app and the dev server.
+
+- Use rustup's toolchain: a distribution Rust older than 1.95 earlier on `PATH` fails the build. Add `. "$HOME/.cargo/env"` to your shell profile, or run `export PATH="$HOME/.cargo/bin:$PATH"`.
+- Don't start the app with a custom `XDG_DATA_HOME`: the app and the GNOME extension then look for different pair files and pairing fails ("Pairing failed; reinstall extension").
+- The `gtk.css ... 'var' is not a valid color name` warnings come from your desktop theme and are harmless.
+
 ## Running the checks locally
 
 Build the frontend first, because the Tauri crate embeds `apps/desktop/dist`:
@@ -43,10 +57,13 @@ cd ../..
 Rust, via [rustup](https://rustup.rs) (`rust-toolchain.toml` tracks the stable channel):
 
 ```sh
+PROFILE=debug scripts/prepare-sidecar.sh   # once: the desktop crate's build needs the CLI sidecar
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 ```
+
+The sidecar step is also needed before `cargo clippy --workspace`, `cargo test --workspace` and `tauri dev`; re-run it after changing the CLI.
 
 These run on the default workspace members. The Tauri crate (`apps/desktop/src-tauri`) is not a default member: it links WebKitGTK, so it compiles in CI only until the headers are installed locally. To build it, install:
 
@@ -54,7 +71,7 @@ These run on the default workspace members. The Tauri crate (`apps/desktop/src-t
 sudo apt install build-essential pkg-config file libwebkit2gtk-4.1-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev libgtk-3-dev libssl-dev librsvg2-dev libxdo-dev
 ```
 
-and run `cargo test --workspace` (after the frontend build above).
+and run `cargo test --workspace` (after the frontend build above and `PROFILE=debug scripts/prepare-sidecar.sh`).
 
 To add a name to the fixtures denylist without committing it in clear text, run:
 

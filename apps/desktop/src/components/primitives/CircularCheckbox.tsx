@@ -28,7 +28,7 @@ export function CircularCheckbox({
       }`}
     >
       {checked ? (
-        <svg viewBox="0 0 16 16" className="size-3 text-text" aria-hidden="true">
+        <svg viewBox="0 0 16 16" className="size-3 text-canvas" aria-hidden="true">
           <path d="M3 8.5l3 3 7-7" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
         </svg>
       ) : null}

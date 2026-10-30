@@ -11,6 +11,7 @@ name = "worklens"
 path = "src/main.rs"
 
 [dependencies]
+chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 clap = { version = "4", features = ["derive"] }
 serde_json.workspace = true
 thiserror.workspace = true
@@ -45,4 +46,4 @@ tokio = { version = "1.54.1", features = ["test-util"] }
 # The doctor's keystore check against the in-memory fake.
 worklens-platform = { workspace = true, features = ["test-util"] }
 # The doctor test reads the bundle it wrote.
-zip = { version = "=8.6.0", default-features = false }
+zip = { version = "=9.0.3", default-features = false }

@@ -1,0 +1,13 @@
+[advisories]
+ignore = [
+    # quick-xml 0.38.4 (NsReader) -- RUSTSEC-2026-0194, RUSTSEC-2026-0195.
+    # Pulled in only by plist 1.8.0, which tauri-utils / tauri-codegen use at
+    # build time to read our own tauri.conf.json / Info.plist (macOS bundling).
+    # plist pins quick-xml ^0.38, so a semver-compatible update is impossible.
+    # WorkLens never parses untrusted XML: the input is a plist checked into this
+    # repo, and no WorkLens code touches quick-xml or NsReader.
+    # Revisit when a plist release depends on quick-xml >= 0.41 (or tauri-utils
+    # bumps plist); then run `cargo update -p plist` and delete these entries.
+    "RUSTSEC-2026-0194",
+    "RUSTSEC-2026-0195",
+]

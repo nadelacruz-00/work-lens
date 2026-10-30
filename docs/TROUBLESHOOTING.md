@@ -38,9 +38,9 @@ Doctor: `extension`.
 
 ### Pairing failed; reinstall extension
 
-Cause: the extension did not accept the pairing token, or the pair file could not be prepared (for example its folder is not writable). One failed attempt is enough to raise this notice.
+Cause: the extension did not accept the pairing token, or the pair file could not be prepared (for example its folder is not writable). One failed attempt is enough to raise this notice. A common cause in development: WorkLens was started with a different `XDG_DATA_HOME` from your GNOME session, so the app writes the token to one pair file and the extension reads another.
 Already done: the app keeps the pair file in place (a missing, malformed or symlinked file is replaced with a fresh private one). If the failure was a transient one (the extension did not answer, or the pair file could not be prepared), a capture or a window pick sends `Pair` again, at most once per relink interval. If the extension actually refused the token, nothing is retried by itself. If the extension denies a call mid-session, the app checks who owns the extension's bus name and pairs once more before giving up.
-You can: press Re-pair on the notice, which relinks right away. If the extension keeps refusing, log out and back in so GNOME restarts it, and if that does not help, reinstall the extension zip (the "Download zip" button in the setup checklist on the Live Workspace, while the checklist is showing) and log out and back in.
+You can: if you set `XDG_DATA_HOME` when starting WorkLens, start it without it. Otherwise press Re-pair on the notice, which relinks right away. If the extension keeps refusing, log out and back in so GNOME restarts it, and if that does not help, reinstall the extension zip (the "Download zip" button in the setup checklist on the Live Workspace, while the checklist is showing) and log out and back in.
 Doctor: `pair-file` (shows whether the file looks right), then `extension`.
 
 ### Update the WorkLens extension (need interface {need})
