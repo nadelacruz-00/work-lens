@@ -2,8 +2,15 @@ name: release
 
 # Tag-driven. Builds the macOS .app and .dmg for Apple silicon into a DRAFT
 # release (nothing is published until a human publishes it), packs the
-# browser extension, then smoke-tests the built bundle. The bundle is not
-# signed or notarized yet: wave M5 of docs/plans/macos-port.md adds that.
+# browser extension, then smoke-tests the built bundle.
+#
+# Signing: when the repository secrets below exist, Tauri signs the app and
+# the sidecar with the Developer ID certificate (hardened runtime) and
+# notarizes and staples the bundle. Without them the bundle is unsigned and
+# macOS Gatekeeper blocks it on other Macs. Secrets:
+#   APPLE_CERTIFICATE (base64 .p12), APPLE_CERTIFICATE_PASSWORD,
+#   APPLE_SIGNING_IDENTITY ("Developer ID Application: Name (TEAMID)"),
+#   APPLE_ID, APPLE_PASSWORD (an app-specific password), APPLE_TEAM_ID.
 on:
   push:
     tags: ['v*']
@@ -100,6 +107,12 @@ jobs:
         uses: tauri-apps/tauri-action@action-v1.0.0
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         with:
           projectPath: apps/desktop
           releaseId: ${{ needs.draft.outputs.release_id }}
@@ -170,6 +183,15 @@ jobs:
           hdiutil attach -nobrowse -readonly -mountpoint "$mnt" bundles/*.dmg
           app="$(find "$mnt" -maxdepth 1 -name '*.app' | head -n1)"
           test -n "$app"
+          # A signed bundle must verify and pass Gatekeeper (notarized). An
+          # unsigned one is reported, not failed: signing needs the secrets.
+          if codesign -dv "$app" 2>/dev/null; then
+            codesign --verify --deep --strict --verbose=2 "$app"
+            codesign --verify --strict "$app/Contents/MacOS/worklens"
+            spctl --assess --type execute --verbose=2 "$app"
+          else
+            echo "::warning::unsigned bundle (no APPLE_* secrets)"
+          fi
           "$app/Contents/MacOS/worklens" --version
           WORKLENS_DATA_DIR="$RUNNER_TEMP/wl-data" "$app/Contents/MacOS/worklens" doctor --offline
           status=0

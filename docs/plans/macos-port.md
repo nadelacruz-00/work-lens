@@ -165,8 +165,8 @@ Branch `macos/m1-workspace`. All checks pass on Linux (`cargo fmt`, `cargo clipp
 | M1 workspace | Done. GNOME crate and extension removed, macOS paths, browser manifests, Cmd shortcuts, traffic lights, CI and release on `macos-15`. |
 | M2 focus, session, Keychain | Done (untested on a Mac). Sampler thread instead of AX observers: simpler, and no main-thread dependency on Tauri. |
 | M3 capture | Done (untested on a Mac). The `probe capture` CLI command replaces `probe gnome`. |
-| M4 tray, copy, doctor | Partly done. Menu-bar item, permission copy, TROUBLESHOOTING, doctor lines. Open: rename `LinkStatus` and the `extension.*` copy keys to permission terms, a Screen Recording notice, the running-apps picker, a template menu-bar icon. |
-| M5 signing | Not started. Needs a Developer ID certificate and the notarization credentials. |
+| M4 tray, copy, doctor | Done except one rename. Menu-bar item with template icons, permission copy, TROUBLESHOOTING, doctor lines, Screen Recording state in the degraded notice, app picker. Open: rename `LinkStatus` and the `extension.*` copy keys to permission terms (code clarity only). |
+| M5 signing | Workflow ready: `release.yml` signs, notarizes and checks the bundle when the `APPLE_*` secrets exist. Open: the secrets themselves (a Developer ID certificate and an app-specific password). |
 | M6 docs and probes | Partly done. README, AGENTS.md, TROUBLESHOOTING, `docs/probes/macos-manual.md`. Open: `design-states.md` review, the handover, the old Linux probes. |
 
 Next step: run `docs/probes/macos-manual.md` on a Mac.
