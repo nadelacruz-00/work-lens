@@ -44,6 +44,10 @@ It changes your real Mac: it writes the browser helper to `~/Library/Application
 - macOS ties the Accessibility and Screen Recording permissions, and Keychain access, to the code signature. An unsigned dev build is a new app after each rebuild: expect to grant the permissions again (remove the old WorkLens entry first) and to answer Keychain prompts.
 - `WORKLENS_DATA_DIR` and `WORKLENS_RUN_DIR` move the data and socket directories (tests use them). Do not set them for a normal run.
 
+## Checking a build on a Mac
+
+`scripts/macos-e2e.sh` builds an ad-hoc signed app (no Apple account), runs every test, and runs the automated part of `docs/probes/macos-manual.md`. CI has no macOS runners: run it on your own Mac.
+
 ## Running the checks locally
 
 Build the frontend first, because the Tauri crate embeds `apps/desktop/dist`:

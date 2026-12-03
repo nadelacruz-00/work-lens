@@ -2,6 +2,15 @@
 
 Nothing in the macOS backend has run on a Mac yet. The code is type-checked for `aarch64-apple-darwin` on Linux only. Run these checks in order on macOS 14 or later (Apple silicon). Record each result in the table at the end: `pass`, `fail` (with the log line or error code) or `partial`.
 
+## Automated run
+
+`scripts/macos-e2e.sh` does most of this page on your Mac: steps 1 to 6, the focus and capture checks through `worklens probe capture`, and the app checks through its database, its logs and System Events (start, own window hidden, menu bar, Cmd+W, Cmd+Shift+S, quit, browser manifests). It runs the app against a temporary data directory. It asks you once to grant Accessibility and Screen Recording to your terminal and to WorkLens. Do not use the Mac while it runs. It prints a results table (`pass`, `fail`, `manual`) that you can paste below. Do the `manual` rows by hand.
+
+```sh
+scripts/macos-e2e.sh               # build, test and check (the build takes a while)
+scripts/macos-e2e.sh --skip-build  # check the last build again
+```
+
 ## Build
 
 1. Run `xcode-select --install` if the command line tools are missing.
