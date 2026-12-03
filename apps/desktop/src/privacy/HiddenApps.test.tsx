@@ -33,7 +33,7 @@ describe("HiddenApps", () => {
   it("hidden apps empty, list, unhide, extension unavailable", async () => {
     const empty = await mount([]);
     expect(screen.getByText("Nothing hidden yet")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Choose window to hide" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Choose app to hide" })).toBeInTheDocument();
     expect(screen.getByText(NOTE)).toBeInTheDocument();
     empty.unmount();
 
@@ -42,7 +42,7 @@ describe("HiddenApps", () => {
     const items = screen.getAllByRole("listitem");
     expect(items.map((li) => li.textContent)).toEqual(["NautilusUnhide", "CodeUnhide"]);
     expect(screen.queryByText("Nothing hidden yet")).toBeNull();
-    expect(screen.getByRole("button", { name: "Choose window to hide" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Choose app to hide" })).toBeInTheDocument();
     fireEvent.click(within(items[1]!).getByRole("button", { name: "Unhide Code" }));
     await flush();
     expect(calls("unhide_app")).toEqual([{ cmd: "unhide_app", args: { wmClass: "code" } }]);
@@ -50,15 +50,15 @@ describe("HiddenApps", () => {
     listed.unmount();
 
     await mount(null);
-    expect(screen.getByText("Picking a window is not available on macOS yet.")).toBeInTheDocument();
+    expect(screen.getByText("Needs the Accessibility permission.")).toBeInTheDocument();
     expect(screen.queryByRole("list")).toBeNull();
-    expect(screen.queryByRole("button", { name: "Choose window to hide" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Choose app to hide" })).toBeNull();
   });
 
   it("picker toast names the app", async () => {
     bridge.handle("pick_window_to_hide", () => "Code");
     const { onChanged } = await mount([]);
-    fireEvent.click(screen.getByRole("button", { name: "Choose window to hide" }));
+    fireEvent.click(screen.getByRole("button", { name: "Choose app to hide" }));
     await flush();
     expect(calls("pick_window_to_hide")).toHaveLength(1);
     expect(screen.getByText("Code hidden")).toBeInTheDocument();
@@ -68,10 +68,10 @@ describe("HiddenApps", () => {
   it("no pick: no toast, nothing reloaded", async () => {
     bridge.handle("pick_window_to_hide", () => null);
     const { onChanged } = await mount([]);
-    fireEvent.click(screen.getByRole("button", { name: "Choose window to hide" }));
+    fireEvent.click(screen.getByRole("button", { name: "Choose app to hide" }));
     await flush();
     expect(screen.queryByText(/hidden$/)).toBeNull();
     expect(onChanged).not.toHaveBeenCalled();
-    expect(screen.getByRole("button", { name: "Choose window to hide" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Choose app to hide" })).toBeEnabled();
   });
 });

@@ -84,7 +84,7 @@ describe("Privacy", () => {
     await mount();
     expect(screen.getByText("Checking the browser helper\u2026")).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "Hidden apps" })).toBeInTheDocument();
-    act(() => screen.getByRole("button", { name: "Choose window to hide" }).click());
+    act(() => screen.getByRole("button", { name: "Choose app to hide" }).click());
     await flush();
     await flush();
     expect(bridge.calls.filter((c) => c.cmd === "get_privacy")).toHaveLength(2);

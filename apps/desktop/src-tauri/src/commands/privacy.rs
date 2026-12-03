@@ -285,7 +285,7 @@ impl Drop for Picking<'_> {
     }
 }
 
-/// The Shell's window picker: "Pick a window on screen…" while it runs;
+/// The app picker: "Bring the app to hide to the front…" while it runs;
 /// the picked app is hidden after the fact for the local today (and the
 /// current recording) and its label returned. No pick (Timeout, Escape)
 /// is `None`. The extension adds the class to its own hidden-apps list

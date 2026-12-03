@@ -10,7 +10,7 @@ const ext = (state: "gone" | "not_paired" | "too_old" | "unsupported", need: num
   found: null,
 });
 const cases: [ConditionId, NoticePayload, string, "marigold" | "coral", string?, string?, string?][] = [
-  ["picking", none, "Pick a window on screen…", "marigold"],
+  ["picking", none, "Bring the app to hide to the front…", "marigold"],
   ["keystore_locked", none, "Keystore locked; capture paused", "coral", "Retry", "notice_action"],
   ["disk_full", none, "Disk full; capture paused", "coral", "Retry", "notice_action"],
   ["extension", ext("gone"), "Focus tracking stopped", "marigold"],

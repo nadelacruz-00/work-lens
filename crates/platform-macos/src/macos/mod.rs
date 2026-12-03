@@ -41,6 +41,9 @@ pub fn permissions() -> crate::Permissions {
 
 const SAMPLE_EVERY: Duration = Duration::from_millis(250);
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(5);
+/// The picker gives up (a cancel) after this long.
+const PICK_TIMEOUT: Duration = Duration::from_secs(20);
+const PICK_EVERY: Duration = Duration::from_millis(200);
 
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
@@ -240,9 +243,26 @@ impl Platform for MacPlatform {
         Box::pin(self.capture(req))
     }
 
+    /// The picker: the next app the user brings to the front, other than
+    /// WorkLens. macOS has no "click a window" picker for other apps, so
+    /// bringing an app to the front is the pick. The hidden list is not
+    /// applied, so an app that is hidden already can be picked again.
     fn pick_window<'a>(&'a self) -> BoxFuture<'a, Result<String, CaptureError>> {
-        // M4: the Privacy screen lists running apps instead.
-        Box::pin(async { Err(CaptureError::Backend("unsupported".into())) })
+        Box::pin(async {
+            if !focus::trusted() {
+                return Err(CaptureError::AccessDenied);
+            }
+            let deadline = tokio::time::Instant::now() + PICK_TIMEOUT;
+            loop {
+                if let Focus::Visible { app, .. } = sample(Vec::new()).await? {
+                    return Ok(app);
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(CaptureError::Timeout);
+                }
+                tokio::time::sleep(PICK_EVERY).await;
+            }
+        })
     }
 
     fn keystore(&self) -> &dyn Keystore {
@@ -254,7 +274,7 @@ impl Platform for MacPlatform {
         Capabilities {
             focus,
             capture: focus && focus::can_record(),
-            picker: false,
+            picker: focus,
         }
     }
 

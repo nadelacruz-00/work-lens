@@ -78,7 +78,7 @@ export const copy = {
     // One entry per notice condition (notices/conditions.ts). `{need}`, `{count}`,
     // `{from}` and `{to}` are filled in; the dash is an en dash.
     conditions: {
-      picking: "Pick a window on screen\u2026",
+      picking: "Bring the app to hide to the front\u2026",
       keystore_locked: "Keystore locked; capture paused",
       disk_full: "Disk full; capture paused",
       extension: {
@@ -343,10 +343,10 @@ export const copy = {
     },
     hidden: {
       title: "Hidden apps",
-      choose: "Choose window to hide",
+      choose: "Choose app to hide",
       note: "Hiding applies from now on; reports already summarised keep their tasks.",
       empty: "Nothing hidden yet",
-      unavailable: "Picking a window is not available on macOS yet.",
+      unavailable: "Needs the Accessibility permission.",
       unhide: "Unhide",
       unhideLabel: "Unhide {app}",
       hiddenToast: "{app} hidden",

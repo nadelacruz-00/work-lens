@@ -8,12 +8,12 @@ Logs are JSON, one file a day, in `~/Library/Logs/WorkLens/worklens-YYYY-MM-DD.j
 
 ## Status bar notices
 
-### Pick a window on screen…
+### Bring the app to hide to the front…
 
-Cause: you chose to hide an app by picking its window. On macOS this picker is not available yet, so this notice does not show in the current build.
-Already done: nothing.
-You can: hide an app from the Privacy screen.
-Doctor: no line.
+Cause: you chose to hide an app by picking it. On macOS, the pick is the next app you bring to the front (click its window or its Dock icon, or use Cmd+Tab). This is a hand-off, not a fault.
+Already done: the notice stays up while WorkLens waits. Capture does not wait for it.
+You can: bring the app to hide to the front; from then on it is hidden. If no other app comes to the front within 20 seconds, the pick is cancelled and nothing is hidden.
+Doctor: `accessibility` (the picker needs it).
 
 ### Keystore locked; capture paused
 
