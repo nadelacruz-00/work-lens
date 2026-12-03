@@ -60,7 +60,6 @@ major="$(sw_vers -productVersion | cut -d. -f1)"
 for tool in cargo npm sqlite3 osascript; do
   command -v "$tool" >/dev/null || { echo "missing: $tool" >&2; exit 2; }
 done
-open --help 2>&1 | grep -q -- '--env' || { echo "this macOS 'open' has no --env; the app cannot get a temporary data dir" >&2; exit 2; }
 echo "output: $OUT"
 
 # --- Steps 1-6: build and tests -------------------------------------------
@@ -126,12 +125,31 @@ record "17d window only" manual "open $OUT/frames and check each JPEG shows one 
 # --- The app ---------------------------------------------------------------
 say "Steps 7-10, 15, 23-27: the app (temporary data dir)"
 pkill -f "$BIN" 2>/dev/null; sleep 1
-open -n -a "$APP" --env "WORKLENS_DATA_DIR=$DATA" --env "WORKLENS_RUN_DIR=$RUN"
+# The app must get the temporary data dir through its environment. `open
+# --env` passes it; where that option is missing, launchctl sets it for the
+# user session for a few seconds, around the launch only.
+if ! open -n -a "$APP" --env "WORKLENS_DATA_DIR=$DATA" --env "WORKLENS_RUN_DIR=$RUN" 2>>"$OUT/commands.log"; then
+  launchctl setenv WORKLENS_DATA_DIR "$DATA"
+  launchctl setenv WORKLENS_RUN_DIR "$RUN"
+  open -n -a "$APP"
+  sleep 5
+  launchctl unsetenv WORKLENS_DATA_DIR
+  launchctl unsetenv WORKLENS_RUN_DIR
+fi
 pid=""
 for _ in $(seq 1 30); do pid="$(pgrep -f "$BIN" | head -n1)"; [ -n "$pid" ] && break; sleep 1; done
 [ -n "$pid" ] && record "7a app starts" pass "pid $pid" || { record "7a app starts" fail "no process"; cat "$RESULTS"; exit 1; }
 DB="$DATA/worklens.db"
 LOGS="$DATA/logs"
+# Stop at once if the app did not take the temporary data dir: the checks
+# below must never run against your real WorkLens data.
+for _ in $(seq 1 20); do [ -f "$DB" ] && break; sleep 1; done
+if [ ! -f "$DB" ]; then
+  record "7b temporary data dir" fail "the app did not create $DB; it was quit so your real data stays untouched"
+  kill "$pid" 2>/dev/null
+  cat "$RESULTS"; exit 1
+fi
+record "7b temporary data dir" pass "$DATA"
 q() { sqlite3 -readonly "$DB" "$1" 2>/dev/null; }
 logs_have() { grep -rqs -- "$1" "$LOGS"; }
 sleep 4
