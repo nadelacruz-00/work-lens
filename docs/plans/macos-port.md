@@ -155,3 +155,18 @@ Each wave ends with green checks on a macOS runner (`macos-14`, Apple silicon).
 3. Is a paid Apple Developer account available for Developer ID signing and notarization?
 4. Is a Mac available for manual checks, or only GitHub `macos-14` runners?
 5. Branch: a new branch `macos/m1-workspace` from `v2/s8-release`, or a different base (for example `main` after the 9 PRs merge)?
+
+## 6. Status (2026-12-04)
+
+Branch `macos/m1-workspace`. All checks pass on Linux (`cargo fmt`, `cargo clippy -D warnings`, 1142 Rust tests, 552 frontend tests). The whole workspace also passes `cargo clippy --target aarch64-apple-darwin -D warnings` with a stub C compiler. Nothing has been linked or run on a Mac.
+
+| Wave | State |
+| --- | --- |
+| M1 workspace | Done. GNOME crate and extension removed, macOS paths, browser manifests, Cmd shortcuts, traffic lights, CI and release on `macos-15`. |
+| M2 focus, session, Keychain | Done (untested on a Mac). Sampler thread instead of AX observers: simpler, and no main-thread dependency on Tauri. |
+| M3 capture | Done (untested on a Mac). The `probe capture` CLI command replaces `probe gnome`. |
+| M4 tray, copy, doctor | Partly done. Menu-bar item, permission copy, TROUBLESHOOTING, doctor lines. Open: rename `LinkStatus` and the `extension.*` copy keys to permission terms, a Screen Recording notice, the running-apps picker, a template menu-bar icon. |
+| M5 signing | Not started. Needs a Developer ID certificate and the notarization credentials. |
+| M6 docs and probes | Partly done. README, AGENTS.md, TROUBLESHOOTING, `docs/probes/macos-manual.md`. Open: `design-states.md` review, the handover, the old Linux probes. |
+
+Next step: run `docs/probes/macos-manual.md` on a Mac.

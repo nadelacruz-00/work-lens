@@ -4,22 +4,25 @@ Working notes for anyone (human or automated) changing WorkLens V2: where things
 
 ## Layout and commands
 
-See the README for the workspace table and the check commands. In short: build `apps/desktop` first (`npm run build`), run `PROFILE=debug scripts/prepare-sidecar.sh` once (the desktop crate's build script needs `apps/desktop/src-tauri/binaries/worklens-<host-triple>`; without it `--workspace` commands and `tauri dev` fail on a fresh checkout), then `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `npm test` in `apps/desktop`. `worklens doctor` prints the health of the extension, pair-file, keystore, browser-host, ipc-socket and database checks (read-only). User-facing explanations of every notice are in `docs/TROUBLESHOOTING.md`; the state matrix is in `docs/design-states.md`.
+See the README for the workspace table and the check commands. In short: build `apps/desktop` first (`npm run build`), run `PROFILE=debug scripts/prepare-sidecar.sh` once (the desktop crate's build script needs `apps/desktop/src-tauri/binaries/worklens-<host-triple>`; without it `--workspace` commands and `tauri dev` fail on a fresh checkout), then `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `npm test` in `apps/desktop`. `worklens doctor` prints the health of the accessibility, screen-recording, keystore, browser-host, ipc-socket and database checks (read-only). User-facing explanations of every notice are in `docs/TROUBLESHOOTING.md`; the state matrix is in `docs/design-states.md`.
 
 ## Where data lives
 
-The database, encrypted spill blobs and logs sit under `~/.local/share/worklens`; logs are JSON, one file a day (`logs/worklens-YYYY-MM-DD.json`), seven kept. The pairing token lives in a 0600 pair file in a 0700 directory. Tests must never touch the real data directory, keyring, session bus or a browser profile: they take temp directories and fakes (the null platform, the fake LLM client, a fake clock), and logging tests redirect the log directory to a temp dir.
+The database and encrypted spill blobs sit under `~/Library/Application Support/WorkLens`; logs are JSON, one file a day, in `~/Library/Logs/WorkLens` (`worklens-YYYY-MM-DD.json`), seven kept. The browser socket is `<data dir>/run/worklens/events.sock` in a 0700 directory. All paths come from `worklens_core::paths`; `WORKLENS_DATA_DIR` and `WORKLENS_RUN_DIR` override them. Tests must never touch the real data directory, the Keychain or a browser profile: they take temp directories and fakes (the null platform, the fake LLM client, a fake clock), and logging tests redirect the log directory to a temp dir.
 
 ## Traps that caught us
 
-Wayland and GNOME:
+macOS:
 
-- There is no `org.gnome.Shell.Introspect` on GNOME Wayland, so no process can ask which window has focus. Focus and window identity come only from the WorkLens GNOME extension over D-Bus. Do not add a second source "just in case".
-- Capture goes only through the extension. No portal screenshot or screen-cast code path is a substitute.
-- The screen-cast portal drops its session when the screen locks, and restore tokens are single-use. Never design a flow that assumes a stream survives lock or sleep.
-- Extension code reloads only at login on Wayland. After editing `extensions/gnome-shell`, you must log out and back in; disabling and enabling it does not load new files. Tell users the same.
-- Blur latency decides the browser gate. A focus event takes milliseconds over D-Bus; the extension's blur travels extension, native host, socket and takes tens to hundreds of milliseconds. A rule that trusts "the most recent non-blur event" can therefore authorise a personal window. The gate requires a fresh focus event for the matching title and otherwise waits, then denies. Keep the both-order fake-clock test green.
-- Browsers share one app id across profiles and window titles collide. Never decide on the title alone.
+- Focus comes from the Accessibility API, read by a sampler thread every 250 ms (`crates/platform-macos/src/macos`). The window id comes from the private `_AXUIElementGetWindow`; it is the only exact link to the CGWindowID that ScreenCaptureKit uses. Do not replace it with a title match: two windows can share a title.
+- Capture goes only through ScreenCaptureKit for the one focused window (`SCScreenshotManager`, macOS 14). Never capture a display.
+- The capture checks the focus before and after the screenshot: a different window or title drops the frame. A browser tab switch keeps the window id, so the title check matters. Keep it.
+- Without Accessibility there are no focus events (`Link(NotPaired)`); without Screen Recording `capture_focused` answers `AccessDenied`. Never prompt from a background path.
+- Permissions and Keychain access are tied to the code signature. An unsigned or re-signed build loses them; tell users to remove the old entry in System Settings and grant again.
+- Blur latency decides the browser gate. A focus change reaches the app within one 250 ms sample; the browser extension's blur travels extension, native host, socket and takes tens to hundreds of milliseconds. A rule that trusts "the most recent non-blur event" can therefore authorise a personal window. The gate requires a fresh focus event for the matching title and otherwise waits, then denies. Keep the both-order fake-clock test green.
+- Browsers share one bundle id across profiles and window titles collide. Never decide on the title alone.
+- `unsafe` code is allowed only in `crates/platform-macos/src/macos`, each block with a `SAFETY` comment. The workspace forbids it everywhere else.
+- Without a Mac, `cargo clippy --target aarch64-apple-darwin` still type-checks the native code on Linux if `CC_aarch64_apple_darwin` points at a stub compiler (cc-rs build scripts only need to run, not to produce code). It proves nothing about linking or behaviour.
 
 Privacy, as invariants:
 
@@ -38,4 +41,4 @@ Language, tooling and tests:
 
 ## State machines
 
-The ASCII diagrams for SESSION, FRAME, BATCH, PAIRING and the browser GATE sit at the top of the modules that implement them: `crates/core/src/session/mod.rs`, `crates/core/src/capture/frames.rs`, `crates/platform-linux-gnome/src/client.rs` and `crates/core/src/events/gate.rs`. Update the diagram with any change to the transitions.
+The ASCII diagrams for SESSION, FRAME, BATCH and the browser GATE sit at the top of the modules that implement them: `crates/core/src/session/mod.rs`, `crates/core/src/capture/frames.rs` and `crates/core/src/events/gate.rs`. The focus tracker's rules are at the top of `crates/platform-macos/src/tracker.rs`. Update the diagram with any change to the transitions.

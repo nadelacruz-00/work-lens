@@ -9,9 +9,9 @@ WorkLens V2 is a Tauri 2 + Rust + React desktop app that turns focused-window sc
 | `crates/core` | Pure Rust domain logic (no OS calls), including the fixtures leak guard |
 | `crates/cli` | The `worklens` command-line binary |
 | `crates/platform` | Platform trait and a `null` implementation |
-| `crates/platform-linux-gnome` | Linux/GNOME platform implementation (`cfg(target_os = "linux")`) |
+| `crates/platform-macos` | macOS backend: focus (Accessibility), capture (ScreenCaptureKit), session signals, Keychain. The only crate with `unsafe` code (in `src/macos`) |
 | `apps/desktop` | Tauri 2 app: React + TypeScript + Tailwind frontend, `src-tauri` Rust shell |
-| `extensions/` | Browser extensions (added in later waves) |
+| `extensions/browser` | The browser extension (Firefox and Chromium families) |
 | `docs/` | Documentation and probe results |
 | `fixtures/` | Committed, anonymised test fixtures (`fixtures/private/` is never committed) |
 | `tools/` | Developer scripts (e.g. `tools/icons/make_icons.py`) |
@@ -20,27 +20,29 @@ WorkLens V2 is a Tauri 2 + Rust + React desktop app that turns focused-window sc
 
 What WorkLens records: while a session is running, the focused window's application, title and time, and a screenshot of that window only (never the whole screen) every so often. Browser tabs are recorded only for a browser profile you have named and approved as your work profile.
 
-What stays on your machine: events, frames, reports and settings live in a local database and encrypted files under `~/.local/share/worklens`. Waiting frames are encrypted with a key held in the desktop keyring; if the keyring is locked, capture pauses rather than writing them in plain form. The only network call is to OpenRouter, to summarise batches of frames with your own API key; frames are deleted after a successful upload and spilled frames are purged after 24 hours. No telemetry is sent, and logs hold ids, counts and error codes, never frame contents, tokens or titles of hidden windows.
+What stays on your machine: events, frames, reports and settings live in a local database and encrypted files under `~/Library/Application Support/WorkLens`. Waiting frames are encrypted with a key held in the login Keychain; if the Keychain is locked, capture pauses rather than writing them in plain form. The only network call is to OpenRouter, to summarise batches of frames with your own API key; frames are deleted after a successful upload and spilled frames are purged after 24 hours. No telemetry is sent, and logs hold ids, counts and error codes, never frame contents, tokens or titles of hidden windows.
 
 Hidden and personal handling: apps you hide, WorkLens itself, and any browser window that is not provably in an approved work profile are stored as hidden rows with no title or URL and are never captured. Hiding a browser hides every browser row of that browser family, and its events are dropped from then on. The extension in a profile sends nothing to the app until you name the profile and mark it as your work profile, and the app also needs your approval, so personal and unnamed profiles are never read. If the browser helper is offline, browser windows stay hidden.
 
-Residual risk: the pairing token that lets the GNOME extension talk to the app is kept in a pair file readable only by you (mode 0600, in a 0700 directory). Any process running as your user can read that file, as it could read the keyring, and could pair before the extension does. The restriction narrows the set of possible impostors from any program on the session bus to a program already running with access to your private files; it does not close the gap against malware running as you.
+Permissions: WorkLens needs Accessibility (to read which app and window have focus) and Screen Recording (to capture that window). Both are granted in System Settings → Privacy & Security. Without them nothing is recorded or captured.
+
+Residual risk: the browser helper talks to the app over a Unix socket in a 0700 directory under the WorkLens data directory. The app stores only a hash of each browser profile's token. Any process running as your user can reach the socket, as it could read your other private files, so this does not protect against malware running as you.
 
 See `docs/TROUBLESHOOTING.md` for what each notice means and `worklens doctor` for a health check.
 
 ## Running WorkLens locally
 
-One command builds and starts everything (the frontend, the CLI sidecar, the GNOME Shell extension, the browser helper and browser extension, a `worklens doctor` health check, then the Vite dev server and the desktop app):
+WorkLens runs on macOS 14 or later, on Apple silicon. One command builds and starts everything (the frontend, the CLI sidecar, the browser helper and browser extension, a `worklens doctor` health check, then the Vite dev server and the desktop app):
 
 ```sh
-scripts/dev-up.sh            # options: --no-gnome --no-browser --skip-build --open-browser
+scripts/dev-up.sh            # options: --no-browser --skip-build --open-browser
 ```
 
-It changes your real desktop: it installs the GNOME extension (log out and back in after the first install), writes the browser helper to `~/.local/bin` with native-messaging manifests, and runs the app against your keyring. Browsers don't let scripts load extensions, so it prints the steps for that. Ctrl+C stops the app and the dev server.
+It changes your real Mac: it writes the browser helper to `~/Library/Application Support/WorkLens/bin` with native-messaging manifests, and runs the app against your login Keychain. Browsers don't let scripts load extensions, so it prints the steps for that. Ctrl+C stops the app and the dev server.
 
-- Use rustup's toolchain: a distribution Rust older than 1.95 earlier on `PATH` fails the build. Add `. "$HOME/.cargo/env"` to your shell profile, or run `export PATH="$HOME/.cargo/bin:$PATH"`.
-- Don't start the app with a custom `XDG_DATA_HOME`: the app and the GNOME extension then look for different pair files and pairing fails ("Pairing failed; reinstall extension").
-- The `gtk.css ... 'var' is not a valid color name` warnings come from your desktop theme and are harmless.
+- Use rustup's toolchain (Rust 1.95 or later) and the Xcode command line tools (`xcode-select --install`).
+- macOS ties the Accessibility and Screen Recording permissions, and Keychain access, to the code signature. An unsigned dev build is a new app after each rebuild: expect to grant the permissions again (remove the old WorkLens entry first) and to answer Keychain prompts.
+- `WORKLENS_DATA_DIR` and `WORKLENS_RUN_DIR` move the data and socket directories (tests use them). Do not set them for a normal run.
 
 ## Running the checks locally
 
@@ -65,13 +67,7 @@ cargo test
 
 The sidecar step is also needed before `cargo clippy --workspace`, `cargo test --workspace` and `tauri dev`; re-run it after changing the CLI.
 
-These run on the default workspace members. The Tauri crate (`apps/desktop/src-tauri`) is not a default member: it links WebKitGTK, so it compiles in CI only until the headers are installed locally. To build it, install:
-
-```sh
-sudo apt install build-essential pkg-config file libwebkit2gtk-4.1-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev libgtk-3-dev libssl-dev librsvg2-dev libxdo-dev
-```
-
-and run `cargo test --workspace` (after the frontend build above and `PROFILE=debug scripts/prepare-sidecar.sh`).
+`cargo test --workspace` also builds the Tauri crate (after the frontend build above and `PROFILE=debug scripts/prepare-sidecar.sh`). The native code in `crates/platform-macos/src/macos` builds only on macOS; elsewhere the crate falls back to the null platform, so the rest of the workspace still builds and tests on Linux.
 
 To add a name to the fixtures denylist without committing it in clear text, run:
 

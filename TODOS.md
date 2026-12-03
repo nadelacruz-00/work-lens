@@ -40,4 +40,3 @@ when the repo exists. Source: /plan-ceo-review on 2026-10-22 against the approve
       (Stitch Privacy screen, "Sensitive Info Protection").
 - [ ] Git commits/branches as a timeline feed; one-tap tray disambiguation; continuous EOD draft
       (Approach C in the design doc).
-- [ ] Flatpak packaging and GNOME Extensions site listing (sandbox vs D-Bus pairing and native messaging).
