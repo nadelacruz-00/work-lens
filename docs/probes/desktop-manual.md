@@ -1,11 +1,10 @@
 chrome_wayland=pending chrome_xwayland=pending double_click_maximise=pending edge_resize=pending
-
-> **Linux record (GNOME on Wayland, before the macOS port).** The steps and results below are for the removed GNOME backend. For macOS, use `docs/probes/macos-manual.md`.
-
 close_routing=partial no_tray_modal=pending exit_paths=pending tray=partial own_wm_class=pending second_launch=pending hidden_window_returns=pending
 startup=pass dialogs=pending modal_focus=pending layout=pending screenshots=pending suspend_wake=pending suspend_timed_pause=pending lock_unlock=partial
 reduced_motion=pending idle_cpu_pct=pending orca=pending inspector_release=pending browser_latency=pending extension_reenable=partial openrouter_link=pending crash_lost_frames=pending
 s6b_reinstall=partial s6b_orca=pending s6b_zen_step4=pending s6b_picker=partial s6b_picker_extension_off=pending s6b_unhide=pending s6b_hidden_restart=pending s6b_helper_install=pending s6b_helper_status=pending s6b_copy_html=partial s6b_copy_plain=pending s6b_copy_fallback=pending s6b_export=partial s6b_calendar_today=pending s6b_cap_lower=pending s6b_cap_raise=pending s6b_screenshots=pending
+
+> **Linux record (GNOME on Wayland, before the macOS port).** The steps and results below are for the removed GNOME backend. For macOS, use `docs/probes/macos-manual.md`.
 
 # Desktop shell manual checklist
 
