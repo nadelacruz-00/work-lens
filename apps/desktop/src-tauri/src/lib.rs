@@ -8,6 +8,7 @@ pub mod costs;
 pub mod error;
 pub mod helper;
 pub mod llm;
+pub mod menubar;
 pub mod notices;
 pub mod pumps;
 pub mod settings;

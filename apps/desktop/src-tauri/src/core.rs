@@ -483,7 +483,7 @@ impl AppCore {
         self.set_degraded(degraded_from(self.platform.as_ref()));
     }
 
-    /// Ends "Connecting extension…"; whether it was still on.
+    /// Ends "Checking permissions…"; whether it was still on.
     pub(crate) fn end_linking(&self) -> bool {
         self.linking.swap(false, Ordering::SeqCst)
     }

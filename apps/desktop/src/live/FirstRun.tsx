@@ -126,8 +126,8 @@ export function FirstRun({ model }: { model: SetupModel }) {
           )}
         </Step>
         <Step id="step-extension" done={steps.extension} title={c.extension} hint={extensionLine(setup.extension, setup.extensionNeed)}>
-          {(setup.extension === "missing" || setup.extension === "too_old") && (
-            <PillButton variant="secondary" className="h-8 shrink-0 px-3" onClick={() => void command(openLink("extension_release"))}>
+          {(setup.extension === "missing" || setup.extension === "not_paired") && (
+            <PillButton variant="secondary" className="h-8 shrink-0 px-3" onClick={() => void command(openLink("privacy_settings"))}>
               {c.download}
             </PillButton>
           )}

@@ -20,7 +20,7 @@ pub const MESSAGES: &[(&str, &str)] = &[
     ("invalid_transition", "That can't be done right now."),
     (
         "degraded",
-        "Recording needs the WorkLens GNOME Shell extension.",
+        "Recording needs the Accessibility and Screen Recording permissions.",
     ),
     ("store", "WorkLens couldn't save that."),
     (

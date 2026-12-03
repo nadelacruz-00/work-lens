@@ -122,7 +122,7 @@ describe("SessionCard", () => {
   it("degraded disables Start and says why; Stop stays enabled for a running session", async () => {
     await mount(sessionView({ degraded: true }));
     expect(screen.getByRole("button", { name: "Start recording" })).toBeDisabled();
-    expect(screen.getByText("Recording needs the WorkLens GNOME extension.")).toBeInTheDocument();
+    expect(screen.getByText("Recording needs the Accessibility and Screen Recording permissions.")).toBeInTheDocument();
   });
 
   it("degraded keeps Stop enabled while recording", async () => {

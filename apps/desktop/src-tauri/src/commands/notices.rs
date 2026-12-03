@@ -72,7 +72,7 @@ pub async fn discard_spilled(core: &AppCore) -> Result<usize, CommandError> {
 pub enum LinkId {
     OpenrouterCredits,
     OpenrouterKeys,
-    ExtensionRelease,
+    PrivacySettings,
 }
 
 /// The fixed URL of `id`.
@@ -80,7 +80,10 @@ pub fn link_url(id: LinkId) -> &'static str {
     match id {
         LinkId::OpenrouterCredits => "https://openrouter.ai/settings/credits",
         LinkId::OpenrouterKeys => "https://openrouter.ai/settings/keys",
-        LinkId::ExtensionRelease => "https://github.com/nadelacruz-00/work-lens/releases/latest",
+        // System Settings > Privacy & Security > Accessibility.
+        LinkId::PrivacySettings => {
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+        }
     }
 }
 
@@ -283,9 +286,9 @@ mod tests {
                 "https://openrouter.ai/settings/keys",
             ),
             (
-                "\"extension_release\"",
-                LinkId::ExtensionRelease,
-                "https://github.com/nadelacruz-00/work-lens/releases/latest",
+                "\"privacy_settings\"",
+                LinkId::PrivacySettings,
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
             ),
         ] {
             let parsed: LinkId = serde_json::from_str(json).expect("known id");

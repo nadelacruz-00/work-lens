@@ -270,9 +270,9 @@ fn spawn_tasks(core: &Arc<AppCore>, db_dir: PathBuf, app: &tauri::AppHandle) {
     spawn(crate::notices::sources::run_spill_retry(core.clone()));
 }
 
-/// Step 3: the macOS backend.
-async fn connect_platform() -> Arc<dyn worklens_platform::Platform> {
-    worklens_platform_macos::connect().await
+/// Step 3: the macOS backend, with the menu-bar item as its tray.
+async fn connect_platform(app: &tauri::AppHandle) -> Arc<dyn worklens_platform::Platform> {
+    crate::menubar::wrap(app, worklens_platform_macos::connect().await)
 }
 
 /// The run directory (`worklens_core::paths::run_dir`).
@@ -288,7 +288,7 @@ async fn launch(app: tauri::AppHandle) -> Result<Arc<AppCore>, StartupFailure> {
     let db_dir = data_dir.ok_or_else(|| {
         StartupFailure::Other("no data directory (set HOME or WORKLENS_DATA_DIR)".into())
     })?;
-    let platform = connect_platform().await;
+    let platform = connect_platform(&app).await;
     #[cfg(unix)]
     let listener = storage.listener.map(Arc::new);
     #[cfg(unix)]

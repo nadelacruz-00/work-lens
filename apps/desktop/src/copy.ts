@@ -26,9 +26,9 @@ export const copy = {
     },
   },
   session: {
-    linking: "Connecting extension…",
+    linking: "Checking permissions…",
   },
-  // The GNOME panel labels (Rust tray.rs sends them; mirrored here). `{elapsed}`
+  // The menu-bar status labels (Rust tray.rs sends them; mirrored here). `{elapsed}`
   // is whole minutes ("0m", "2h 14m"), `{time}` is HH:MM.
   tray: {
     recording: "WorkLens · Recording",
@@ -36,6 +36,16 @@ export const copy = {
     paused: "WorkLens · Paused",
     pausedUntil: "WorkLens · Paused until {time}",
     summarising: "WorkLens · Summarising",
+  },
+  // The menu-bar item's menu (Rust menubar.rs owns these; mirrored here).
+  menubar: {
+    idle: "WorkLens · Idle",
+    degraded: "WorkLens · Degraded",
+    pause: "Pause",
+    resume: "Resume",
+    stop: "Stop & Summarize",
+    open: "Open WorkLens",
+    quit: "Quit",
   },
   // The titlebar header (Header.tsx, StatusPill.tsx, CostPill.tsx).
   header: {
@@ -72,11 +82,11 @@ export const copy = {
       keystore_locked: "Keystore locked; capture paused",
       disk_full: "Disk full; capture paused",
       extension: {
-        gone: "Extension not running",
-        not_paired: "Pairing failed; reinstall extension",
-        too_old: "Update the WorkLens extension (need interface {need})",
-        too_old_unknown: "Update the WorkLens extension",
-        unsupported: "Degraded: no window hook. Install the WorkLens extension",
+        gone: "Focus tracking stopped",
+        not_paired: "Accessibility permission needed \u00b7 capture paused",
+        too_old: "Update WorkLens (need interface {need})",
+        too_old_unknown: "Update WorkLens",
+        unsupported: "Degraded: grant Accessibility and Screen Recording in System Settings",
       },
       helper_outdated: "Browser helper outdated",
       browser_link: "Browser listener not running; browser windows stay hidden",
@@ -182,7 +192,7 @@ export const copy = {
       pauseMenu: "Pause options",
       pauseFor15: "Pause for 15 minutes",
       pauseFor1h: "Pause for 1 hour",
-      degradedStart: "Recording needs the WorkLens GNOME extension.",
+      degradedStart: "Recording needs the Accessibility and Screen Recording permissions.",
     },
     setup: {
       title: "Set up WorkLens",
@@ -193,9 +203,9 @@ export const copy = {
       todo: "To do",
       key: "OpenRouter key",
       addKey: "Add key",
-      extension: "GNOME extension",
-      download: "Download zip",
-      extensionHint: "Install the zip, then log out and back in (GNOME Wayland loads new extensions at login)",
+      extension: "macOS permissions",
+      download: "Open System Settings",
+      extensionHint: "System Settings \u203a Privacy & Security: turn on WorkLens under Accessibility and Screen Recording",
       helper: "Browser helper",
       installHelper: "Install helper",
       noBrowser: "No supported browser found.",
@@ -336,7 +346,7 @@ export const copy = {
       choose: "Choose window to hide",
       note: "Hiding applies from now on; reports already summarised keep their tasks.",
       empty: "Nothing hidden yet",
-      unavailable: "Needs the WorkLens GNOME extension.",
+      unavailable: "Picking a window is not available on macOS yet.",
       unhide: "Unhide",
       unhideLabel: "Unhide {app}",
       hiddenToast: "{app} hidden",
@@ -474,10 +484,10 @@ export const copy = {
       periodUnit: "s",
       idle: "Idle after",
       idleUnit: "min",
-      needsExtension: "Needs the WorkLens GNOME extension.",
+      needsExtension: "Needs the Accessibility permission.",
       loadFailed: "Couldn't read the capture settings.",
       reload: "Retry",
-      partial: "Saved, but the idle threshold didn't reach the GNOME extension",
+      partial: "Saved, but the idle threshold didn't reach the focus tracker",
       nextStart: "A new capture interval applies from the next Start.",
       save: "Save",
       saved: "Saved",
@@ -509,7 +519,7 @@ export const copy = {
         gate_denied: "gate denied",
         gate_timeout: "gate timed out",
         helper_connects: "browser helper connects",
-        extension_relinks: "extension relinks",
+        extension_relinks: "permission changes",
         keystore_pauses: "keystore pauses",
       },
       errorsTitle: "Last errors",
@@ -517,11 +527,11 @@ export const copy = {
       errorRow: "{code} \u00b7 {time} \u00b7 {message}",
       componentsTitle: "Components",
       extension: {
-        connected: "GNOME extension: connected (interface {interface})",
-        missing: "GNOME extension: not running",
-        not_paired: "GNOME extension: not paired",
-        too_old: "GNOME extension: too old (interface {found}, needs {interface})",
-        unsupported: "GNOME extension: not available on this desktop",
+        connected: "Accessibility: granted",
+        missing: "Focus tracking: not running",
+        not_paired: "Accessibility: not granted",
+        too_old: "WorkLens: too old (interface {found}, needs {interface})",
+        unsupported: "Focus tracking: not available",
       },
       helper: {
         connected: "Browser helper: connected ({browsers})",
@@ -544,7 +554,7 @@ export const copy = {
   // `CommandError.message` by `code` (error.rs `MESSAGES`).
   commandErrors: {
     invalid_transition: "That can't be done right now.",
-    degraded: "Recording needs the WorkLens GNOME Shell extension.",
+    degraded: "Recording needs the Accessibility and Screen Recording permissions.",
     store: "WorkLens couldn't save that.",
     disk_full: "The disk is full. Free some space to keep recording.",
     pairing: "This browser profile can't be paired.",

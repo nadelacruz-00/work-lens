@@ -20,7 +20,7 @@ use crate::notices::{Condition, NoticePayload};
 
 /// How often [`run_poll`] runs.
 pub const POLL_MS: u64 = 2_000;
-/// How long "Connecting extension…" waits for the first link.
+/// How long "Checking permissions…" waits for the first link.
 pub const LINKING_MS: u64 = 2_000;
 
 /// Applies platform events to the session until the stream ends.
@@ -330,7 +330,7 @@ pub fn watch_phase(core: Arc<AppCore>) -> impl std::future::Future<Output = ()> 
     }
 }
 
-/// Ends "Connecting extension…" after 2 s if no link arrived first.
+/// Ends "Checking permissions…" after 2 s if no link arrived first.
 pub async fn run_linking_timeout(core: Arc<AppCore>) {
     core.sleeper.sleep_ms(LINKING_MS).await;
     if core.end_linking() {

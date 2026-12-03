@@ -216,14 +216,46 @@ pub fn check_schema(db: &Path) -> Check {
     }
 }
 
+/// The two permission lines. A missing permission is a warning: macOS
+/// grants them per app, so the CLI in a terminal can lack one that the
+/// app bundle holds. `None` (not macOS) warns too.
+pub fn check_permissions(perms: Option<worklens_platform_macos::Permissions>) -> [Check; 2] {
+    const HINT: &str = "System Settings > Privacy & Security";
+    let line = |name: &'static str, granted: Option<bool>, pane: &str| match granted {
+        Some(true) => Check::new(Status::Ok, name, "granted"),
+        Some(false) => Check::new(
+            Status::Warn,
+            name,
+            format!("not granted to this process ({HINT} > {pane})"),
+        ),
+        None => Check::new(Status::Warn, name, "not macOS"),
+    };
+    [
+        line(
+            "accessibility",
+            perms.map(|p| p.accessibility),
+            "Accessibility",
+        ),
+        line(
+            "screen-recording",
+            perms.map(|p| p.screen_recording),
+            "Screen Recording",
+        ),
+    ]
+}
+
 /// All checks, in output order.
 pub async fn run_checks(
+    perms: Option<worklens_platform_macos::Permissions>,
     keystore: &impl KeystoreProbe,
     paths: &Paths,
     offline: bool,
     app_version: &str,
 ) -> Vec<Check> {
+    let [ax, screen] = check_permissions(perms);
     vec![
+        ax,
+        screen,
         check_keystore(keystore, offline).await,
         match &paths.home {
             Some(home) => check_browser_host(home, app_version),
@@ -287,6 +319,7 @@ pub fn run(args: Doctor) -> Result<(), Failure> {
         .build()
         .map_err(|e| fail(format!("cannot start the async runtime: {e}")))?;
     let checks = runtime.block_on(run_checks(
+        worklens_platform_macos::permissions(),
         &PlatformKeystore,
         &paths,
         args.offline,
@@ -440,13 +473,13 @@ mod tests {
             data_dir: Some(dir.path().join("data")),
             run_dir: None,
         };
-        let checks = run_checks(&FakeKeystore(Err("x".into())), &paths, true, "1.0.0").await;
+        let checks = run_checks(None, &FakeKeystore(Err("x".into())), &paths, true, "1.0.0").await;
         assert!(
             checks.iter().all(|c| c.status != Status::Fail),
             "{checks:?}"
         );
         let text = render(&checks);
-        assert_eq!(text.lines().count(), 4, "{text}");
+        assert_eq!(text.lines().count(), 6, "{text}");
         for line in text.lines() {
             let (word, rest) = line.split_once(' ').unwrap();
             assert!(["ok", "warn", "fail"].contains(&word), "{line}");
@@ -459,6 +492,27 @@ mod tests {
 #[cfg(test)]
 mod more_tests {
     use super::*;
+    use worklens_platform_macos::Permissions;
+
+    #[test]
+    fn permission_lines_warn_when_missing_and_never_fail() {
+        let all = Permissions {
+            accessibility: true,
+            screen_recording: true,
+        };
+        let [ax, sr] = check_permissions(Some(all));
+        assert_eq!((ax.status, sr.status), (Status::Ok, Status::Ok));
+        assert_eq!(ax.to_string(), "ok accessibility: granted");
+        let none = Permissions {
+            accessibility: false,
+            screen_recording: false,
+        };
+        let [ax, sr] = check_permissions(Some(none));
+        assert_eq!((ax.status, sr.status), (Status::Warn, Status::Warn));
+        assert!(sr.detail.contains("Screen Recording"), "{sr}");
+        let [ax, _] = check_permissions(None);
+        assert_eq!(ax.to_string(), "warn accessibility: not macOS");
+    }
 
     struct Down;
     impl KeystoreProbe for Down {
@@ -474,12 +528,12 @@ mod more_tests {
             data_dir: None,
             run_dir: None,
         };
-        let checks = run_checks(&Down, &paths, true, "1").await;
+        let checks = run_checks(None, &Down, &paths, true, "1").await;
         assert!(
             checks.iter().all(|c| c.status != Status::Fail),
             "{checks:?}"
         );
-        assert_eq!(checks.len(), 4);
+        assert_eq!(checks.len(), 6);
     }
 
     #[test]

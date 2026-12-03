@@ -68,7 +68,7 @@ describe("Capture settings", () => {
   it("idle field disabled without the extension", async () => {
     await mount(settings({ idleMinutes: null }));
     expect(screen.getByLabelText("Idle after")).toBeDisabled();
-    expect(screen.getByText("Needs the WorkLens GNOME extension.")).toBeInTheDocument();
+    expect(screen.getByText("Needs the Accessibility permission.")).toBeInTheDocument();
     bridge.handle("set_capture_settings", (a: { v: CaptureSettingsView }) => ({ ...a.v, idleMinutes: null }));
     await save();
     expect(saves()[0]?.args).toEqual({ v: { scale: 60, quality: 70, periodS: 60, idleMinutes: null } });
@@ -81,7 +81,7 @@ describe("Capture settings", () => {
     });
     fireEvent.change(screen.getByLabelText("Idle after"), { target: { value: "9" } });
     await save();
-    expect(screen.getByText("Saved, but the idle threshold didn't reach the GNOME extension")).toBeInTheDocument();
+    expect(screen.getByText("Saved, but the idle threshold didn't reach the focus tracker")).toBeInTheDocument();
     expect(screen.queryByText("Saved")).toBeNull();
   });
 

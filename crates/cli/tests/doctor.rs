@@ -42,7 +42,8 @@ fn offline_with_nothing_installed_exits_zero_with_warnings() {
     assert!(text.contains("ok keystore: skipped"), "{text}");
     assert!(text.contains("warn ipc-socket:"), "{text}");
     assert!(!text.contains("fail "), "{text}");
-    assert_eq!(text.lines().count(), 4, "{text}");
+    assert_eq!(text.lines().count(), 6, "{text}");
+    assert!(text.contains(" accessibility: "), "{text}");
 }
 
 #[test]

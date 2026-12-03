@@ -151,7 +151,7 @@ describe("StatusPill", () => {
     [view("paused", { pausedUntilMs: new Date(2025, 9, 24, 11, 30).getTime() }), "Paused until 11:30"],
     [view("idle"), "Idle"],
     [view("summarizing"), "Summarising"],
-    [view("idle", { linking: true }), "Connecting extension…"],
+    [view("idle", { linking: true }), "Checking permissions…"],
     [view("recording", { degraded: true }), "Degraded"],
   ])("status pill copy per phase and linking: %o shows %s", async (v, text) => {
     bridge.handle("get_status", () => v);

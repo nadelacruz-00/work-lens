@@ -117,7 +117,7 @@ export interface CommandError {
   message: string;
 }
 
-export type LinkId = "openrouter_credits" | "openrouter_keys" | "extension_release";
+export type LinkId = "openrouter_credits" | "openrouter_keys" | "privacy_settings";
 
 export type HiddenReasonId = "no_work_signal" | "not_approved" | "hidden_app" | "helper_offline" | "self";
 /** In the order of `fixtures/ipc/hidden_reasons.json` (a test keeps them equal). */

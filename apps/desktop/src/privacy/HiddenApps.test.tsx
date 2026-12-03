@@ -50,7 +50,7 @@ describe("HiddenApps", () => {
     listed.unmount();
 
     await mount(null);
-    expect(screen.getByText("Needs the WorkLens GNOME extension.")).toBeInTheDocument();
+    expect(screen.getByText("Picking a window is not available on macOS yet.")).toBeInTheDocument();
     expect(screen.queryByRole("list")).toBeNull();
     expect(screen.queryByRole("button", { name: "Choose window to hide" })).toBeNull();
   });

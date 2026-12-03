@@ -192,9 +192,9 @@ describe("FirstRun", () => {
   it("the key and extension steps act", async () => {
     await mount(setupState());
     bridge.handle("open_link", () => undefined);
-    fireEvent.click(screen.getByRole("button", { name: "Download zip" }));
+    fireEvent.click(screen.getByRole("button", { name: "Open System Settings" }));
     await flush();
-    expect(calls("open_link")[0]?.args).toEqual({ id: "extension_release" });
+    expect(calls("open_link")[0]?.args).toEqual({ id: "privacy_settings" });
     fireEvent.click(screen.getByRole("button", { name: "Add key" }));
     expect(screen.getByTestId("view")).toBeInTheDocument();
   });
@@ -254,14 +254,14 @@ describe("FirstRun", () => {
   it("the extension hint follows the state", async () => {
     const ext = (extension: SetupState["extension"]) => setupState({ extension });
     await mount(ext("missing"));
-    expect(screen.getByTestId("step-extension")).toHaveTextContent("Install the zip, then log out and back in");
-    expect(screen.getByRole("button", { name: "Download zip" })).toBeInTheDocument();
+    expect(screen.getByTestId("step-extension")).toHaveTextContent("turn on WorkLens under Accessibility");
+    expect(screen.getByRole("button", { name: "Open System Settings" })).toBeInTheDocument();
   });
 
   it.each([
-    ["too_old", "Update the WorkLens extension"],
-    ["not_paired", "Pairing failed; reinstall extension"],
-    ["unsupported", "Recording needs the WorkLens GNOME extension."],
+    ["too_old", "Update WorkLens"],
+    ["not_paired", "Accessibility permission needed · capture paused"],
+    ["unsupported", "Recording needs the Accessibility and Screen Recording permissions."],
   ] as const)("extension %s shows its own line, not the install hint", async (state, line) => {
     await mount(setupState({ extension: state }));
     const row = screen.getByTestId("step-extension");
@@ -271,7 +271,7 @@ describe("FirstRun", () => {
 
   it("too_old names the needed interface when the extension reported it", async () => {
     await mount(setupState({ extension: "too_old", extensionNeed: 3 }));
-    expect(screen.getByTestId("step-extension")).toHaveTextContent("Update the WorkLens extension (need interface 3)");
+    expect(screen.getByTestId("step-extension")).toHaveTextContent("Update WorkLens (need interface 3)");
   });
 
   it("Show setup checklist closes the Settings overlay", async () => {

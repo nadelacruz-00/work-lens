@@ -32,6 +32,25 @@ pub async fn connect() -> Arc<dyn Platform> {
     }
 }
 
+/// The macOS privacy permissions of this process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Permissions {
+    pub accessibility: bool,
+    pub screen_recording: bool,
+}
+
+/// This process's permissions; `None` on other OSes. Never prompts.
+pub fn permissions() -> Option<Permissions> {
+    #[cfg(target_os = "macos")]
+    {
+        Some(macos::permissions())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
 /// Whether the keystore answers, without reading a secret. `Err` is a
 /// message for people.
 pub async fn keystore_status() -> Result<(), String> {

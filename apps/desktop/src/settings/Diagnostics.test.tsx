@@ -69,13 +69,13 @@ describe("Diagnostics settings", () => {
     const counters = screen.getByRole("list", { name: "Counters" });
     expect(within(counters).getAllByRole("listitem")).toHaveLength(14);
     expect(within(counters).getByText("frames captured")).toBeInTheDocument();
-    expect(within(counters).getByText("extension relinks")).toBeInTheDocument();
+    expect(within(counters).getByText("permission changes")).toBeInTheDocument();
     expect(counters.className).toContain("font-mono");
     const errors = screen.getByRole("list", { name: "Last errors" });
     const time = dayMonthTime(Date.parse("2026-10-27T09:15:00.000Z"));
     expect(within(errors).getByText(`batch_failed · ${time} · batch upload failed`)).toBeInTheDocument();
     const status = screen.getByRole("list", { name: "Components" });
-    expect(within(status).getByText("GNOME extension: connected (interface 2)")).toBeInTheDocument();
+    expect(within(status).getByText("Accessibility: granted")).toBeInTheDocument();
     expect(within(status).getByText("Browser helper: connected (firefox)")).toBeInTheDocument();
     expect(within(status).getByText("Keystore: unlocked")).toBeInTheDocument();
     expect(within(status).getByText("Disk: space available")).toBeInTheDocument();
@@ -100,7 +100,7 @@ describe("Diagnostics settings", () => {
     );
     await mount();
     expect(screen.getByText("No errors since WorkLens started.")).toBeInTheDocument();
-    expect(screen.getByText("GNOME extension: too old (interface 1, needs 2)")).toBeInTheDocument();
+    expect(screen.getByText("WorkLens: too old (interface 1, needs 2)")).toBeInTheDocument();
     expect(screen.getByText("Browser helper: browser listener off")).toBeInTheDocument();
     expect(screen.getByText("Keystore: locked")).toBeInTheDocument();
     expect(screen.getByText("Disk: full")).toBeInTheDocument();

@@ -144,7 +144,7 @@ describe("commands", () => {
 
   it("a rejected command surfaces the CommandError", async () => {
     mock.handle("start_session", () => {
-      throw { code: "degraded", message: "Recording needs the WorkLens GNOME Shell extension." };
+      throw { code: "degraded", message: "Recording needs the Accessibility and Screen Recording permissions." };
     });
     await expect(commands.startSession()).rejects.toMatchObject({ code: "degraded" });
   });

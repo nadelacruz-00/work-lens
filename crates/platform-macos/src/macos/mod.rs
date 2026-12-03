@@ -32,6 +32,13 @@ use crate::tracker::{Focus, Poll, Tracker};
 
 pub use keychain::status as keychain_status;
 
+pub fn permissions() -> crate::Permissions {
+    crate::Permissions {
+        accessibility: focus::trusted(),
+        screen_recording: focus::can_record(),
+    }
+}
+
 const SAMPLE_EVERY: Duration = Duration::from_millis(250);
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(5);
 

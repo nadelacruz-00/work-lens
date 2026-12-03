@@ -2,24 +2,24 @@
 
 Each entry below is headed by the exact words WorkLens shows (placeholders such as `{need}` stand for the value filled in at run time). A test (`apps/desktop/src/troubleshooting.test.ts`) fails if a notice in `apps/desktop/src/copy.ts` has no heading here, so search this page for the text you saw.
 
-Every entry says what probably happened, what WorkLens already did on its own, what you can do, and which line of `worklens doctor` confirms it. Run `worklens doctor` first when in doubt: it prints one line per check (`extension`, `pair-file`, `keystore`, `browser-host`, `ipc-socket`, `database`), each marked ok, warn or fail, and exits non-zero only if a check fails. It only reads: it never pairs, never connects to the socket and changes nothing, so a passing `pair-file` means the file looks right, not that the extension accepted it. The keystore check only looks for the default keyring: it never creates one and never asks to unlock it, so a missing or locked default keyring fails it. The `browser-host` check gives the installed host 5 seconds to report its version and warns if it does not. With `--offline` the keystore check is skipped and reported as ok, the `browser-host` check is a warning either way when no browser is found, and only the extension (and the session bus it needs) turn from fail to warn. To collect something to attach to a bug report, run `worklens doctor --bundle <file.zip>`: it writes a zip with the recent logs, redacted settings, versions and the doctor output. In the app, Settings → Diagnostics shows the live counters, the last 20 errors and each component's status, and Export diagnostics bundle writes the same zip (its `doctor.txt` holds the app's own component status instead of the CLI checks). Where no line applies, the entry says so.
+Every entry says what probably happened, what WorkLens already did on its own, what you can do, and which line of `worklens doctor` confirms it. Run `worklens doctor` first when in doubt: it prints one line per check (`accessibility`, `screen-recording`, `keystore`, `browser-host`, `ipc-socket`, `database`), each marked ok, warn or fail, and exits non-zero only if a check fails. It only reads: it never asks for a permission, never connects to the socket and changes nothing. The permission checks report what macOS says about the `worklens` binary you ran; the app bundle has its own entries in System Settings, so read them as a hint when you run the CLI from a terminal. The keystore check reads item attributes in the login Keychain, never a secret, so it shows no prompt. The `browser-host` check gives the installed host 5 seconds to report its version and warns if it does not. With `--offline` the keystore check is skipped and reported as ok, and the `browser-host` check is a warning either way when no browser is found. To collect something to attach to a bug report, run `worklens doctor --bundle <file.zip>`: it writes a zip with the recent logs, redacted settings, versions and the doctor output. In the app, Settings → Diagnostics shows the live counters, the last 20 errors and each component's status, and Export diagnostics bundle writes the same zip (its `doctor.txt` holds the app's own component status instead of the CLI checks). Where no line applies, the entry says so.
 
-Logs are JSON, one file a day, in `~/.local/share/worklens/logs/worklens-YYYY-MM-DD.json` (the last 7 days are kept). They hold ids, error codes and counters, never frame contents, tokens, API keys, URL query strings or the titles of hidden windows.
+Logs are JSON, one file a day, in `~/Library/Logs/WorkLens/worklens-YYYY-MM-DD.json` (the last 7 days are kept). Console.app lists them under Log Reports. They hold ids, error codes and counters, never frame contents, tokens, API keys, URL query strings or the titles of hidden windows.
 
 ## Status bar notices
 
 ### Pick a window on screen…
 
-Cause: you chose to hide an app by picking its window, and the system's window picker is open. This is a hand-off, not a fault.
-Already done: the notice stays up while the picker runs. Capture does not wait for it.
-You can: click the window of the app to hide; from then on it is hidden for today and the current recording. Escape, or letting the picker time out, cancels and hides nothing.
+Cause: you chose to hide an app by picking its window. On macOS this picker is not available yet, so this notice does not show in the current build.
+Already done: nothing.
+You can: hide an app from the Privacy screen.
 Doctor: no line.
 
 ### Keystore locked; capture paused
 
-Cause: the desktop keyring is locked or not running, so WorkLens cannot read the key that encrypts waiting frames and your API key.
-Already done: capture paused. WorkLens never writes frames unencrypted, and tries the keyring again every 30 seconds.
-You can: unlock the login keyring (log in again, or open Passwords and Keys and unlock it), then press Retry.
+Cause: the login Keychain is locked, or you denied WorkLens access to its items, so WorkLens cannot read the key that encrypts waiting frames and your API key.
+Already done: capture paused. WorkLens never writes frames unencrypted, and tries the Keychain again every 30 seconds.
+You can: unlock the login Keychain (log in again, or unlock it in Keychain Access). If macOS asks if WorkLens may use its items, choose Always Allow. Then press Retry.
 Doctor: `keystore`.
 
 ### Disk full; capture paused
@@ -29,40 +29,40 @@ Already done: capture is paused. While the notice is up WorkLens checks the free
 You can: free some space, then press Retry to check right away.
 Doctor: no line; check free space with `df -h ~`.
 
-### Extension not running
+### Focus tracking stopped
 
-Cause: the WorkLens GNOME extension stopped, was disabled, or gnome-shell restarted.
-Already done: the open event was closed, and WorkLens waits for the extension to come back and pairs with it again by itself.
-You can: enable the extension in the Extensions app. After a first install or an update on Wayland, log out and back in: GNOME loads new extension code only at login.
-Doctor: `extension`.
+Cause: the focus tracker in WorkLens stopped. macOS builds of WorkLens have no extension, so this notice is not expected; if it shows, it is a bug.
+Already done: the open event was closed.
+You can: quit and start WorkLens again, then attach `worklens doctor --bundle <file.zip>` to a bug report.
+Doctor: no line.
 
-### Pairing failed; reinstall extension
+### Accessibility permission needed · capture paused
 
-Cause: the extension did not accept the pairing token, or the pair file could not be prepared (for example its folder is not writable). One failed attempt is enough to raise this notice. A common cause in development: WorkLens was started with a different `XDG_DATA_HOME` from your GNOME session, so the app writes the token to one pair file and the extension reads another.
-Already done: the app keeps the pair file in place (a missing, malformed or symlinked file is replaced with a fresh private one). If the failure was a transient one (the extension did not answer, or the pair file could not be prepared), a capture or a window pick sends `Pair` again, at most once per relink interval. If the extension actually refused the token, nothing is retried by itself. If the extension denies a call mid-session, the app checks who owns the extension's bus name and pairs once more before giving up.
-You can: if you set `XDG_DATA_HOME` when starting WorkLens, start it without it. Otherwise press Re-pair on the notice, which relinks right away. If the extension keeps refusing, log out and back in so GNOME restarts it, and if that does not help, reinstall the extension zip (the "Download zip" button in the setup checklist on the Live Workspace, while the checklist is showing) and log out and back in.
-Doctor: `pair-file` (shows whether the file looks right), then `extension`.
+Cause: WorkLens does not hold the Accessibility permission, so it cannot read which app and window have focus. macOS also removes the permission when a new, differently signed build replaces the app.
+Already done: no focus events are recorded and nothing is captured. WorkLens checks the permission four times a second and clears the notice by itself when you grant it.
+You can: open System Settings → Privacy & Security → Accessibility and turn on WorkLens (the "Open System Settings" button in the setup checklist goes there). If WorkLens is already on the list but the notice stays, remove it with the minus button and add it again.
+Doctor: `accessibility`.
 
-### Update the WorkLens extension (need interface {need})
+### Update WorkLens (need interface {need})
 
-Cause: the installed extension speaks an older interface than this app needs.
-Already done: capture disabled rather than guessing at an old protocol.
-You can: download the current zip with the "Download zip" button in the setup checklist, install it, and log out and back in.
-Doctor: `extension` (prints the interface version it found).
-
-### Update the WorkLens extension
-
-Cause: as above, but the extension did not report which interface it speaks.
+Cause: kept from the Linux build, where the GNOME extension could be older than the app. macOS builds have no extension, so this notice is not expected.
 Already done: capture disabled.
-You can: reinstall the extension as above.
-Doctor: `extension`.
+You can: install the current WorkLens release.
+Doctor: no line.
 
-### Degraded: no window hook. Install the WorkLens extension
+### Update WorkLens
 
-Cause: WorkLens has no link to the extension. That is the case when the extension is not installed (on GNOME Wayland nothing else can tell WorkLens which window has focus), but also briefly at launch before the link has settled, and when there is no session bus to reach the extension on.
+Cause: as above, without an interface number.
+Already done: capture disabled.
+You can: install the current WorkLens release.
+Doctor: no line.
+
+### Degraded: grant Accessibility and Screen Recording in System Settings
+
+Cause: WorkLens cannot read the focus or capture windows: the Accessibility permission, the Screen Recording permission, or both, are missing. It also shows for a moment at launch, before WorkLens has checked the permissions.
 Already done: nothing is captured while it shows.
-You can: if it stays, install the extension from the setup checklist and log out and back in; if it was only a moment after launch, it goes away by itself.
-Doctor: `extension`.
+You can: open System Settings → Privacy & Security and turn on WorkLens under Accessibility and under Screen Recording. macOS asks you to quit and reopen WorkLens after you grant Screen Recording. If it was only a moment after launch, it goes away by itself.
+Doctor: `accessibility`, `screen-recording`.
 
 ### Browser helper outdated
 

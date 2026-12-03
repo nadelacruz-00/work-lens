@@ -1,5 +1,5 @@
-//! The GNOME tray (the WorkLens Shell extension's panel button): its state
-//! from the session, and its menu actions.
+//! The tray (the macOS menu-bar item, `menubar.rs`): its state from the
+//! session, and its menu actions.
 //!
 //! The state is pushed by `pumps::run_poll` through [`sync_tray`] whenever it
 //! changes, again after the extension re-pairs, and again on the next poll
@@ -18,13 +18,13 @@ use crate::ui::SessionView;
 use crate::window::WindowControl;
 use crate::zone::Zone;
 
-/// The panel labels (mirrored in `src/copy.ts` as `tray`).
+/// The status labels (mirrored in `src/copy.ts` as `tray`).
 pub const TRAY_RECORDING: &str = "WorkLens · Recording";
 pub const TRAY_PAUSED: &str = "WorkLens · Paused";
 pub const TRAY_PAUSED_UNTIL: &str = "WorkLens · Paused until";
 pub const TRAY_SUMMARISING: &str = "WorkLens · Summarising";
 
-/// The longest the poll waits for `set_tray` (a hung gnome-shell).
+/// The longest the poll waits for `set_tray`.
 pub const SET_TRAY_TIMEOUT_MS: u64 = 2_000;
 
 /// The tray state of `view` at `now_ms`; `zone` formats "Paused until HH:MM".
