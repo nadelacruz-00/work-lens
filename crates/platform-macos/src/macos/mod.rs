@@ -179,11 +179,15 @@ fn spawn_sampler(
                 return;
             };
             let mut tracker = Tracker::new();
-            let mut trusted: Option<bool> = None;
+            // A change of either permission re-sends the link, so the app
+            // reads `capabilities()` again (Screen Recording can be removed
+            // while WorkLens runs).
+            let mut perms: Option<(bool, bool)> = None;
             loop {
                 let now_trusted = focus::trusted();
-                if trusted != Some(now_trusted) {
-                    trusted = Some(now_trusted);
+                let now = (now_trusted, focus::can_record());
+                if perms != Some(now) {
+                    perms = Some(now);
                     tracker.forget_focus();
                     let link = if now_trusted {
                         LinkStatus::Paired

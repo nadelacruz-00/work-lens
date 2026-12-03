@@ -99,7 +99,16 @@ async fn on_platform_event(core: &AppCore, event: PlatformEvent) {
             core.recompute_degraded();
             match link {
                 LinkStatus::Paired => {
-                    core.notices.clear(Condition::Extension);
+                    // Focus works, but capture can still be off (no Screen
+                    // Recording permission): keep that notice up.
+                    if core.platform.capabilities().capture {
+                        core.notices.clear(Condition::Extension);
+                    } else {
+                        core.notices.set(
+                            Condition::Extension,
+                            NoticePayload::extension("unsupported"),
+                        );
+                    }
                     core.rearm_tray();
                     // The extension's hidden apps are the persistent list:
                     // a hidden browser's events stay dropped after a restart.
@@ -529,6 +538,30 @@ pub(crate) mod tests {
         feed(&t, vec![PlatformEvent::Link(LinkStatus::Paired)]).await;
         assert_eq!(w.shows(), 0);
         assert_eq!(t.sink.window_hidden(), vec![true]);
+    }
+
+    #[tokio::test]
+    async fn a_paired_link_without_capture_keeps_the_degraded_notice() {
+        let t = TestCore::build();
+        t.platform.set_capabilities(Capabilities {
+            focus: true,
+            capture: false,
+            picker: false,
+        });
+        feed(&t, vec![PlatformEvent::Link(LinkStatus::Paired)]).await;
+        assert!(t.core.cached_status().degraded);
+        assert_eq!(
+            t.core.notices.payload(Condition::Extension),
+            Some(NoticePayload::extension("unsupported"))
+        );
+        t.platform.set_capabilities(Capabilities {
+            focus: true,
+            capture: true,
+            picker: false,
+        });
+        feed(&t, vec![PlatformEvent::Link(LinkStatus::Paired)]).await;
+        assert!(!t.core.cached_status().degraded);
+        assert_eq!(t.core.notices.payload(Condition::Extension), None);
     }
 
     #[tokio::test]
