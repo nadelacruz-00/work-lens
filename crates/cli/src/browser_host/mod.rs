@@ -80,7 +80,15 @@ impl Connector for SocketConnector {
 }
 
 pub fn run(args: BrowserHost) -> Result<(), Failure> {
-    let browser = browser::detect(args.browser.as_deref(), browser::parent_comm().as_deref());
+    // `ps` runs only without `--browser`: it is a process start the host
+    // otherwise does not need before it reads stdin.
+    let named = args.browser.as_deref().filter(|b| !b.trim().is_empty());
+    let parent = if named.is_none() {
+        browser::parent_comm()
+    } else {
+        None
+    };
+    let browser = browser::detect(named, parent.as_deref());
     let path = worklens_core::paths::run_dir().map(|d| browser_protocol::socket_path(&d));
     if path.is_none() {
         eprintln!("worklens browser-host: HOME is not set; events stay buffered");
