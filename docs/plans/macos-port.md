@@ -158,7 +158,7 @@ Each wave ends with green checks on a macOS runner (`macos-14`, Apple silicon).
 
 ## 6. Status (2026-12-04)
 
-Branch `macos/m1-workspace`. All checks pass on Linux (`cargo fmt`, `cargo clippy -D warnings`, 1142 Rust tests, 552 frontend tests). The whole workspace also passes `cargo clippy --target aarch64-apple-darwin -D warnings` with a stub C compiler. Nothing has been linked or run on a Mac.
+Branch `macos/m1-workspace`. All checks pass on Linux (`cargo fmt`, `cargo clippy -D warnings`, 1144 Rust tests, 552 frontend tests). The whole workspace also passes `cargo clippy --target aarch64-apple-darwin -D warnings` with a stub C compiler. Nothing has been linked or run on a Mac.
 
 | Wave | State |
 | --- | --- |
@@ -167,6 +167,8 @@ Branch `macos/m1-workspace`. All checks pass on Linux (`cargo fmt`, `cargo clipp
 | M3 capture | Done (untested on a Mac). The `probe capture` CLI command replaces `probe gnome`. |
 | M4 tray, copy, doctor | Done except one rename. Menu-bar item with template icons, permission copy, TROUBLESHOOTING, doctor lines, Screen Recording state in the degraded notice, app picker. Open: rename `LinkStatus` and the `extension.*` copy keys to permission terms (code clarity only). |
 | M5 signing | Workflow ready: `release.yml` signs, notarizes and checks the bundle when the `APPLE_*` secrets exist. Open: the secrets themselves (a Developer ID certificate and an app-specific password). |
-| M6 docs and probes | Partly done. README, AGENTS.md, TROUBLESHOOTING, `docs/probes/macos-manual.md`. Open: `design-states.md` review, the handover, the old Linux probes. |
+| M6 docs and probes | Done for the repo: README, AGENTS.md, TROUBLESHOOTING, `docs/probes/macos-manual.md`, Linux probes marked as records (`design-states.md` has no GNOME text). Open: the handover (`docs/HANDOVER.md` is untracked and was not changed). |
+
+Known flaky test: `crates/cli/tests/doctor.rs` `offline_with_nothing_installed_exits_zero_with_warnings` failed once (line count) in one full workspace run on Linux. It did not fail again in 3 full runs and 30 parallel runs. Cause not found.
 
 Next step: run `docs/probes/macos-manual.md` on a Mac.
