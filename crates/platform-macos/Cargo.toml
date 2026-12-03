@@ -9,6 +9,30 @@ license.workspace = true
 [dependencies]
 worklens-platform.workspace = true
 worklens-core.workspace = true
+futures-core.workspace = true
+image = { version = "0.25.10", default-features = false, features = ["jpeg"] }
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+tracing.workspace = true
 
-[lints]
-workspace = true
+# The workspace forbids unsafe code. This crate calls macOS C and
+# Objective-C APIs, so it denies unsafe code and allows it only in the
+# `macos` module (`#![allow(unsafe_code)]` there). Keep the rest in step
+# with `[workspace.lints]`.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+dbg_macro = "deny"
+todo = "warn"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-core-foundation = "0.3"
+objc2-core-graphics = "0.3"
+objc2-foundation = "0.3"
+objc2-screen-capture-kit = "0.3"
+security-framework = "3"

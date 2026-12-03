@@ -3,22 +3,46 @@
 //! WorkLens runs focus tracking, capture, session signals and the Keychain
 //! in-process: macOS gives these to any app that holds the Accessibility and
 //! Screen Recording permissions, so no helper process and no pairing exist.
-//! See `docs/plans/macos-port.md` (waves M2 to M4).
+//! The `Link` event reports the Accessibility permission until M4 replaces
+//! link states with permission states (`docs/plans/macos-port.md`).
 //!
-//! Only the `connect` entry point exists so far. It returns the null
-//! platform (Degraded) until the native parts land.
+//! The pure parts (`tracker`, `jpeg`, `settings_file`) build and test on
+//! any OS. On other targets `connect` returns the null platform.
+
+pub mod jpeg;
+#[cfg(target_os = "macos")]
+mod macos;
+pub mod settings_file;
+pub mod tracker;
 
 use std::sync::Arc;
 
 use worklens_platform::Platform;
 
-/// The platform backend for this process.
+/// The platform backend for this process. Call it once: it starts the
+/// focus and power threads.
 pub async fn connect() -> Arc<dyn Platform> {
-    Arc::new(worklens_platform::null::NullPlatform)
+    #[cfg(target_os = "macos")]
+    {
+        Arc::new(macos::MacPlatform::start())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Arc::new(worklens_platform::null::NullPlatform)
+    }
 }
 
-/// Whether the keystore can be used, without reading a secret. `Err` is a
+/// Whether the keystore answers, without reading a secret. `Err` is a
 /// message for people.
 pub async fn keystore_status() -> Result<(), String> {
-    Err("no keystore backend in this build yet".to_owned())
+    #[cfg(target_os = "macos")]
+    {
+        tokio::task::spawn_blocking(macos::keychain_status)
+            .await
+            .map_err(|_| "keychain check failed".to_owned())?
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("no keystore backend on this OS".to_owned())
+    }
 }
