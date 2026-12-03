@@ -13,7 +13,7 @@ import { ClipboardFallback } from "./ClipboardFallback";
 /**
  * Copy for Email, Export Markdown and Mark as sent for the view on screen.
  * Each finalizes the draft and toasts what happened; Rust writes the
- * clipboard (the HTML never enters the DOM). Ctrl+Shift+C is Copy while it
+ * clipboard (the HTML never enters the DOM). Cmd+Shift+C is Copy while it
  * is enabled.
  */
 export function ExportBar({

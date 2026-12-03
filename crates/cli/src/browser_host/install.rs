@@ -30,7 +30,7 @@ pub struct BrowserHelper {
 
 #[derive(Debug, Subcommand)]
 enum Action {
-    /// Copy the host to ~/.local/bin and write a manifest per detected browser.
+    /// Copy the host to ~/Library/Application Support/WorkLens/bin and write a manifest per detected browser.
     Install {
         /// Overwrite a host binary or wrapper WorkLens did not write.
         #[arg(long)]
@@ -66,41 +66,41 @@ pub const BROWSERS: &[Browser] = &[
     Browser {
         family: "chromium",
         kind: Kind::Chromium,
-        config_dir: ".config/chromium",
-        manifest_dir: ".config/chromium/NativeMessagingHosts",
+        config_dir: "Library/Application Support/Chromium",
+        manifest_dir: "Library/Application Support/Chromium/NativeMessagingHosts",
     },
     Browser {
         family: "brave",
         kind: Kind::Chromium,
-        config_dir: ".config/BraveSoftware/Brave-Browser",
-        manifest_dir: ".config/BraveSoftware/Brave-Browser/NativeMessagingHosts",
+        config_dir: "Library/Application Support/BraveSoftware/Brave-Browser",
+        manifest_dir: "Library/Application Support/BraveSoftware/Brave-Browser/NativeMessagingHosts",
     },
-    // Only where installed: never create ~/.config/google-chrome.
+    // Only where installed: never create ~/Library/Application Support/Google/Chrome.
     Browser {
         family: "chrome",
         kind: Kind::Chromium,
-        config_dir: ".config/google-chrome",
-        manifest_dir: ".config/google-chrome/NativeMessagingHosts",
+        config_dir: "Library/Application Support/Google/Chrome",
+        manifest_dir: "Library/Application Support/Google/Chrome/NativeMessagingHosts",
     },
     Browser {
         family: "firefox",
         kind: Kind::Gecko,
-        config_dir: ".mozilla",
-        manifest_dir: ".mozilla/native-messaging-hosts",
+        config_dir: "Library/Application Support/Firefox",
+        manifest_dir: "Library/Application Support/Mozilla/NativeMessagingHosts",
     },
     // Zen's path is the one other tools document (1Password's manifest goes
-    // in ~/.zen/native-messaging-hosts); Zen's own docs do not state it.
+    // in ~/Library/Application Support/zen/NativeMessagingHosts); Zen's own docs do not state it.
     Browser {
         family: "zen",
         kind: Kind::Gecko,
-        config_dir: ".zen",
-        manifest_dir: ".zen/native-messaging-hosts",
+        config_dir: "Library/Application Support/zen",
+        manifest_dir: "Library/Application Support/zen/NativeMessagingHosts",
     },
 ];
 
 /// The stable host: a copy of the running binary.
 const HOST_BINARY: &str = "worklens-browser-host";
-const BIN_DIR: &str = ".local/bin";
+const BIN_DIR: &str = "Library/Application Support/WorkLens/bin";
 
 /// One browser's state for `status`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -356,9 +356,7 @@ pub fn status(home: &Path, app_version: &str) -> Vec<StatusLine> {
 }
 
 /// [`status`] with the host's `--version` answer (to tell a hung host
-/// apart), waiting at most `timeout` for it. Only the Linux-only doctor
-/// calls it.
-#[cfg(target_os = "linux")]
+/// apart), waiting at most `timeout` for it. The doctor calls it.
 pub fn status_within(
     home: &Path,
     app_version: &str,
@@ -571,34 +569,59 @@ mod tests {
 
     #[test]
     fn only_present_browsers_get_manifests() {
-        let home = temp_home(&[".config/chromium", ".mozilla"]);
+        let home = temp_home(&[
+            "Library/Application Support/Chromium",
+            "Library/Application Support/Firefox",
+        ]);
         let src = stub(home.path(), "1.0.0");
         let done = install(home.path(), &src, false).unwrap();
         assert_eq!(done, vec!["chromium", "firefox"]);
-        assert!(manifest(home.path(), ".config/chromium/NativeMessagingHosts").exists());
-        assert!(manifest(home.path(), ".mozilla/native-messaging-hosts").exists());
-        assert!(!home.path().join(".config/google-chrome").exists());
-        assert!(!home.path().join(".config/BraveSoftware").exists());
-        assert!(!home.path().join(".zen").exists());
+        assert!(
+            manifest(
+                home.path(),
+                "Library/Application Support/Chromium/NativeMessagingHosts"
+            )
+            .exists()
+        );
+        assert!(
+            manifest(
+                home.path(),
+                "Library/Application Support/Mozilla/NativeMessagingHosts"
+            )
+            .exists()
+        );
+        assert!(
+            !home
+                .path()
+                .join("Library/Application Support/Google/Chrome")
+                .exists()
+        );
+        assert!(
+            !home
+                .path()
+                .join("Library/Application Support/BraveSoftware")
+                .exists()
+        );
+        assert!(!home.path().join("Library/Application Support/zen").exists());
     }
 
     #[test]
     fn every_supported_browser_has_its_documented_dir() {
         let home = temp_home(&[
-            ".config/chromium",
-            ".config/BraveSoftware/Brave-Browser",
-            ".config/google-chrome",
-            ".mozilla",
-            ".zen",
+            "Library/Application Support/Chromium",
+            "Library/Application Support/BraveSoftware/Brave-Browser",
+            "Library/Application Support/Google/Chrome",
+            "Library/Application Support/Firefox",
+            "Library/Application Support/zen",
         ]);
         let src = stub(home.path(), "1.0.0");
         install(home.path(), &src, false).unwrap();
         for d in [
-            ".config/chromium/NativeMessagingHosts",
-            ".config/BraveSoftware/Brave-Browser/NativeMessagingHosts",
-            ".config/google-chrome/NativeMessagingHosts",
-            ".mozilla/native-messaging-hosts",
-            ".zen/native-messaging-hosts",
+            "Library/Application Support/Chromium/NativeMessagingHosts",
+            "Library/Application Support/BraveSoftware/Brave-Browser/NativeMessagingHosts",
+            "Library/Application Support/Google/Chrome/NativeMessagingHosts",
+            "Library/Application Support/Mozilla/NativeMessagingHosts",
+            "Library/Application Support/zen/NativeMessagingHosts",
         ] {
             assert!(manifest(home.path(), d).exists(), "{d}");
         }
@@ -606,10 +629,13 @@ mod tests {
 
     #[test]
     fn manifests_are_exact() {
-        let home = temp_home(&[".config/chromium", ".mozilla"]);
+        let home = temp_home(&[
+            "Library/Application Support/Chromium",
+            "Library/Application Support/Firefox",
+        ]);
         let src = stub(home.path(), "1.0.0");
         install(home.path(), &src, false).unwrap();
-        let bin = home.path().join(".local/bin");
+        let bin = home.path().join("Library/Application Support/WorkLens/bin");
         let read = |p: PathBuf| -> serde_json::Value {
             assert_eq!(
                 fs::metadata(&p).unwrap().permissions().mode() & 0o777,
@@ -619,7 +645,7 @@ mod tests {
         };
         let chromium = read(manifest(
             home.path(),
-            ".config/chromium/NativeMessagingHosts",
+            "Library/Application Support/Chromium/NativeMessagingHosts",
         ));
         assert_eq!(
             chromium,
@@ -631,7 +657,10 @@ mod tests {
                 "allowed_origins": ["chrome-extension://hnhcocffihjhpjbbimhpfipdafcbaebe/"],
             })
         );
-        let firefox = read(manifest(home.path(), ".mozilla/native-messaging-hosts"));
+        let firefox = read(manifest(
+            home.path(),
+            "Library/Application Support/Mozilla/NativeMessagingHosts",
+        ));
         assert_eq!(
             firefox,
             serde_json::json!({
@@ -674,7 +703,10 @@ mod tests {
 
     #[test]
     fn status_json_has_stable_fields_for_every_state() {
-        let home = temp_home(&[".config/chromium", ".mozilla"]);
+        let home = temp_home(&[
+            "Library/Application Support/Chromium",
+            "Library/Application Support/Firefox",
+        ]);
         assert_eq!(
             status_json(home.path(), "1.0.0"),
             serde_json::json!({
@@ -700,7 +732,10 @@ mod tests {
             old["browsers"][0],
             serde_json::json!({"family": "chromium", "state": "outdated", "reason": "hostVersion"})
         );
-        let f = manifest(home.path(), ".mozilla/native-messaging-hosts");
+        let f = manifest(
+            home.path(),
+            "Library/Application Support/Mozilla/NativeMessagingHosts",
+        );
         let text = fs::read_to_string(&f).unwrap();
         fs::write(&f, text.replace(GECKO_ID, "someone@else")).unwrap();
         assert_eq!(
@@ -711,10 +746,13 @@ mod tests {
 
     #[test]
     fn stable_copy_and_wrappers_are_executable() {
-        let home = temp_home(&[".config/chromium", ".zen"]);
+        let home = temp_home(&[
+            "Library/Application Support/Chromium",
+            "Library/Application Support/zen",
+        ]);
         let src = stub(home.path(), "1.0.0");
         install(home.path(), &src, false).unwrap();
-        let bin = home.path().join(".local/bin");
+        let bin = home.path().join("Library/Application Support/WorkLens/bin");
         let copy = bin.join("worklens-browser-host");
         assert_eq!(fs::read(&copy).unwrap(), fs::read(&src).unwrap());
         assert_eq!(
@@ -739,32 +777,47 @@ mod tests {
 
     #[test]
     fn install_is_idempotent_and_leaves_no_temp_files() {
-        let home = temp_home(&[".mozilla"]);
+        let home = temp_home(&["Library/Application Support/Firefox"]);
         let src = stub(home.path(), "1.0.0");
         install(home.path(), &src, false).unwrap();
         install(home.path(), &src, false).unwrap();
-        let names: Vec<_> = fs::read_dir(home.path().join(".local/bin"))
-            .unwrap()
-            .map(|e| e.unwrap().file_name().into_string().unwrap())
-            .collect();
+        let names: Vec<_> =
+            fs::read_dir(home.path().join("Library/Application Support/WorkLens/bin"))
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
         assert_eq!(names.len(), 3, "{names:?}");
     }
 
     #[test]
     fn manifests_point_under_home_local_bin() {
-        // The stable path is always under HOME/.local/bin, whatever the source.
-        let home = temp_home(&[".mozilla"]);
+        // The stable path is always under the HOME bin dir, whatever the source.
+        let home = temp_home(&["Library/Application Support/Firefox"]);
         let src = stub(home.path(), "1.0.0");
         install(home.path(), &src, false).unwrap();
-        let m =
-            fs::read_to_string(manifest(home.path(), ".mozilla/native-messaging-hosts")).unwrap();
+        let m = fs::read_to_string(manifest(
+            home.path(),
+            "Library/Application Support/Mozilla/NativeMessagingHosts",
+        ))
+        .unwrap();
         assert!(!m.contains(".mount_"));
-        assert!(m.contains(&home.path().join(".local/bin").display().to_string()));
+        assert!(
+            m.contains(
+                &home
+                    .path()
+                    .join("Library/Application Support/WorkLens/bin")
+                    .display()
+                    .to_string()
+            )
+        );
     }
 
     #[test]
     fn status_installed_missing_outdated() {
-        let home = temp_home(&[".config/chromium", ".mozilla"]);
+        let home = temp_home(&[
+            "Library/Application Support/Chromium",
+            "Library/Application Support/Firefox",
+        ]);
         let before = status(home.path(), "1.0.0");
         assert!(before.iter().all(|l| l.state == "missing"), "{before:?}");
         assert_eq!(before.len(), 2);
@@ -779,7 +832,11 @@ mod tests {
             "{old:?}"
         );
         // A removed wrapper is missing for that browser only.
-        fs::remove_file(home.path().join(".local/bin/worklens-browser-host-firefox")).unwrap();
+        fs::remove_file(
+            home.path()
+                .join("Library/Application Support/WorkLens/bin/worklens-browser-host-firefox"),
+        )
+        .unwrap();
         let s = status(home.path(), "1.0.0");
         assert_eq!(
             s.iter().find(|l| l.family == "firefox").unwrap().state,
@@ -793,43 +850,63 @@ mod tests {
 
     #[test]
     fn uninstall_removes_only_our_files() {
-        let home = temp_home(&[".config/chromium", ".mozilla"]);
+        let home = temp_home(&[
+            "Library/Application Support/Chromium",
+            "Library/Application Support/Firefox",
+        ]);
         let src = stub(home.path(), "1.0.0");
         install(home.path(), &src, false).unwrap();
         let other_m = home
             .path()
-            .join(".mozilla/native-messaging-hosts/other.json");
+            .join("Library/Application Support/Mozilla/NativeMessagingHosts/other.json");
         fs::write(&other_m, "{}").unwrap();
-        let other_b = home.path().join(".local/bin/mytool");
+        let other_b = home
+            .path()
+            .join("Library/Application Support/WorkLens/bin/mytool");
         fs::write(&other_b, "x").unwrap();
         let removed = uninstall(home.path()).unwrap().removed;
         assert_eq!(removed.len(), 2 + 2 + 1 + 1);
         assert!(other_m.exists() && other_b.exists());
-        assert!(!manifest(home.path(), ".mozilla/native-messaging-hosts").exists());
+        assert!(
+            !manifest(
+                home.path(),
+                "Library/Application Support/Mozilla/NativeMessagingHosts"
+            )
+            .exists()
+        );
         assert!(
             !home
                 .path()
-                .join(".local/bin/worklens-browser-host")
+                .join("Library/Application Support/WorkLens/bin/worklens-browser-host")
                 .exists()
         );
         assert!(
             !home
                 .path()
-                .join(".local/bin/worklens-browser-host-chromium")
+                .join("Library/Application Support/WorkLens/bin/worklens-browser-host-chromium")
                 .exists()
         );
-        assert!(home.path().join(".config/chromium").exists());
+        assert!(
+            home.path()
+                .join("Library/Application Support/Chromium")
+                .exists()
+        );
         // Idempotent.
         assert!(uninstall(home.path()).unwrap().removed.is_empty());
     }
 
     #[test]
     fn uninstall_leaves_a_foreign_manifest_and_wrapper_alone() {
-        let home = temp_home(&[".mozilla"]);
-        let m = manifest(home.path(), ".mozilla/native-messaging-hosts");
+        let home = temp_home(&["Library/Application Support/Firefox"]);
+        let m = manifest(
+            home.path(),
+            "Library/Application Support/Mozilla/NativeMessagingHosts",
+        );
         fs::create_dir_all(m.parent().unwrap()).unwrap();
         fs::write(&m, r#"{"name":"someone.else"}"#).unwrap();
-        let w = home.path().join(".local/bin/worklens-browser-host-firefox");
+        let w = home
+            .path()
+            .join("Library/Application Support/WorkLens/bin/worklens-browser-host-firefox");
         fs::create_dir_all(w.parent().unwrap()).unwrap();
         fs::write(&w, "#!/bin/sh\necho mine\n").unwrap();
         assert!(uninstall(home.path()).unwrap().removed.is_empty());
@@ -837,7 +914,7 @@ mod tests {
     }
 
     fn bin(home: &Path) -> PathBuf {
-        home.join(".local/bin")
+        home.join("Library/Application Support/WorkLens/bin")
     }
 
     #[test]
@@ -858,7 +935,7 @@ mod tests {
 
     #[test]
     fn an_installed_host_binary_and_its_marker_are_removed() {
-        let home = temp_home(&[".mozilla"]);
+        let home = temp_home(&["Library/Application Support/Firefox"]);
         install(home.path(), &stub(home.path(), "1.0.0"), false).unwrap();
         let marker = bin(home.path()).join(".worklens-browser-host.owner");
         assert_eq!(fs::read_to_string(&marker).unwrap().trim().len(), 64);
@@ -870,7 +947,7 @@ mod tests {
 
     #[test]
     fn a_host_binary_modified_after_install_survives_with_a_reason() {
-        let home = temp_home(&[".mozilla"]);
+        let home = temp_home(&["Library/Application Support/Firefox"]);
         install(home.path(), &stub(home.path(), "1.0.0"), false).unwrap();
         let host = bin(home.path()).join("worklens-browser-host");
         fs::write(&host, "edited").unwrap();
@@ -898,7 +975,7 @@ mod tests {
         use std::os::unix::ffi::OsStrExt;
         let root = temp_home(&[]);
         let home = root.path().join(std::ffi::OsStr::from_bytes(b"h\xff"));
-        fs::create_dir_all(home.join(".mozilla")).unwrap();
+        fs::create_dir_all(home.join("Library/Application Support/Firefox")).unwrap();
         let src = stub(root.path(), "1.0.0");
         assert!(install(&home, &src, false).is_err());
     }
@@ -907,7 +984,7 @@ mod tests {
     fn wrapper_quoting_survives_spaces_quotes_and_dollars() {
         let root = temp_home(&[]);
         let home = root.path().join("a b\"c$d`e");
-        fs::create_dir_all(home.join(".mozilla")).unwrap();
+        fs::create_dir_all(home.join("Library/Application Support/Firefox")).unwrap();
         let src = root.path().join("echo-stub");
         fs::write(&src, "#!/bin/sh\necho \"$@\"\n").unwrap();
         fs::set_permissions(&src, fs::Permissions::from_mode(0o755)).unwrap();
@@ -924,8 +1001,11 @@ mod tests {
 
     #[test]
     fn uninstall_keeps_a_manifest_not_pointing_at_our_wrapper() {
-        let home = temp_home(&[".mozilla"]);
-        let m = manifest(home.path(), ".mozilla/native-messaging-hosts");
+        let home = temp_home(&["Library/Application Support/Firefox"]);
+        let m = manifest(
+            home.path(),
+            "Library/Application Support/Mozilla/NativeMessagingHosts",
+        );
         fs::create_dir_all(m.parent().unwrap()).unwrap();
         fs::write(
             &m,
@@ -938,12 +1018,21 @@ mod tests {
 
     #[test]
     fn status_is_outdated_when_a_manifest_differs_from_what_install_writes() {
-        let home = temp_home(&[".config/chromium", ".mozilla"]);
+        let home = temp_home(&[
+            "Library/Application Support/Chromium",
+            "Library/Application Support/Firefox",
+        ]);
         install(home.path(), &stub(home.path(), "1.0.0"), false).unwrap();
-        let m = manifest(home.path(), ".config/chromium/NativeMessagingHosts");
+        let m = manifest(
+            home.path(),
+            "Library/Application Support/Chromium/NativeMessagingHosts",
+        );
         let text = fs::read_to_string(&m).unwrap();
         fs::write(&m, text.replace("hnhcocffihjhpjbbimhpfipdafcbaebe", "aaaa")).unwrap();
-        let f = manifest(home.path(), ".mozilla/native-messaging-hosts");
+        let f = manifest(
+            home.path(),
+            "Library/Application Support/Mozilla/NativeMessagingHosts",
+        );
         let text = fs::read_to_string(&f).unwrap();
         fs::write(
             &f,
@@ -958,7 +1047,10 @@ mod tests {
 
     #[test]
     fn install_refuses_a_foreign_host_binary_and_writes_nothing() {
-        let home = temp_home(&[".config/chromium", ".mozilla"]);
+        let home = temp_home(&[
+            "Library/Application Support/Chromium",
+            "Library/Application Support/Firefox",
+        ]);
         let foreign = bin(home.path()).join("worklens-browser-host");
         fs::create_dir_all(foreign.parent().unwrap()).unwrap();
         fs::write(&foreign, "mine").unwrap();
@@ -969,12 +1061,21 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(&foreign).unwrap(), "mine");
         assert_eq!(fs::read_dir(bin(home.path())).unwrap().count(), 1);
-        assert!(!manifest(home.path(), ".mozilla/native-messaging-hosts").exists());
+        assert!(
+            !manifest(
+                home.path(),
+                "Library/Application Support/Mozilla/NativeMessagingHosts"
+            )
+            .exists()
+        );
     }
 
     #[test]
     fn install_refuses_a_foreign_wrapper_and_writes_nothing() {
-        let home = temp_home(&[".config/chromium", ".mozilla"]);
+        let home = temp_home(&[
+            "Library/Application Support/Chromium",
+            "Library/Application Support/Firefox",
+        ]);
         let w = bin(home.path()).join("worklens-browser-host-firefox");
         fs::create_dir_all(w.parent().unwrap()).unwrap();
         fs::write(&w, "#!/bin/sh\necho mine\n").unwrap();
@@ -985,12 +1086,18 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(&w).unwrap(), "#!/bin/sh\necho mine\n");
         assert!(!bin(home.path()).join("worklens-browser-host").exists());
-        assert!(!manifest(home.path(), ".config/chromium/NativeMessagingHosts").exists());
+        assert!(
+            !manifest(
+                home.path(),
+                "Library/Application Support/Chromium/NativeMessagingHosts"
+            )
+            .exists()
+        );
     }
 
     #[test]
     fn force_overwrites_a_foreign_binary_and_wrapper() {
-        let home = temp_home(&[".mozilla"]);
+        let home = temp_home(&["Library/Application Support/Firefox"]);
         let host = bin(home.path()).join("worklens-browser-host");
         let w = bin(home.path()).join("worklens-browser-host-firefox");
         fs::create_dir_all(host.parent().unwrap()).unwrap();
@@ -1006,7 +1113,7 @@ mod tests {
 
     #[test]
     fn reinstall_over_our_own_files_succeeds_even_after_an_upgrade() {
-        let home = temp_home(&[".mozilla"]);
+        let home = temp_home(&["Library/Application Support/Firefox"]);
         install(home.path(), &stub(home.path(), "1.0.0"), false).unwrap();
         install(home.path(), &stub(home.path(), "2.0.0"), false).unwrap();
         // A present marker is ours even when the binary was since replaced.

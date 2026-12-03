@@ -44,6 +44,15 @@ const BROWSER_APPS: &[&str] = &[
     "midori",
     "ladybird",
     "cromite",
+    // macOS bundle ids with no browser token. Safari has no WorkLens
+    // extension, so no profile can authorise it: its windows stay hidden.
+    "com.apple.Safari",
+    "com.apple.SafariTechnologyPreview",
+    "org.mozilla.nightly",
+    "org.mozilla.firefoxdeveloperedition",
+    "com.kagi.kagimacOS",
+    "com.sigmaos.sigmaos.macos",
+    "net.imput.helium",
 ];
 
 /// Lower-case whole tokens of an app id (split on `.`, `-`, `_` and
@@ -58,6 +67,7 @@ const BROWSER_TOKENS: &[&str] = &[
     "vivaldi",
     "edge",
     "msedge",
+    "edgemac",
     "librewolf",
     "zen",
     "opera",
@@ -149,6 +159,8 @@ const FAMILY_TOKENS: &[(&str, BrowserFamily)] = &[
     ("vivaldi", BrowserFamily::Vivaldi),
     ("edge", BrowserFamily::Edge),
     ("msedge", BrowserFamily::Edge),
+    // macOS: com.microsoft.edgemac (and its .Beta, .Dev, .Canary ids).
+    ("edgemac", BrowserFamily::Edge),
     ("opera", BrowserFamily::Opera),
 ];
 
@@ -394,6 +406,47 @@ mod tests {
     fn recognises_browsers() {
         for n in ["chrome", "Chrome", "msedge", "firefox", "brave"] {
             assert!(is_browser(n), "{n}");
+        }
+    }
+
+    #[test]
+    fn recognises_macos_bundle_ids_and_maps_their_families() {
+        use BrowserFamily::*;
+        let rows = [
+            ("com.google.Chrome", Some(Chrome)),
+            ("com.google.Chrome.beta", Some(Chrome)),
+            ("com.google.Chrome.canary", Some(Chrome)),
+            ("org.chromium.Chromium", Some(Chromium)),
+            ("com.brave.Browser", Some(Brave)),
+            ("org.mozilla.firefox", Some(Firefox)),
+            ("org.mozilla.firefoxdeveloperedition", Some(Firefox)),
+            ("app.zen-browser.zen", Some(Zen)),
+            ("com.microsoft.edgemac", Some(Edge)),
+            ("com.microsoft.edgemac.Beta", Some(Edge)),
+            ("com.vivaldi.Vivaldi", Some(Vivaldi)),
+            ("com.operasoftware.Opera", Some(Opera)),
+            // Browsers no WorkLens profile can authorise: always gated, so
+            // always hidden (fail closed).
+            ("com.apple.Safari", None),
+            ("com.apple.SafariTechnologyPreview", None),
+            ("company.thebrowser.Browser", None),
+            ("company.thebrowser.dia", None),
+            ("org.mozilla.nightly", None),
+            ("com.kagi.kagimacOS", None),
+            ("com.duckduckgo.macos.browser", None),
+            ("org.torproject.torbrowser", None),
+            ("net.imput.helium", None),
+        ];
+        for (id, family) in rows {
+            assert!(is_browser(id), "{id}");
+            assert_eq!(browser_family(id), family, "{id}");
+        }
+        for id in [
+            "com.apple.finder",
+            "com.microsoft.VSCode",
+            "com.apple.Terminal",
+        ] {
+            assert!(!is_browser(id), "{id}");
         }
     }
 

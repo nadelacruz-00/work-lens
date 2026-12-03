@@ -1,6 +1,5 @@
 //! The JSON log subscriber, its daily file and the 7-file pruning.
 
-use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -20,27 +19,10 @@ const SUFFIX: &str = ".json";
 /// Log files kept.
 pub const KEEP_DAYS: usize = 7;
 
-/// `<data dir>/worklens/logs`, the data dir being an absolute
-/// `XDG_DATA_HOME` or else `~/.local/share` (as the app's database dir is).
-pub fn default_log_dir_from(
-    xdg_data_home: Option<&OsStr>,
-    home: Option<&OsStr>,
-) -> Option<PathBuf> {
-    let xdg = xdg_data_home.map(Path::new).filter(|p| p.is_absolute());
-    let base = match xdg {
-        Some(p) => p.to_owned(),
-        None => Path::new(home.filter(|h| !h.is_empty())?).join(".local/share"),
-    };
-    Some(base.join("worklens/logs"))
-}
-
-/// The log directory from the environment. Runtime entry points only:
-/// tests pass a temp dir.
+/// The log directory from the environment ([`crate::paths::log_dir`]).
+/// Runtime entry points only: tests pass a temp dir.
 pub fn default_log_dir() -> Option<PathBuf> {
-    default_log_dir_from(
-        std::env::var_os("XDG_DATA_HOME").as_deref(),
-        std::env::var_os("HOME").as_deref(),
-    )
+    crate::paths::log_dir()
 }
 
 fn file_name_for(day: chrono::NaiveDate) -> String {

@@ -1,9 +1,0 @@
-{
-  "uuid": "worklens@nadelacruz-00.github.io",
-  "name": "WorkLens",
-  "description": "Focus, idle and lock tracking plus focused-window capture for the WorkLens desktop app.",
-  "shell-version": ["46", "47", "48", "49", "50"],
-  "session-modes": ["user", "unlock-dialog"],
-  "version-name": "0.1.0",
-  "settings-schema": "org.gnome.shell.extensions.worklens"
-}

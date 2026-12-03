@@ -50,8 +50,6 @@ export const copy = {
     // `{usd}` has two decimals; `{tokens}` is "950" or "128k".
     cost: "${usd} · {tokens} tokens",
     settings: "Settings",
-    minimise: "Minimise",
-    close: "Close",
   },
   // Closing the window (Rust window.rs owns the toast text; mirrored here).
   window: {

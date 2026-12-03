@@ -1,28 +1,30 @@
 #!/usr/bin/env bash
-# Bootstrap and run every WorkLens component on this machine:
-#   frontend build, CLI sidecar, GNOME Shell extension, browser helper and
-#   browser extension build, then the Vite dev server and the desktop app.
+# Bootstrap and run every WorkLens component on this Mac:
+#   frontend build, CLI sidecar, browser helper and browser extension build,
+#   then the Vite dev server and the desktop app.
 #
-# Usage: scripts/dev-up.sh [--no-gnome] [--no-browser] [--skip-build] [--open-browser]
-#   --no-gnome      don't pack/install the GNOME Shell extension
+# Usage: scripts/dev-up.sh [--no-browser] [--skip-build] [--open-browser]
 #   --no-browser    don't build the browser extension or install the browser helper
 #   --skip-build    skip npm ci / builds (just run)
 #   --open-browser  open Firefox's about:debugging page to load the add-on
 #
-# This touches your real desktop: it installs the GNOME extension, writes the
-# browser helper to ~/.local/bin and native-messaging manifests, and runs the app
-# against your keyring. Ctrl+C stops the app and the dev server.
+# This touches your real desktop: it writes the browser helper to
+# ~/Library/Application Support/WorkLens/bin and native-messaging manifests,
+# and runs the app against your login keychain.
+#
+# `cargo run` starts an unbundled binary, so macOS asks for Accessibility and
+# Screen Recording on behalf of the terminal app: grant them to the terminal
+# in System Settings > Privacy & Security. Set WORKLENS_DATA_DIR to keep a
+# trial run away from your real data. Ctrl+C stops the app and the dev server.
 set -euo pipefail
 
-GNOME=1 BROWSER=1 BUILD=1 OPEN_BROWSER=0
+BROWSER=1 BUILD=1 OPEN_BROWSER=0
 for arg in "$@"; do
   case "$arg" in
-    --trial) echo "--trial was removed: a separate XDG_DATA_HOME breaks pairing with the GNOME extension" >&2; exit 2 ;;
-    --no-gnome) GNOME=0 ;;
     --no-browser) BROWSER=0 ;;
     --skip-build) BUILD=0 ;;
     --open-browser) OPEN_BROWSER=1 ;;
-    -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
     *) echo "unknown option: $arg" >&2; exit 2 ;;
   esac
 done
@@ -34,7 +36,6 @@ export PATH="$HOME/.cargo/bin:$PATH"
 export COREPACK_ENABLE_DOWNLOAD_PROMPT=0
 npm_() { corepack npm@10.9.2 "$@"; }
 step() { printf '\n\033[1m==> %s\033[0m\n' "$*"; }
-UUID=worklens@nadelacruz-00.github.io
 
 step "Checking tools"
 rustc_minor=$(rustc --version | awk '{print $2}' | cut -d. -f2)
@@ -42,7 +43,7 @@ if [ "${rustc_minor:-0}" -lt 95 ]; then
   echo "rustc $(rustc --version) is too old (need 1.95+). Install rustup or add ~/.cargo/bin to PATH." >&2
   exit 1
 fi
-for t in corepack node zip glib-compile-schemas; do
+for t in corepack node zip; do
   command -v "$t" >/dev/null || { echo "missing: $t" >&2; exit 1; }
 done
 echo "rustc $(rustc --version | awk '{print $2}'), node $(node --version)"
@@ -56,24 +57,6 @@ if [ "$BUILD" = 1 ]; then
 
   step "CLI (release) for the browser helper and doctor"
   cargo build --release -p worklens-cli
-fi
-
-if [ "$GNOME" = 1 ]; then
-  step "GNOME Shell extension"
-  extensions/gnome-shell/pack.sh
-  zip_path=$(ls extensions/gnome-shell/dist/*.shell-extension.zip | head -n1)
-  was_known=0
-  gnome-extensions info "$UUID" >/dev/null 2>&1 && was_known=1
-  gnome-extensions install --force "$zip_path"
-  if [ "$was_known" = 1 ]; then
-    gnome-extensions enable "$UUID" || true
-    gnome-extensions info "$UUID" | grep -E 'State|Version' || true
-    echo "Updated. If the State isn't ACTIVE or the version is old, log out and back in (Wayland loads extension code only at login)."
-  else
-    echo "Installed for the first time: log out and back in, then run:"
-    echo "  gnome-extensions enable $UUID"
-    echo "Until then the app shows 'Degraded' and records nothing."
-  fi
 fi
 
 if [ "$BROWSER" = 1 ]; then
@@ -93,8 +76,8 @@ Load the browser extension (browsers don't allow scripts to do this):
 Then in the add-on's options: name the profile, tick "This is my work profile",
 and approve it in WorkLens -> Privacy.
 EOF
-  if [ "$OPEN_BROWSER" = 1 ] && command -v firefox >/dev/null; then
-    firefox 'about:debugging#/runtime/this-firefox' >/dev/null 2>&1 &
+  if [ "$OPEN_BROWSER" = 1 ] && [ -d /Applications/Firefox.app ]; then
+    open -a Firefox 'about:debugging#/runtime/this-firefox'
   fi
 fi
 

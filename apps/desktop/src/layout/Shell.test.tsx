@@ -171,7 +171,7 @@ describe("Shell layout", () => {
 
   it("the view survives a phase change", async () => {
     await mount();
-    await key({ key: "3", ctrlKey: true });
+    await key({ key: "3", metaKey: true });
     expect(heading()).toHaveTextContent("Costs");
     act(() => bridge.emit("session", session("summarizing", 5)));
     await flush();
@@ -180,7 +180,7 @@ describe("Shell layout", () => {
 });
 
 describe("Shell shortcuts", () => {
-  it("Ctrl+1..4 switch views", async () => {
+  it("Cmd+1..4 switch views", async () => {
     await mount();
     for (const [k, name] of [
       ["2", "Privacy"],
@@ -188,37 +188,37 @@ describe("Shell shortcuts", () => {
       ["4", "Calendar"],
       ["1", "Live Workspace"],
     ] as const) {
-      await key({ key: k, ctrlKey: true });
+      await key({ key: k, metaKey: true });
       expect(heading()).toHaveTextContent(name);
     }
   });
 
-  it("Ctrl+Shift+S starts when idle and stops when recording", async () => {
+  it("Cmd+Shift+S starts when idle and stops when recording", async () => {
     await mount("idle");
-    await key({ key: "S", ctrlKey: true, shiftKey: true });
+    await key({ key: "S", metaKey: true, shiftKey: true });
     expect(bridge.calls.map((c) => c.cmd)).toContain("start_session");
     expect(bridge.calls.map((c) => c.cmd)).not.toContain("stop_and_summarize");
     // The `session` event the command causes moves the phase to recording.
     act(() => bridge.emit("session", session("recording", 2)));
     await flush();
-    await key({ key: "S", ctrlKey: true, shiftKey: true });
+    await key({ key: "S", metaKey: true, shiftKey: true });
     expect(bridge.calls.map((c) => c.cmd)).toContain("stop_and_summarize");
   });
 
-  it("Ctrl+Shift+S stops a paused session and does nothing while summarizing", async () => {
+  it("Cmd+Shift+S stops a paused session and does nothing while summarizing", async () => {
     await mount("paused");
-    await key({ key: "s", ctrlKey: true, shiftKey: true });
+    await key({ key: "s", metaKey: true, shiftKey: true });
     expect(bridge.calls.filter((c) => c.cmd === "stop_and_summarize")).toHaveLength(1);
     act(() => bridge.emit("session", session("summarizing", 4)));
     await flush();
-    await key({ key: "s", ctrlKey: true, shiftKey: true });
+    await key({ key: "s", metaKey: true, shiftKey: true });
     expect(bridge.calls.filter((c) => c.cmd === "stop_and_summarize")).toHaveLength(1);
     expect(bridge.calls.map((c) => c.cmd)).not.toContain("start_session");
   });
 
-  it("Ctrl+, opens Settings and Escape closes it", async () => {
+  it("Cmd+, opens Settings and Escape closes it", async () => {
     await mount();
-    await key({ key: ",", ctrlKey: true });
+    await key({ key: ",", metaKey: true });
     expect(screen.getByRole("dialog", { name: "Settings" })).toBeInTheDocument();
     await key({ key: "Escape" });
     expect(screen.queryByRole("dialog")).toBeNull();
@@ -226,7 +226,7 @@ describe("Shell shortcuts", () => {
 
   it("Escape leaves the Settings sheet open while a modal is open on top", async () => {
     await mount();
-    await key({ key: ",", ctrlKey: true });
+    await key({ key: ",", metaKey: true });
     // A second dialog (the notice modal) is not Shell's to dismiss.
     const modal = document.createElement("div");
     modal.setAttribute("role", "dialog");
@@ -240,23 +240,23 @@ describe("Shell shortcuts", () => {
     modal.remove();
   });
 
-  it("Ctrl+W calls close, not hide", async () => {
+  it("Cmd+W calls close, not hide", async () => {
     await mount();
-    await key({ key: "w", ctrlKey: true });
+    await key({ key: "w", metaKey: true });
     expect(windowMock.close).toHaveBeenCalledTimes(1);
     expect(windowMock.hide).not.toHaveBeenCalled();
   });
 
-  it("a registered copyForEmail handler runs on Ctrl+Shift+C and an unregistered one does nothing", async () => {
+  it("a registered copyForEmail handler runs on Cmd+Shift+C and an unregistered one does nothing", async () => {
     await mount();
     const handler = vi.fn();
-    await key({ key: "C", ctrlKey: true, shiftKey: true });
+    await key({ key: "C", metaKey: true, shiftKey: true });
     expect(handler).not.toHaveBeenCalled();
     const hook = renderHook(() => useShortcut("copyForEmail", handler));
-    await key({ key: "C", ctrlKey: true, shiftKey: true });
+    await key({ key: "C", metaKey: true, shiftKey: true });
     expect(handler).toHaveBeenCalledTimes(1);
     hook.unmount();
-    await key({ key: "C", ctrlKey: true, shiftKey: true });
+    await key({ key: "C", metaKey: true, shiftKey: true });
     expect(handler).toHaveBeenCalledTimes(1);
   });
 
@@ -265,13 +265,13 @@ describe("Shell shortcuts", () => {
     const field = document.createElement("input");
     document.body.append(field);
     field.focus();
-    await key({ key: "2", ctrlKey: true }, field);
-    await key({ key: "S", ctrlKey: true, shiftKey: true }, field);
-    await key({ key: "w", ctrlKey: true }, field);
+    await key({ key: "2", metaKey: true }, field);
+    await key({ key: "S", metaKey: true, shiftKey: true }, field);
+    await key({ key: "w", metaKey: true }, field);
     expect(heading()).toHaveTextContent("Live Workspace");
     expect(bridge.calls.map((c) => c.cmd)).not.toContain("start_session");
     expect(windowMock.close).not.toHaveBeenCalled();
-    await key({ key: ",", ctrlKey: true });
+    await key({ key: ",", metaKey: true });
     await key({ key: "Escape" }, field);
     expect(screen.queryByRole("dialog")).toBeNull();
     field.remove();
@@ -279,9 +279,9 @@ describe("Shell shortcuts", () => {
 
   it("auto-repeat does not repeat start/stop, close or settings", async () => {
     await mount("idle");
-    await key({ key: "S", ctrlKey: true, shiftKey: true, repeat: true });
-    await key({ key: "w", ctrlKey: true, repeat: true });
-    await key({ key: ",", ctrlKey: true, repeat: true });
+    await key({ key: "S", metaKey: true, shiftKey: true, repeat: true });
+    await key({ key: "w", metaKey: true, repeat: true });
+    await key({ key: ",", metaKey: true, repeat: true });
     expect(bridge.calls.map((c) => c.cmd)).not.toContain("start_session");
     expect(windowMock.close).not.toHaveBeenCalled();
     expect(screen.queryByRole("dialog")).toBeNull();
@@ -289,7 +289,7 @@ describe("Shell shortcuts", () => {
 
   it("Escape ignores IME composition and an already-handled event", async () => {
     await mount();
-    await key({ key: ",", ctrlKey: true });
+    await key({ key: ",", metaKey: true });
     await key({ key: "Escape", isComposing: true });
     expect(screen.getByRole("dialog", { name: "Settings" })).toBeInTheDocument();
     const swallow = (e: Event) => e.preventDefault();
@@ -301,10 +301,10 @@ describe("Shell shortcuts", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
-  it("ignores keys without Ctrl and keys with Alt", async () => {
+  it("ignores keys without Cmd and keys with Alt", async () => {
     await mount();
     await key({ key: "2" });
-    await key({ key: "2", ctrlKey: true, altKey: true });
+    await key({ key: "2", metaKey: true, altKey: true });
     expect(heading()).toHaveTextContent("Live Workspace");
   });
 });

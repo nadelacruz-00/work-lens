@@ -1,14 +1,16 @@
-//! `worklens probe gnome`: the manual live check of the GNOME capture path.
+//! `worklens probe capture`: the manual live check of the platform capture path.
 //!
-//! Connects with `GnomePlatform`, captures the focused window 1.5 s after
+//! Connects to the platform backend, captures the focused window 1.5 s after
 //! each focus change and every 60 s, writes the JPEGs to a private directory
 //! and prints one summary line, also on Ctrl-C (then exit 130). Hidden flags
 //! drive the rest of the manual checklist: capture options, one window pick,
-//! one tray status, and a line per event (kinds only). Linux-only (see
-//! `main.rs`).
+//! one tray status, and a line per event (kinds only).
+//!
+//! On macOS the permissions (Accessibility, Screen Recording) belong to the
+//! process that asks. Run the probe from the binary inside the signed
+//! `WorkLens.app`, or the grants of the terminal apply instead.
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
 use std::future::Future;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -23,7 +25,6 @@ use worklens_platform::{
     BoxStream, CaptureError, CaptureRequest, HiddenReason, LinkStatus, Platform, PlatformEvent,
     SessionSignal, TrayAction, TrayState,
 };
-use worklens_platform_linux_gnome::{BusTarget, GnomeConfig, GnomePlatform};
 
 use crate::import_v1::Failure;
 
@@ -37,22 +38,22 @@ pub struct Probe {
 
 #[derive(Debug, Subcommand)]
 enum Target {
-    /// Capture through the WorkLens GNOME Shell extension and report timings.
-    Gnome(Gnome),
+    /// Capture through the platform backend and report timings.
+    Capture(Capture),
     /// Listen for browser extension events and report their latency.
     Browser(browser::Browser),
 }
 
 #[derive(Debug, Args)]
-pub struct Gnome {
+pub struct Capture {
     /// How long to run, in minutes.
     #[arg(long, required_unless_present = "duration_ms")]
     minutes: Option<u64>,
-    /// Where to write the JPEGs (default `$XDG_RUNTIME_DIR/worklens-probe/`).
+    /// Where to write the JPEGs (default `$TMPDIR/worklens-probe/`).
     #[arg(long)]
     out: Option<PathBuf>,
     // The flags below exist so the integration test can run the probe in
-    // seconds against a private bus; production uses the defaults.
+    // seconds; production uses the defaults.
     /// Run for this many milliseconds instead of `--minutes`.
     #[arg(long, hide = true, conflicts_with = "minutes")]
     duration_ms: Option<u64>,
@@ -62,13 +63,7 @@ pub struct Gnome {
     /// Interval of the periodic capture.
     #[arg(long, hide = true, default_value_t = 60_000)]
     interval_ms: u64,
-    /// D-Bus address to use instead of the session bus.
-    #[arg(long, hide = true)]
-    bus_address: Option<String>,
-    /// Pair file to use instead of the default one.
-    #[arg(long, hide = true)]
-    pair_file: Option<PathBuf>,
-    // The flags below drive the manual checklist (docs/probes/gnome-capture.md).
+    // The flags below drive the manual checklist (docs/probes/macos-capture.md).
     /// Draw the cursor into every frame.
     #[arg(long, hide = true)]
     include_cursor: bool,
@@ -96,7 +91,7 @@ pub struct Gnome {
     print_events: bool,
 }
 
-/// `--status` values; the panel states of `SetStatus`.
+/// `--status` values; the tray states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum StatusArg {
     Idle,
@@ -127,13 +122,13 @@ pub(super) fn fail(code: i32, message: impl std::fmt::Display) -> Failure {
 
 pub fn run(args: Probe) -> Result<(), Failure> {
     match args.target {
-        Target::Gnome(args) => run_gnome(args),
+        Target::Capture(args) => run_capture(args),
         Target::Browser(args) => browser::run(args),
     }
 }
 
-fn run_gnome(args: Gnome) -> Result<(), Failure> {
-    let out = resolve_out(args.out, std::env::var_os("XDG_RUNTIME_DIR"))?;
+fn run_capture(args: Capture) -> Result<(), Failure> {
+    let out = resolve_out(args.out, std::env::temp_dir());
     let duration = match (args.duration_ms, args.minutes) {
         (Some(ms), _) => Duration::from_millis(ms),
         (None, Some(m)) => Duration::from_secs(m.saturating_mul(60)),
@@ -150,19 +145,6 @@ fn run_gnome(args: Gnome) -> Result<(), Failure> {
     }
     let request = CaptureRequest::new(args.include_cursor, args.scale, args.quality)
         .map_err(|e| fail(2, e))?;
-    let bus_name = match &args.bus_address {
-        Some(address) => format!("the D-Bus bus at {address}"),
-        None => "the session bus".to_owned(),
-    };
-    let config = GnomeConfig::new(
-        match args.pair_file {
-            Some(p) => p,
-            None => worklens_platform_linux_gnome::default_pair_file_from_env()
-                .ok_or_else(|| fail(2, "cannot find the pair file: set HOME or XDG_DATA_HOME"))?,
-        },
-        args.bus_address
-            .map_or(BusTarget::Session, BusTarget::Address),
-    );
     ensure_private_dir(&out)?;
     let cfg = ProbeConfig {
         duration,
@@ -186,21 +168,16 @@ fn run_gnome(args: Gnome) -> Result<(), Failure> {
         let interrupt = Box::pin(async move {
             sigint.recv().await;
         });
-        let platform = GnomePlatform::connect(config)
-            .await
-            .map_err(|e| fail(1, format!("cannot connect to {bus_name}: {e}")))?;
-        eprintln!("worklens: link status {:?}", platform.status());
+        let platform = worklens_platform_macos::connect().await;
+        eprintln!("worklens: capabilities {:?}", platform.capabilities());
         if let Some(tray) = &tray {
             if platform.set_tray(tray).await {
-                eprintln!("worklens: panel status {} set", tray_name(tray));
+                eprintln!("worklens: tray status {} set", tray_name(tray));
             } else {
-                eprintln!(
-                    "worklens: panel status {} not set (no paired extension)",
-                    tray_name(tray)
-                );
+                eprintln!("worklens: tray status {} not set", tray_name(tray));
             }
         }
-        Ok::<_, Failure>(run_loop(&platform, &cfg, interrupt).await)
+        Ok::<_, Failure>(run_loop(platform.as_ref(), &cfg, interrupt).await)
     })?;
     print!("{}", summary(&stats));
     if stats.interrupted {
@@ -340,20 +317,10 @@ fn record_write(
 }
 
 /// `$XDG_RUNTIME_DIR/worklens-probe`, or `--out`; exit 2 when neither exists.
-fn resolve_out(
-    out: Option<PathBuf>,
-    xdg_runtime_dir: Option<OsString>,
-) -> Result<PathBuf, Failure> {
-    if let Some(out) = out {
-        return Ok(out);
-    }
-    match xdg_runtime_dir.filter(|d| !d.is_empty()) {
-        Some(dir) => Ok(Path::new(&dir).join("worklens-probe")),
-        None => Err(fail(
-            2,
-            "XDG_RUNTIME_DIR is not set; pass --out <dir> to say where to write the frames",
-        )),
-    }
+/// The flag, else `<temp dir>/worklens-probe` (macOS `$TMPDIR` is private
+/// to the user).
+fn resolve_out(out: Option<PathBuf>, temp_dir: PathBuf) -> PathBuf {
+    out.unwrap_or_else(|| temp_dir.join("worklens-probe"))
 }
 
 /// Makes `dir` usable for frames: the leaf is 0700, parents get default
@@ -653,17 +620,15 @@ mod tests {
     }
 
     #[test]
-    fn out_dir_comes_from_the_flag_or_the_runtime_dir() {
+    fn out_dir_comes_from_the_flag_or_the_temp_dir() {
         assert_eq!(
-            resolve_out(Some("/x".into()), None).unwrap(),
+            resolve_out(Some("/x".into()), "/tmp".into()),
             PathBuf::from("/x")
         );
         assert_eq!(
-            resolve_out(None, Some("/run/user/1".into())).unwrap(),
-            PathBuf::from("/run/user/1/worklens-probe")
+            resolve_out(None, "/var/folders/ab/T".into()),
+            PathBuf::from("/var/folders/ab/T/worklens-probe")
         );
-        assert_eq!(resolve_out(None, None).unwrap_err().code, 2);
-        assert_eq!(resolve_out(None, Some("".into())).unwrap_err().code, 2);
     }
 
     #[test]

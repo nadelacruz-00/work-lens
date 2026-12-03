@@ -1,5 +1,5 @@
 //! `worklens probe browser` with the real `browser-host` as the fake writer,
-//! in temporary runtime directories (never the real `$XDG_RUNTIME_DIR`).
+//! in temporary runtime directories (never the real run directory).
 #![cfg(target_os = "linux")]
 
 use std::io::Read;
@@ -30,10 +30,10 @@ fn now_ms() -> i64 {
 fn probe(runtime: &std::path::Path, extra: &[&str]) -> Proc {
     Proc(
         Command::new(env!("CARGO_BIN_EXE_worklens"))
-            .args(["probe", "browser", "--runtime-dir"])
+            .args(["probe", "browser", "--run-dir"])
             .arg(runtime)
             .args(extra)
-            .env_remove("XDG_RUNTIME_DIR")
+            .env("WORKLENS_RUN_DIR", "/nonexistent/worklens-test-run")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -61,8 +61,8 @@ fn messages_from_a_real_host_print_one_line_each_and_a_summary_without_identity(
     let mut host = Proc(
         Command::new(env!("CARGO_BIN_EXE_worklens"))
             .args(["browser-host", "--browser", "zen", "--retry-ms", "20"])
-            .env("XDG_RUNTIME_DIR", rt.path())
-            .env("XDG_DATA_HOME", rt.path().join("data"))
+            .env("WORKLENS_RUN_DIR", rt.path())
+            .env("WORKLENS_DATA_DIR", rt.path().join("data"))
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -106,7 +106,7 @@ fn messages_from_a_real_host_print_one_line_each_and_a_summary_without_identity(
 fn an_empty_run_prints_a_zero_summary() {
     let rt = tempfile::tempdir().unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_worklens"))
-        .args(["probe", "browser", "--duration-ms", "200", "--runtime-dir"])
+        .args(["probe", "browser", "--duration-ms", "200", "--run-dir"])
         .arg(rt.path())
         .output()
         .unwrap();
@@ -123,7 +123,7 @@ async fn another_instance_owning_the_socket_is_left_alone_and_the_probe_says_so(
     let listener = worklens_platform::ipc::IpcListener::bind(rt.path()).unwrap();
     let sock = worklens_core::browser_protocol::socket_path(rt.path());
     let out = Command::new(env!("CARGO_BIN_EXE_worklens"))
-        .args(["probe", "browser", "--duration-ms", "200", "--runtime-dir"])
+        .args(["probe", "browser", "--duration-ms", "200", "--run-dir"])
         .arg(rt.path())
         .output()
         .unwrap();
@@ -138,25 +138,21 @@ async fn another_instance_owning_the_socket_is_left_alone_and_the_probe_says_so(
 }
 
 #[test]
-fn without_a_runtime_dir_it_exits_2_and_names_the_flag() {
+fn without_a_run_dir_it_exits_2_and_names_the_flag() {
     let out = Command::new(env!("CARGO_BIN_EXE_worklens"))
         .args(["probe", "browser", "--seconds", "1"])
-        .env_remove("XDG_RUNTIME_DIR")
+        .env_clear()
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
-    assert!(
-        String::from_utf8(out.stderr)
-            .unwrap()
-            .contains("XDG_RUNTIME_DIR")
-    );
+    assert!(String::from_utf8(out.stderr).unwrap().contains("--run-dir"));
 }
 
 #[test]
 fn a_closed_stdout_does_not_panic_the_probe() {
     let rt = tempfile::tempdir().unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_worklens"))
-        .args(["probe", "browser", "--duration-ms", "300", "--runtime-dir"])
+        .args(["probe", "browser", "--duration-ms", "300", "--run-dir"])
         .arg(rt.path())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -184,8 +180,8 @@ fn events_buffered_before_the_probe_are_replayed_not_measured() {
     let mut host = Proc(
         Command::new(env!("CARGO_BIN_EXE_worklens"))
             .args(["browser-host", "--browser", "zen", "--retry-ms", "20"])
-            .env("XDG_RUNTIME_DIR", rt.path())
-            .env("XDG_DATA_HOME", rt.path().join("data"))
+            .env("WORKLENS_RUN_DIR", rt.path())
+            .env("WORKLENS_DATA_DIR", rt.path().join("data"))
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

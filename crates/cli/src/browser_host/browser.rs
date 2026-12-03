@@ -41,17 +41,30 @@ pub fn detect(arg: Option<&str>, parent_comm: Option<&str>) -> String {
     }
 }
 
-/// The parent process's name (`/proc/<ppid>/comm` on Linux); `None` elsewhere.
+/// The parent process's name from `ps -o comm=`. macOS has no `/proc`, and
+/// its `ps` prints the executable path (`/Applications/Google
+/// Chrome.app/Contents/MacOS/Google Chrome`): the last path component is
+/// kept. `None` when `ps` fails. The installed wrappers pass `--browser`, so
+/// this is only the fallback.
 pub fn parent_comm() -> Option<String> {
-    #[cfg(target_os = "linux")]
-    {
-        let ppid = std::os::unix::process::parent_id();
-        std::fs::read_to_string(format!("/proc/{ppid}/comm")).ok()
+    let ppid = std::os::unix::process::parent_id();
+    let out = std::process::Command::new("/bin/ps")
+        .args(["-o", "comm=", "-p", &ppid.to_string()])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        None
-    }
+    comm_name(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// The last path component of a `ps -o comm=` line, trimmed.
+fn comm_name(line: &str) -> Option<String> {
+    let line = line.trim();
+    let name = line.rsplit('/').next().unwrap_or(line).trim();
+    (!name.is_empty()).then(|| name.to_owned())
 }
 
 #[cfg(test)]
@@ -93,9 +106,26 @@ mod tests {
         assert_eq!(detect(Some(""), Some("chromium")), "chromium");
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
-    fn the_parent_name_is_read_from_proc() {
+    fn ps_paths_keep_the_executable_name() {
+        assert_eq!(
+            comm_name("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome\n").as_deref(),
+            Some("Google Chrome")
+        );
+        assert_eq!(comm_name("zen\n").as_deref(), Some("zen"));
+        assert_eq!(comm_name("  \n"), None);
+        assert_eq!(
+            detect(None, comm_name("/x/Microsoft Edge").as_deref()),
+            "edge"
+        );
+        assert_eq!(
+            detect(None, comm_name("/x/Brave Browser").as_deref()),
+            "brave"
+        );
+    }
+
+    #[test]
+    fn the_parent_name_is_read_with_ps() {
         let name = parent_comm().expect("the test runner has a parent");
         assert!(!name.trim().is_empty());
     }

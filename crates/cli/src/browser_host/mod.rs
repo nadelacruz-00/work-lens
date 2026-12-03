@@ -1,7 +1,7 @@
 //! `worklens browser-host`: the native-messaging host a browser starts for
 //! the WorkLens extension. It reads the extension's frames on stdin,
 //! answers `hello` on stdout and relays focus/blur messages to the running
-//! app over `$XDG_RUNTIME_DIR/worklens/events.sock`, buffering up to 1,000
+//! app over `<run dir>/worklens/events.sock`, buffering up to 1,000
 //! while the app is absent and retrying every 5 s. After every (re)connect
 //! it asks the extension to `resync`, and it forwards the app's `resync`.
 //! It notices the app closing the connection (a reader thread per
@@ -48,7 +48,7 @@ pub struct BrowserHost {
     _browser_args: Vec<OsString>,
 }
 
-/// Connects to the app's socket under `$XDG_RUNTIME_DIR`. std has no connect
+/// Connects to the app's socket in the run directory (`worklens_core::paths`). std has no connect
 /// timeout for Unix sockets, so a same-user process that binds the path and
 /// never accepts (full backlog) could stall the host in `connect`; the socket
 /// directory is 0700, which keeps that to the user's own processes.
@@ -61,10 +61,12 @@ impl Connector for SocketConnector {
     type Reader = UnixStream;
 
     fn connect(&mut self) -> io::Result<(UnixStream, UnixStream)> {
-        let path = self
-            .path
-            .as_ref()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "XDG_RUNTIME_DIR is not set"))?;
+        let path = self.path.as_ref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "no run directory (HOME is not set)",
+            )
+        })?;
         let stream = UnixStream::connect(path)?;
         stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
         let reader = stream.try_clone()?;
@@ -79,11 +81,9 @@ impl Connector for SocketConnector {
 
 pub fn run(args: BrowserHost) -> Result<(), Failure> {
     let browser = browser::detect(args.browser.as_deref(), browser::parent_comm().as_deref());
-    let path = std::env::var_os("XDG_RUNTIME_DIR")
-        .filter(|d| !d.is_empty())
-        .map(|d| browser_protocol::socket_path(std::path::Path::new(&d)));
+    let path = worklens_core::paths::run_dir().map(|d| browser_protocol::socket_path(&d));
     if path.is_none() {
-        eprintln!("worklens browser-host: XDG_RUNTIME_DIR is not set; events stay buffered");
+        eprintln!("worklens browser-host: HOME is not set; events stay buffered");
     }
     serve(
         io::stdin(),

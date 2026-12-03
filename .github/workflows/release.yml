@@ -1,8 +1,9 @@
 name: release
 
-# Tag-driven. Builds the AppImage and .deb for x86_64 and aarch64 into a DRAFT
-# release (nothing is published until a human publishes it), packs both
-# extensions, then smoke-tests the built bundles. Linux only (CEO D6).
+# Tag-driven. Builds the macOS .app and .dmg for Apple silicon into a DRAFT
+# release (nothing is published until a human publishes it), packs the
+# browser extension, then smoke-tests the built bundle. The bundle is not
+# signed or notarized yet: wave M5 of docs/plans/macos-port.md adds that.
 on:
   push:
     tags: ['v*']
@@ -63,32 +64,16 @@ jobs:
           echo "release_id=$id" >> "$GITHUB_OUTPUT"
 
   bundle:
-    name: bundle (${{ matrix.arch }})
+    name: bundle (aarch64)
     needs: draft
     timeout-minutes: 90
-    runs-on: ${{ matrix.os }}
+    runs-on: macos-15
     permissions:
       contents: write
-    env:
-      # linuxdeploy's bundled strip fails on newer binutils.
-      NO_STRIP: "true"
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-24.04
-            arch: x86_64
-          - os: ubuntu-24.04-arm
-            arch: aarch64
     steps:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-
-      - name: Install Linux system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config file libwebkit2gtk-4.1-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev libgtk-3-dev libssl-dev librsvg2-dev libxdo-dev libayatana-appindicator3-dev patchelf
 
       - uses: actions/setup-node@v7.1.0
         with:
@@ -118,16 +103,16 @@ jobs:
         with:
           projectPath: apps/desktop
           releaseId: ${{ needs.draft.outputs.release_id }}
-          args: --bundles appimage,deb
+          args: --bundles app,dmg
 
       - name: Collect bundles for the smoke job
         run: |
           mkdir -p bundles
-          cp target/release/bundle/appimage/*.AppImage target/release/bundle/deb/*.deb bundles/
+          cp target/release/bundle/dmg/*.dmg bundles/
 
       - uses: actions/upload-artifact@v7.0.2
         with:
-          name: bundles-${{ matrix.arch }}
+          name: bundles-aarch64
           path: bundles/*
           if-no-files-found: error
 
@@ -143,19 +128,11 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install packaging tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y gnome-shell libglib2.0-bin zip
-
       - uses: actions/setup-node@v7.1.0
         with:
           node-version: 24
           cache: npm
           cache-dependency-path: extensions/browser/package-lock.json
-
-      - name: Pack the GNOME Shell extension
-        run: extensions/gnome-shell/pack.sh
 
       - name: Pack the browser extension
         working-directory: extensions/browser
@@ -170,62 +147,42 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber \
-            extensions/gnome-shell/dist/*.shell-extension.zip \
             extensions/browser/dist/worklens-chromium.zip \
             extensions/browser/dist/worklens-firefox.xpi
 
   smoke:
-    name: smoke (${{ matrix.arch }})
+    name: smoke (aarch64)
     needs: bundle
-    # Run even when the other arch's bundle failed: a missing artifact then
-    # fails only its own leg, at the download step.
-    if: ${{ !cancelled() }}
     timeout-minutes: 20
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-24.04
-            arch: x86_64
-          - os: ubuntu-24.04-arm
-            arch: aarch64
+    runs-on: macos-15
     steps:
       - uses: actions/download-artifact@v8.0.2
         with:
-          name: bundles-${{ matrix.arch }}
+          name: bundles-aarch64
           path: bundles
 
-      - name: Install the AppImage runtime dependencies
+      # Mount the dmg, run the bundled sidecar, then start the app. It must
+      # still be running after 20 s or exit cleanly; any other exit means it
+      # crashed on startup. WORKLENS_DATA_DIR keeps it away from ~/Library.
+      - name: dmg smoke
         run: |
-          sudo apt-get update
-          sudo apt-get install -y xvfb libwebkit2gtk-4.1-0 libfuse2t64
-
-      # The desktop binary has no --version flag: extract the AppImage and run
-      # the bundled sidecar's --version, then start the app under xvfb. It must
-      # still be running at the timeout (124) or exit cleanly; any other exit
-      # means it crashed on startup.
-      - name: AppImage smoke under xvfb
-        run: |
-          chmod +x bundles/*.AppImage
-          (cd bundles && ./*.AppImage --appimage-extract >/dev/null)
-          sidecar="$(find bundles/squashfs-root -type f -path '*/usr/bin/worklens' | head -n1)"
-          test -n "$sidecar"
-          "$sidecar" --version
+          mnt="$(mktemp -d)"
+          hdiutil attach -nobrowse -readonly -mountpoint "$mnt" bundles/*.dmg
+          app="$(find "$mnt" -maxdepth 1 -name '*.app' | head -n1)"
+          test -n "$app"
+          "$app/Contents/MacOS/worklens" --version
+          WORKLENS_DATA_DIR="$RUNNER_TEMP/wl-data" "$app/Contents/MacOS/worklens" doctor --offline
           status=0
-          timeout 20 xvfb-run -a bundles/squashfs-root/AppRun || status=$?
-          if [ "$status" -ne 0 ] && [ "$status" -ne 124 ]; then
-            echo "AppImage exited with $status" >&2
-            exit 1
+          WORKLENS_DATA_DIR="$RUNNER_TEMP/wl-data" "$app/Contents/MacOS/worklens-desktop" &
+          pid=$!
+          sleep 20
+          if kill -0 "$pid" 2>/dev/null; then
+            kill "$pid"
+          else
+            wait "$pid" || status=$?
+            if [ "$status" -ne 0 ]; then
+              echo "WorkLens exited with $status" >&2
+              exit 1
+            fi
           fi
-
-      # ubuntu:24.04 is the clean-system floor: the .deb must pull in what it needs.
-      - name: .deb install and doctor in ubuntu:24.04
-        run: |
-          docker run --rm -e DEBIAN_FRONTEND=noninteractive -e TZ=Etc/UTC \
-            -v "$PWD/bundles:/bundles:ro" ubuntu:24.04 bash -euxc '
-            apt-get update
-            apt-get install -y /bundles/*.deb
-            worklens --version
-            worklens doctor --offline
-          '
+          hdiutil detach "$mnt"

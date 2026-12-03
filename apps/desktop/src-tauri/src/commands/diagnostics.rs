@@ -55,12 +55,7 @@ pub struct DiagnosticsView {
     pub components: ComponentsView,
 }
 
-#[cfg(target_os = "linux")]
-fn extension_interface() -> Option<u32> {
-    Some(worklens_platform_linux_gnome::protocol::INTERFACE_VERSION)
-}
-
-#[cfg(not(target_os = "linux"))]
+/// No extension on macOS. The field goes with the M4 diagnostics change.
 fn extension_interface() -> Option<u32> {
     None
 }

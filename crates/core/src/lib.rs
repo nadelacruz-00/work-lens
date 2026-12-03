@@ -15,6 +15,7 @@ pub mod import_v1;
 pub mod leak;
 pub mod llm;
 pub mod pairing;
+pub mod paths;
 pub mod projects;
 pub mod reports;
 pub mod rules;

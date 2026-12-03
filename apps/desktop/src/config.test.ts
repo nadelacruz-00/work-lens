@@ -8,8 +8,21 @@ describe("tauri.conf.json", () => {
     expect(main?.minHeight).toBe(700);
   });
 
-  it("the main window has no decorations: the header is the titlebar", () => {
+  it("the main window overlays the header under the native traffic lights", () => {
     const main = conf.app.windows.find((w) => w.label === "main");
-    expect(main?.decorations).toBe(false);
+    expect(main?.titleBarStyle).toBe("Overlay");
+    expect(main?.hiddenTitle).toBe(true);
+    expect(main && "decorations" in main).toBe(false);
+  });
+
+  it("the app binary cannot collide with the worklens sidecar on case-insensitive APFS", () => {
+    // Both land in Contents/MacOS: "WorkLens" would overwrite "worklens".
+    expect(conf.mainBinaryName).toBe("worklens-desktop");
+    expect(conf.bundle.externalBin).toEqual(["binaries/worklens"]);
+  });
+
+  it("bundles a macOS app and dmg for macOS 14 or later", () => {
+    expect(conf.bundle.targets).toEqual(["app", "dmg"]);
+    expect(conf.bundle.macOS.minimumSystemVersion).toBe("14.0");
   });
 });

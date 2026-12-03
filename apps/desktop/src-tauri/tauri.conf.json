@@ -1,6 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "WorkLens",
+  "mainBinaryName": "worklens-desktop",
   "identifier": "com.nadelacruz.worklens",
   "build": {
     "frontendDist": "../dist",
@@ -18,7 +19,8 @@
         "height": 900,
         "minWidth": 1024,
         "minHeight": 700,
-        "decorations": false
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true
       }
     ],
     "security": {
@@ -27,16 +29,24 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["appimage", "deb"],
+    "targets": [
+      "app",
+      "dmg"
+    ],
     "shortDescription": "Local work-activity recorder and end-of-day summary tool",
     "longDescription": "WorkLens records what you work on during the day, keeping the data on your machine, and turns it into a timeline and an end-of-day summary you can review.",
-    "externalBin": ["binaries/worklens"],
+    "externalBin": [
+      "binaries/worklens"
+    ],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
       "icons/icon.png",
       "icons/icon.ico"
-    ]
+    ],
+    "macOS": {
+      "minimumSystemVersion": "14.0"
+    }
   }
 }

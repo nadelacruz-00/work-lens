@@ -471,7 +471,7 @@ describe("ReportStudio", () => {
     expect(calls("assign_title").at(-1)?.args).toEqual({ title: "Quarterly plan", projectId: 2 });
   });
 
-  it("Ctrl+Shift+C copies only when a draft is shown", async () => {
+  it("Cmd+Shift+C copies only when a draft is shown", async () => {
     const onKey = (e: KeyboardEvent) => {
       if (matchShortcut(e) === "copyForEmail" && runShortcut("copyForEmail")) e.preventDefault();
     };
@@ -481,14 +481,14 @@ describe("ReportStudio", () => {
       setup(studio({ draft: null }));
       bridge.handle("copy_for_email", () => ({ copied: true, text: null }));
       const empty = await mount();
-      fireEvent.keyDown(document, { key: "C", ctrlKey: true, shiftKey: true });
+      fireEvent.keyDown(document, { key: "C", metaKey: true, shiftKey: true });
       await flush();
       expect(calls("copy_for_email")).toHaveLength(0);
       empty.unmount();
 
       current = studio();
       await mount();
-      fireEvent.keyDown(document, { key: "C", ctrlKey: true, shiftKey: true });
+      fireEvent.keyDown(document, { key: "C", metaKey: true, shiftKey: true });
       await flush();
       expect(calls("copy_for_email")).toHaveLength(1);
       expect(screen.getByText("Copied · saved as today's final")).toBeInTheDocument();

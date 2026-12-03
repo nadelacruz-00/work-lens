@@ -58,8 +58,8 @@ fn spawn(
         .args(["browser-host", "--browser", "Zen", "--retry-ms", "20"])
         // A browser passes its origin or manifest path and extension id.
         .args(["chrome-extension://abcdef/", "worklens@example"])
-        .env("XDG_RUNTIME_DIR", runtime)
-        .env("XDG_DATA_HOME", runtime.join("data"))
+        .env("WORKLENS_RUN_DIR", runtime)
+        .env("WORKLENS_DATA_DIR", runtime.join("data"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

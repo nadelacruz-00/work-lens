@@ -1,5 +1,5 @@
 //! The real `worklens browser-host` binary against the app's IPC listener,
-//! in a temporary runtime directory (never the real `$XDG_RUNTIME_DIR`).
+//! in a temporary runtime directory (never the real run directory).
 #![cfg(target_os = "linux")]
 
 use std::process::{Child, Command, Stdio};
@@ -22,8 +22,8 @@ fn spawn(runtime: &std::path::Path, browser: &str) -> Host {
     Host(
         Command::new(env!("CARGO_BIN_EXE_worklens"))
             .args(["browser-host", "--browser", browser, "--retry-ms", "20"])
-            .env("XDG_RUNTIME_DIR", runtime)
-            .env("XDG_DATA_HOME", runtime.join("data"))
+            .env("WORKLENS_RUN_DIR", runtime)
+            .env("WORKLENS_DATA_DIR", runtime.join("data"))
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -103,8 +103,8 @@ fn spawn_with_stdout(
 ) -> (Host, tokio::sync::mpsc::UnboundedReceiver<String>) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_worklens"))
         .args(["browser-host", "--browser", browser, "--retry-ms", "20"])
-        .env("XDG_RUNTIME_DIR", runtime)
-        .env("XDG_DATA_HOME", runtime.join("data"))
+        .env("WORKLENS_RUN_DIR", runtime)
+        .env("WORKLENS_DATA_DIR", runtime.join("data"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

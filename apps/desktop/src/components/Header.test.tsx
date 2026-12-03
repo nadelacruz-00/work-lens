@@ -8,7 +8,6 @@ import { installBridgeMock, type BridgeMock } from "../test/bridge-mock";
 import { CostPill } from "./CostPill";
 import { Header } from "./Header";
 import { StatusPill } from "./StatusPill";
-import { WindowEdges } from "./WindowEdges";
 
 vi.mock("../ipc/bridge");
 const windowMock = vi.hoisted(() => ({
@@ -121,22 +120,12 @@ describe("Header", () => {
     expect(slot.className).toContain("empty:hidden");
   });
 
-  it("close glyph calls close() and never hide()", async () => {
+  it("draws no close or minimise glyph: the traffic lights own them", async () => {
     render(wrap(<Header />));
     await flush();
-    fireEvent.click(screen.getByRole("button", { name: "Close" }));
-    await flush();
-    expect(windowMock.close).toHaveBeenCalledTimes(1);
-    expect(windowMock.hide).not.toHaveBeenCalled();
-  });
-
-  it("minimise calls minimize()", async () => {
-    render(wrap(<Header />));
-    await flush();
-    fireEvent.click(screen.getByRole("button", { name: "Minimise" }));
-    await flush();
-    expect(windowMock.minimize).toHaveBeenCalledTimes(1);
-    expect(windowMock.close).not.toHaveBeenCalled();
+    expect(screen.queryByRole("button", { name: "Close" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Minimise" })).toBeNull();
+    expect(screen.getByTestId("header").className).toContain("pl-20");
   });
 
   it("shows the date as en-GB weekday, day and month", async () => {
@@ -255,21 +244,5 @@ describe("close-requested", () => {
     bridge.emit("close-requested", null);
     await flush();
     expect(screen.getAllByRole("dialog", { name: "Stop session and quit?" })).toHaveLength(1);
-  });
-});
-
-describe("WindowEdges", () => {
-  it("edges call startResizeDragging with the zone's direction", () => {
-    render(<WindowEdges />);
-    const directions = ["North", "South", "East", "West", "NorthEast", "NorthWest", "SouthEast", "SouthWest"];
-    const zones = document.querySelectorAll("[data-resize]");
-    expect([...zones].map((z) => z.getAttribute("data-resize")).sort()).toEqual([...directions].sort());
-    for (const zone of zones) {
-      fireEvent.mouseDown(zone, { button: 0 });
-      expect(windowMock.startResizeDragging).toHaveBeenLastCalledWith(zone.getAttribute("data-resize"));
-    }
-    expect(windowMock.startResizeDragging).toHaveBeenCalledTimes(8);
-    fireEvent.mouseDown(zones[0]!, { button: 2 });
-    expect(windowMock.startResizeDragging).toHaveBeenCalledTimes(8);
   });
 });

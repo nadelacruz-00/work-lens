@@ -234,21 +234,6 @@ fn each_audit_kind_writes_one_line_without_secret_values() {
     assert_eq!(key_line["level"], "INFO");
 }
 
-// XDG/HOME semantics only; the Windows/macOS data dir is a recorded carry-forward.
-#[cfg(unix)]
-#[test]
-fn the_default_log_dir_is_under_the_data_dir() {
-    use std::ffi::OsStr;
-    let home = Some(OsStr::new("/home/u"));
-    let dir = default_log_dir_from(None, home).expect("dir");
-    assert_eq!(dir, Path::new("/home/u/.local/share/worklens/logs"));
-    let xdg = default_log_dir_from(Some(OsStr::new("/data")), home).expect("dir");
-    assert_eq!(xdg, Path::new("/data/worklens/logs"));
-    let relative = default_log_dir_from(Some(OsStr::new("data")), home).expect("dir");
-    assert_eq!(relative, Path::new("/home/u/.local/share/worklens/logs"));
-    assert_eq!(default_log_dir_from(None, None), None);
-}
-
 #[test]
 fn flush_drains_the_writer_while_the_guard_is_still_alive() {
     let dir = tempfile::tempdir().expect("tempdir");

@@ -4,17 +4,17 @@
 //!
 //! # Launch sequence ([`setup`], inside `tauri::async_runtime::block_on`)
 //!
-//! 1. Bind the IPC listener in `$XDG_RUNTIME_DIR`: it is the single-instance
+//! 1. Bind the IPC listener in the run directory (`worklens_core::paths`,
+//!    created 0700 when missing): it is the single-instance
 //!    lock, so a second instance stops here (`AlreadyRunning`, exit 0)
 //!    before it opens the database. It asks the running instance to show
 //!    its window over that socket ([`show_running_instance`]) and exits;
 //!    only when that fails does it show "WorkLens is already running.".
-//!    Without `XDG_RUNTIME_DIR`, or with an
+//!    Without a run directory (no HOME), or with an
 //!    unsafe socket directory, the app runs without a listener (browser
 //!    windows stay `helper_offline`).
 //! 2. Open `<data dir>/worklens.db` (migrations, launch recovery's store).
-//! 3. The platform: GNOME on Linux, the null platform when that fails and
-//!    elsewhere.
+//! 3. The platform: the macOS backend (`worklens_platform_macos::connect`).
 //! 4. The stored settings and the keystore's API key.
 //! 5. `AppCore::new` (the session opens; launch recovery runs).
 //! 6. One retry of the spilled frames of failed batches, then the launch
@@ -78,17 +78,10 @@ impl StartupFailure {
     }
 }
 
-/// An absolute, non-empty path.
-fn absolute(p: Option<&OsStr>) -> Option<PathBuf> {
-    p.map(PathBuf::from).filter(|p| p.is_absolute())
-}
-
-/// `<XDG_DATA_HOME or ~/.local/share>/worklens`; a relative or empty
-/// `XDG_DATA_HOME` is ignored (XDG spec), and `None` without a usable home.
-pub fn data_dir(xdg_data_home: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathBuf> {
-    absolute(xdg_data_home)
-        .or_else(|| absolute(home).map(|h| h.join(".local").join("share")))
-        .map(|base| base.join("worklens"))
+/// The data directory: an absolute `WORKLENS_DATA_DIR`, else
+/// `~/Library/Application Support/WorkLens`; `None` without a usable home.
+pub fn data_dir(data_override: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathBuf> {
+    worklens_core::paths::data_dir_from(data_override, home)
 }
 
 /// Opens (creating its directory) the database at `path`.
@@ -136,10 +129,14 @@ fn bind_listener(
     let Some(dir) = runtime_dir else {
         tracing::warn!(
             code = "runtime_dir_unset",
-            "XDG_RUNTIME_DIR is not set: running without the browser listener"
+            "no run directory (HOME is not set): running without the browser listener"
         );
         return Ok(None);
     };
+    if let Err(e) = worklens_core::paths::ensure_private_dir(dir) {
+        tracing::warn!(error = %e, code = "listener_not_bound", "cannot create the run directory: running without the browser listener");
+        return Ok(None);
+    }
     match IpcListener::bind(dir) {
         Ok(l) => Ok(Some(l)),
         Err(IpcError::AlreadyRunning) => Err(StartupFailure::AlreadyRunning),
@@ -188,7 +185,7 @@ pub fn open_storage(
     let _ = runtime_dir;
     let Some(data_dir) = data_dir else {
         return Err(StartupFailure::Other(
-            "no data directory (set HOME or XDG_DATA_HOME)".into(),
+            "no data directory (set HOME or WORKLENS_DATA_DIR)".into(),
         ));
     };
     let store = open_store(&data_dir.join("worklens.db"))?;
@@ -273,42 +270,23 @@ fn spawn_tasks(core: &Arc<AppCore>, db_dir: PathBuf, app: &tauri::AppHandle) {
     spawn(crate::notices::sources::run_spill_retry(core.clone()));
 }
 
-/// Step 3: GNOME on Linux, the null platform when that fails and elsewhere.
+/// Step 3: the macOS backend.
 async fn connect_platform() -> Arc<dyn worklens_platform::Platform> {
-    #[cfg(target_os = "linux")]
-    {
-        use worklens_platform_linux_gnome::{GnomeConfig, GnomePlatform};
-        match GnomeConfig::session_default() {
-            Some(config) => match GnomePlatform::connect(config).await {
-                Ok(p) => return Arc::new(p),
-                Err(e) => {
-                    tracing::warn!(error = %e, code = "gnome_unavailable", "GNOME platform unavailable; degraded")
-                }
-            },
-            None => tracing::warn!(
-                code = "pair_file_no_home",
-                "no pair-file location (HOME unset); degraded"
-            ),
-        }
-    }
-    Arc::new(worklens_platform::null::NullPlatform)
+    worklens_platform_macos::connect().await
 }
 
-/// `$XDG_RUNTIME_DIR` when it is absolute.
+/// The run directory (`worklens_core::paths::run_dir`).
 fn runtime_dir() -> Option<PathBuf> {
-    absolute(std::env::var_os("XDG_RUNTIME_DIR").as_deref())
+    worklens_core::paths::run_dir()
 }
 
 /// Steps 1-7 in the real environment.
 async fn launch(app: tauri::AppHandle) -> Result<Arc<AppCore>, StartupFailure> {
     let runtime_dir = runtime_dir();
-    let data_dir = data_dir(
-        std::env::var_os("XDG_DATA_HOME").as_deref(),
-        std::env::var_os("HOME").as_deref(),
-    );
+    let data_dir = worklens_core::paths::data_dir();
     let storage = open_storage(runtime_dir.as_deref(), data_dir.as_deref())?;
     let db_dir = data_dir.ok_or_else(|| {
-        StartupFailure::Other("no data directory (set HOME or XDG_DATA_HOME)".into())
+        StartupFailure::Other("no data directory (set HOME or WORKLENS_DATA_DIR)".into())
     })?;
     let platform = connect_platform().await;
     #[cfg(unix)]
@@ -525,10 +503,10 @@ mod tests {
     fn logging_first_still_leaves_private_data_and_log_dirs() {
         use std::os::unix::fs::PermissionsExt;
         let home = tempfile::tempdir().expect("tempdir");
-        let data = data_dir(Some(home.path().as_os_str()), None).expect("data dir");
+        let root = home.path().join("WorkLens");
+        let data = data_dir(Some(root.as_os_str()), None).expect("data dir");
         let logs =
-            worklens_core::telemetry::default_log_dir_from(Some(home.path().as_os_str()), None)
-                .expect("log dir");
+            worklens_core::paths::log_dir_from(Some(root.as_os_str()), None).expect("log dir");
         assert!(logs.starts_with(&data));
         let guard = worklens_core::telemetry::open_logs(&logs, 7).expect("open logs");
         drop(open_store(&data.join("worklens.db")).expect("store"));
@@ -546,29 +524,19 @@ mod tests {
     }
 
     #[test]
-    fn data_dir_prefers_an_absolute_xdg_data_home() {
-        // Absolute on every OS (a Windows path needs a drive prefix).
-        let root = std::env::temp_dir();
-        let xdg = root.join("x").join("data");
-        let home = root.join("home").join("u");
-        assert!(xdg.is_absolute() && home.is_absolute());
+    fn data_dir_prefers_an_absolute_override() {
         let os = |s: &'static str| Some(OsStr::new(s));
-        let home_data = home.join(".local").join("share").join("worklens");
         assert_eq!(
-            data_dir(Some(xdg.as_os_str()), Some(home.as_os_str())),
-            Some(xdg.join("worklens"))
+            data_dir(os("/x/data"), os("/Users/u")),
+            Some(PathBuf::from("/x/data"))
         );
         assert_eq!(
-            data_dir(os(""), Some(home.as_os_str())),
-            Some(home_data.clone())
-        );
-        assert_eq!(
-            data_dir(os("relative"), Some(home.as_os_str())),
-            Some(home_data)
+            data_dir(os("relative"), os("/Users/u")),
+            Some(PathBuf::from(
+                "/Users/u/Library/Application Support/WorkLens"
+            ))
         );
         assert_eq!(data_dir(None, None), None);
-        assert_eq!(data_dir(None, os("")), None);
-        assert_eq!(data_dir(None, os("relative")), None);
     }
 
     #[test]

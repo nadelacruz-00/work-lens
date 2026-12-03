@@ -11,20 +11,20 @@ export type ShortcutAction =
 
 /** The one keydown table, as documentation and as the spec the tests follow. */
 export const SHORTCUTS: { keys: string; action: string }[] = [
-  { keys: "Ctrl+Shift+S", action: "startStop" },
-  { keys: "Ctrl+Shift+C", action: "copyForEmail" },
-  { keys: "Ctrl+,", action: "settings" },
-  { keys: "Ctrl+1..4", action: "view" },
-  { keys: "Ctrl+W", action: "close" },
+  { keys: "Cmd+Shift+S", action: "startStop" },
+  { keys: "Cmd+Shift+C", action: "copyForEmail" },
+  { keys: "Cmd+,", action: "settings" },
+  { keys: "Cmd+1..4", action: "view" },
+  { keys: "Cmd+W", action: "close" },
   { keys: "Escape", action: "dismiss" },
 ];
 
 const VIEW_KEYS: Record<string, ViewId> = { "1": "live", "2": "privacy", "3": "costs", "4": "calendar" };
 
-/** Which action a keydown asks for, or null. Linux: Ctrl, never Meta; Alt disqualifies. */
+/** Which action a keydown asks for, or null. macOS: Cmd (Meta), never Ctrl; Alt disqualifies. */
 export function matchShortcut(e: Pick<KeyboardEvent, "key" | "ctrlKey" | "shiftKey" | "altKey" | "metaKey">): ShortcutAction | null {
   if (e.key === "Escape") return e.ctrlKey || e.shiftKey || e.altKey || e.metaKey ? null : "dismiss";
-  if (!e.ctrlKey || e.altKey || e.metaKey) return null;
+  if (!e.metaKey || e.altKey || e.ctrlKey) return null;
   const k = e.key.toLowerCase();
   if (e.shiftKey) return k === "s" ? "startStop" : k === "c" ? "copyForEmail" : null;
   if (k === ",") return "settings";

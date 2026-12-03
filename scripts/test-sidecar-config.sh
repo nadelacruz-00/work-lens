@@ -15,11 +15,11 @@ if ! command -v rustc >/dev/null 2>&1; then
 fi
 
 # Triple detection: explicit override wins, host default matches rustc.
-[ "$(WORKLENS_TARGET=aarch64-unknown-linux-gnu "$root/scripts/prepare-sidecar.sh" --print-triple)" = aarch64-unknown-linux-gnu ] || fail "override not honoured"
+[ "$(WORKLENS_TARGET=aarch64-apple-darwin "$root/scripts/prepare-sidecar.sh" --print-triple)" = aarch64-apple-darwin ] || fail "override not honoured"
 host="$(rustc -vV | sed -n 's/^host: //p')"
 [ "$("$root/scripts/prepare-sidecar.sh" --print-triple)" = "$host" ] || fail "host triple mismatch"
-[ "$("$root/scripts/prepare-sidecar.sh" --print-triple x86_64-unknown-linux-gnu)" = x86_64-unknown-linux-gnu ] || fail "arg not honoured"
+[ "$("$root/scripts/prepare-sidecar.sh" --print-triple x86_64-apple-darwin)" = x86_64-apple-darwin ] || fail "arg not honoured"
 
 # Binaries dir is gitignored.
-git -C "$root" check-ignore -q apps/desktop/src-tauri/binaries/worklens-x86_64-unknown-linux-gnu || fail "binaries dir not gitignored"
+git -C "$root" check-ignore -q apps/desktop/src-tauri/binaries/worklens-x86_64-apple-darwin || fail "binaries dir not gitignored"
 echo "sidecar config OK"

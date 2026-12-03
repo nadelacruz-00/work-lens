@@ -1,6 +1,5 @@
 import { useEffect, useRef } from "react";
 import { Header } from "./components/Header";
-import { WindowEdges } from "./components/WindowEdges";
 import { copy } from "./copy";
 import { subscribe } from "./ipc/bridge";
 import { quitApp } from "./ipc/commands";
@@ -29,7 +28,6 @@ function Frame() {
         <CloseRequested />
         <Shell header={<Header evidenceSlot={<EvidenceLine />} />} />
       </NoticeHost>
-      <WindowEdges />
     </>
   );
 }

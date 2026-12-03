@@ -27,9 +27,9 @@ pub struct Browser {
     /// How long to listen, in seconds.
     #[arg(long, required_unless_present = "duration_ms")]
     seconds: Option<u64>,
-    /// Runtime directory to bind in instead of `$XDG_RUNTIME_DIR` (tests).
+    /// Directory to bind in instead of the default run dir (tests).
     #[arg(long, hide = true)]
-    runtime_dir: Option<PathBuf>,
+    run_dir: Option<PathBuf>,
     /// Listen for this many milliseconds instead of `--seconds` (tests).
     #[arg(long, hide = true, conflicts_with = "seconds")]
     duration_ms: Option<u64>,
@@ -107,13 +107,12 @@ pub fn run(args: Browser) -> Result<(), Failure> {
             "the run time must be positive: use --seconds 1 or more",
         ));
     }
-    let runtime_dir = match args.runtime_dir {
+    let runtime_dir = match args.run_dir.or_else(worklens_core::paths::run_dir) {
         Some(dir) => dir,
-        None => std::env::var_os("XDG_RUNTIME_DIR")
-            .filter(|d| !d.is_empty())
-            .map(PathBuf::from)
-            .ok_or_else(|| fail(2, "XDG_RUNTIME_DIR is not set; pass --runtime-dir <dir>"))?,
+        None => return Err(fail(2, "HOME is not set; pass --run-dir <dir>")),
     };
+    worklens_core::paths::ensure_private_dir(&runtime_dir)
+        .map_err(|e| fail(1, format!("cannot create {}: {e}", runtime_dir.display())))?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

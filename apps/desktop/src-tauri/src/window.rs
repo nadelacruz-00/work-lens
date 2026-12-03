@@ -1,6 +1,6 @@
 //! The main window's close router and every exit path.
 //!
-//! # Close (the glyph, Alt+F4 and Ctrl+W all arrive as `CloseRequested`)
+//! # Close (the red traffic light, Cmd+W and the app menu all arrive as `CloseRequested`)
 //!
 //! `lib.rs` calls `prevent_close()` and spawns [`on_close_requested`], the
 //! single router ([`route_close`]):
