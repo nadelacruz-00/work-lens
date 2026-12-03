@@ -27,6 +27,21 @@ pub const MENU_QUIT: &str = "Quit";
 pub const STATE_IDLE: &str = "WorkLens · Idle";
 pub const STATE_DEGRADED: &str = "WorkLens · Degraded";
 
+/// The template icon of a state (`tools/icons/make_icons.py`): black with
+/// alpha, so macOS tints it for the light and dark menu bar.
+pub fn icon_png(state: &TrayState) -> &'static [u8] {
+    match state {
+        TrayState::Idle => include_bytes!("../icons/menubar-idle.png"),
+        TrayState::Recording { .. } => include_bytes!("../icons/menubar-recording.png"),
+        TrayState::Paused { .. } => include_bytes!("../icons/menubar-paused.png"),
+        TrayState::Degraded => include_bytes!("../icons/menubar-degraded.png"),
+    }
+}
+
+fn icon(state: &TrayState) -> tauri::Result<tauri::image::Image<'static>> {
+    tauri::image::Image::from_bytes(icon_png(state))
+}
+
 /// What the menu shows for a state.
 #[derive(Debug, PartialEq, Eq)]
 pub struct MenuModel<'a> {
@@ -92,6 +107,8 @@ impl Bar {
         self.pause.set_enabled(m.pause_enabled)?;
         self.stop.set_enabled(m.stop_enabled)?;
         self._tray.set_tooltip(Some(m.status))?;
+        self._tray.set_icon(Some(icon(state)?))?;
+        self._tray.set_icon_as_template(true)?;
         Ok(())
     }
 }
@@ -121,9 +138,7 @@ fn build(app: &AppHandle) -> tauri::Result<(Bar, UnboundedReceiver<TrayAction>)>
                 let _ = tx.send(action);
             }
         });
-    if let Some(icon) = app.default_window_icon().cloned() {
-        builder = builder.icon(icon);
-    }
+    builder = builder.icon(icon(&TrayState::Idle)?).icon_as_template(true);
     let tray = builder.build(app)?;
     Ok((
         Bar {
@@ -251,6 +266,21 @@ mod tests {
         };
         assert_eq!(menu_model(&paused).pause, MENU_RESUME);
         assert_eq!(menu_model(&TrayState::Degraded).status, STATE_DEGRADED);
+    }
+
+    #[test]
+    fn every_state_has_a_template_icon_that_decodes() {
+        for state in [
+            TrayState::Idle,
+            TrayState::Recording { label: "x".into() },
+            TrayState::Paused { label: "x".into() },
+            TrayState::Degraded,
+        ] {
+            let img = icon(&state).expect("png");
+            assert_eq!((img.width(), img.height()), (36, 36));
+            // Template images are black: only alpha carries the shape.
+            assert!(img.rgba().chunks(4).all(|p| p[..3] == [0, 0, 0]));
+        }
     }
 
     #[test]
