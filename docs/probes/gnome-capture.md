@@ -1,4 +1,7 @@
 dialogs=pending frames=pending leaks=pending
+
+> **Linux record (GNOME on Wayland, before the macOS port).** The steps and results below are for the removed GNOME backend. For macOS, use `docs/probes/macos-manual.md`.
+
 tauri_dev=pass
 browser_focus_latency_ms=pending
 

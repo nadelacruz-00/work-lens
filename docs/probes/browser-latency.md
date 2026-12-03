@@ -1,5 +1,7 @@
 # Browser latency probe
 
+> **Linux record (GNOME on Wayland, before the macOS port).** The steps and results below are for the removed GNOME backend. For macOS, use `docs/probes/macos-manual.md`.
+
 The privacy gate trusts a browser event (the active tab's URL and title) only when it arrives within 500 ms of the window focus. This page measures how long events really take from the extension to the app, in Chromium and in Zen/Firefox, including after the browser has been idle long enough for its extension worker to go to sleep. The result is `browser_focus_latency_ms`, line 3 of [gnome-capture.md](gnome-capture.md).
 
 ## Fields
